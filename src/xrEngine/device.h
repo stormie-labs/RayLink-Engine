@@ -36,7 +36,7 @@
 
 class engine_impl;
 
-extern ENGINE_API bool g_coop_headless; // Anomaly Coop: a map server, -coop_mapserver (IGame_Persistent.h)
+extern ENGINE_API bool g_dedicated_server; // coop: the window and the renderer of a server's process read it (IGame_Persistent.h)
 
 class IRenderDevice
 {

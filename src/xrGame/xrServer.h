@@ -14,7 +14,7 @@
 #include "secure_messaging.h"
 #include "xrServer_updates_compressor.h"
 #include "xrClientsPool.h"
-#include "xrCoop/coop_mode.h" // Anomaly Coop: the session's mode numbers a map server's objects (PerformIDgen)
+#include "xrCoop/coop_mode.h" // coop: the session's mode gives the new ids (PerformIDgen) and the coop sources get mode() here
 
 #ifdef DEBUG
 //. #define SLOW_VERIFY_ENTITIES
@@ -87,7 +87,7 @@ namespace file_transfer
 class clientdata_proxy;
 class server_info_uploader;
 
-class xrServer : public IPureServer
+class xrServer : public IPureServer, private coop::StockIds // coop: the stock id generator as the mode takes from it
 {
 private:
 	xrS_entities entities;
@@ -157,6 +157,8 @@ private:
 
 private:
 	id_generator_type m_tID_Generator;
+	// coop: coop::StockIds, the stock PerformIDgen: one id of the generator per call (the id asked, or any free one for 0xffff)
+	u16 take(u16 id) override { return m_tID_Generator.tfGetID(id); }
 	secure_messaging::seed_generator m_seed_generator;
 
 protected:
@@ -177,38 +179,20 @@ public:
 
 	IC u16 PerformIDgen(u16 ID)
 	{
-		if (ID == 0xffff && coop::mode().takes_own_ids()) // Anomaly Coop (R32 W9): a map server takes the ids of its own pool
-		{
-			ID = coop::mode().own_free_id();
-			if (ID == 0xffff)
-			{
-				// None left. The start of a create asked CoopMayCreate first (refused there under coop_writer_gate = enforce); what still
-				// gets here is a create that did not ask (a stock chain that already runs, an object's supplies: its callers dereference
-				// the result, so no refusal is possible; or a create of coop's own C++) or, under log, any create: the stock generator's
-				// id, outside the pool, never silently (CoopTookStockId).
-				ID = m_tID_Generator.tfGetID(0xffff);
-				CoopTookStockId(ID);
-				return ID;
-			}
-		}
-		return (m_tID_Generator.tfGetID(ID));
+		return coop::mode().new_id(ID, *this); // coop: the session's mode gives a new id (a map server: of its own pool)
 	}
 
-	// Anomaly Coop (R32 W9, xrCoop/coop_calls.h no_id): may a create start here (a script create before its stock code, a new entity of a
-	// spawn packet)? False only on a map server whose own pool has no id left under coop_writer_gate = enforce: the caller refuses it
-	// with the stock "nothing" (nil to Lua, NULL from Process_spawn). Under log it is logged and goes on. The empty pool asks the world
-	// for a block at once (Mode::own_free_id). True everywhere else.
-	bool CoopMayCreate(const char* what);
-	// Anomaly Coop (R32 W9): PerformIDgen found the pool empty and took the stock generator's `id`: logged loudly (the first lines, then
-	// every 100th), with the setting.
-	void CoopTookStockId(u16 id);
+	// coop: may a create start here (a script create before its stock code, a new entity of a spawn packet)? The session's mode
+	// answers (xrCoop/coop_mode.h Mode::may_create); false: the caller refuses it with the stock "nothing" (nil to Lua, NULL from
+	// Process_spawn).
+	bool CoopMayCreate(const char* what) { return coop::mode().may_create(what); }
 
 	IC void FreeID(u16 ID, u32 time)
 	{
 		return (m_tID_Generator.vfFreeID(ID, time));
 	}
 
-	// Anomaly Coop (F2 T12b): PerformIDgen(ID) would take the id (it is in the generator's free list) instead of asserting
+	// coop: PerformIDgen(ID) would take the id (it is in the generator's free list) instead of asserting
 	// "Requesting ID has already been used!"; how many blocks still have a free id (PerformIDgen(0xffff) asserts at 0).
 	IC bool IsFreeID(u16 ID) const
 	{
