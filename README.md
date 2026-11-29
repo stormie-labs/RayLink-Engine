@@ -6,9 +6,7 @@
 
 Explore the Zone together: one shared world, the same A-Life, the same tasks, the same emissions.
 
-[**Download the launcher**](https://github.com/stormie-labs/RayLink-Launcher/releases/latest) ·
-[Co-op builds](https://github.com/stormie-labs/RayLink-Coop/releases) ·
-[Engine releases](https://github.com/stormie-labs/RayLink-Engine/releases)
+[**Download and install RayLink Launcher**](https://github.com/stormie-labs/RayLink-Launcher)
 
 </div>
 
@@ -35,20 +33,11 @@ launcher does it.
 | **Stable netcode** | ENet over UDP, a network thread that keeps the ping independent of your frame rate, a net graph in the options. |
 | **Up to 8 players** | The host and 7 friends. |
 
-## Quick start
+## Installation and updates
 
-1. **Install the game.** S.T.A.L.K.E.R. Anomaly 1.5.3. For G.A.M.M.A., install it as usual (Mod Organizer 2).
-2. **Install the launcher.** Download `RayLinkSetup.exe` from
-   [RayLink-Launcher releases](https://github.com/stormie-labs/RayLink-Launcher/releases/latest) and run it.
-   No admin rights needed.
-3. **Point it at your game.** Pick G.A.M.M.A. or Anomaly (top left) and show the launcher your Anomaly folder (and Mod
-   Organizer for G.A.M.M.A.).
-4. **Update the build.** The launcher downloads the latest co-op build and builds a *stand*: a playable copy of your game
-   made of hard links, so it takes almost no disk space. Your own Anomaly and G.A.M.M.A. folders are never changed.
-5. **Play.** In the main menu open **Co-op**: host a game, or join a friend by IP address.
-
-> **Everyone must run the same build.** Host and clients compare their protocol at the handshake; a different build is
-> refused. Press *Update the build* before you play together.
+The executable in this repository's releases is the engine component. The launcher sets it up with the matching
+RayLink-Coop files. Get `RayLinkSetup.exe` and the installation guide from the
+[RayLink Launcher page](https://github.com/stormie-labs/RayLink-Launcher).
 
 ## Playing together
 

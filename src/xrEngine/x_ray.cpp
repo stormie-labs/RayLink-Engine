@@ -34,9 +34,8 @@
 #include "MonitorList.h"
 #include "renderdoc_integration.h"
 #include "../xrCore/raylink_version.h"
-#include "../xrCoop/srv/coop_dedicated_rules.h" // Anomaly Coop
 #include "../xrCoop/srv/coop_operator.h" // Anomaly Coop: op::redact, the command line in the log
-#include "../xrGame/coop/srv/coop_host_console.h" // Anomaly Coop
+#include "coop_process.h" // coop: the startup of a server's process and the co-op Steam overlay
 
 extern "C" void XR_EARLY_INIT();
 
@@ -313,6 +312,7 @@ void destroyConsole()
 
 void destroyEngine()
 {
+	coop_steam_overlay_stop(); // coop: no Steam callback runs while the device and the engine go away
 	Device.Destroy();
 
 	// This should prevent empty log file in some cases
@@ -975,93 +975,11 @@ void foo()
 #endif // 0
 
 ENGINE_API bool g_dedicated_server = false;
-ENGINE_API bool g_coop_headless = false; // Anomaly Coop: IGame_Persistent.h
 ENGINE_API bool g_coop_dedicated = false; // Anomaly Coop: IGame_Persistent.h
 
 #ifndef DEDICATED_SERVER
 
 #endif // DEDICATED_SERVER
-
-// Anomaly Coop: the launcher's Steam mode names its steam_api64.dll in RAYLINK_STEAM_API and puts SteamAppId and SteamGameId in
-// the environment. Steam's overlay hooks the renderer only when Steam is up before the first D3D device, and that is all this
-// process wants of Steam: the lobby and the tunnel live in the launcher's helper process.
-static DWORD WINAPI coop_steam_pump(LPVOID run_callbacks)
-{
-	for (;;)
-	{
-		reinterpret_cast<void(__cdecl*)()>(run_callbacks)();
-		Sleep(100);
-	}
-}
-
-static void coop_steam_overlay_start()
-{
-	wchar_t path[1024];
-	const DWORD length = GetEnvironmentVariableW(L"RAYLINK_STEAM_API", path, 1024);
-	if (length == 0 || length >= 1024)
-		return;
-	HMODULE api = LoadLibraryExW(path, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
-	if (!api)
-	{
-		Msg("! [coop] Steam overlay: cannot load the library (%u)", GetLastError());
-		return;
-	}
-	typedef int(__cdecl * init_flat)(char*);
-	const init_flat init = reinterpret_cast<init_flat>(GetProcAddress(api, "SteamAPI_InitFlat"));
-	const FARPROC run_callbacks = GetProcAddress(api, "SteamAPI_RunCallbacks");
-	if (!init || !run_callbacks)
-	{
-		Msg("! [coop] Steam overlay: this library has no flat API");
-		return;
-	}
-	char error[1024] = {};
-	const int result = init(error);
-	if (result != 0)
-	{
-		Msg("! [coop] Steam overlay: Steam refused (%d): %s", result, error);
-		return;
-	}
-	Msg("[coop] Steam overlay: on");
-	HANDLE pump = CreateThread(NULL, 0, coop_steam_pump, reinterpret_cast<LPVOID>(run_callbacks), 0, NULL);
-	if (pump)
-		CloseHandle(pump);
-}
-
-// Anomaly Coop: -coop_mapserver <level> <gvid> <port> <token>: a map server, the windowless process of the game that leads a
-// level for the host (F3a plan, 1.1 and 1.8), and -coop_dedicated [port]: the world server without a player, the same process with
-// a console window (plan 12). Their arguments are read in xrGame, only the key matters here, before anything starts: it decides
-// the mutex, the splash, the crash dialogs.
-extern int g_svDedicateServerUpdateReate;
-
-static void coop_headless_read_key(LPCSTR command_line)
-{
-	static const char key[] = "-coop_mapserver";
-	LPCSTR found = strstr(command_line, key);
-	const char after = found ? found[sizeof(key) - 1] : '\0';
-	const bool map_server = found && (found == command_line || found[-1] == ' ') && (after == ' ' || after == '\0');
-	g_coop_dedicated = !map_server && coop::dedicated::has_key(command_line);
-	if (!map_server && !g_coop_dedicated)
-		return;
-
-	g_coop_headless = true;
-	g_dedicated_server = true;
-	g_svDedicateServerUpdateReate = 30;
-	Debug.set_silent_fatal();
-	if (g_coop_dedicated)
-		coop_console::open();
-
-	// A process with no visible window is the first thing Windows 11 throttles: the timer falls back to 15.6 ms (the frame's
-	// Sleep makes 22 frames of the 30) and EcoQoS moves it to the slow cores. Loaded by hand, _WIN32_WINNT is older than this.
-	typedef BOOL(WINAPI* set_process_information)(HANDLE, int, PVOID, DWORD);
-	const set_process_information set_information = reinterpret_cast<set_process_information>(
-		GetProcAddress(GetModuleHandleA("kernel32.dll"), "SetProcessInformation"));
-	if (set_information)
-	{
-		// PROCESS_POWER_THROTTLING_STATE: version 1, the execution speed (1) and the timer resolution (4) under control, neither on
-		struct { ULONG version, control_mask, state_mask; } state = { 1, 1 | 4, 0 };
-		set_information(GetCurrentProcess(), 4 /* ProcessPowerThrottling */, &state, sizeof(state));
-	}
-}
 
 int APIENTRY WinMain_impl(HINSTANCE hInstance,
                           HINSTANCE hPrevInstance,
@@ -1073,7 +991,7 @@ int APIENTRY WinMain_impl(HINSTANCE hInstance,
 #else // DEDICATED_SERVER
 	Debug._initialize(false);
 #endif // DEDICATED_SERVER
-	coop_headless_read_key(lpCmdLine);
+	coop_headless_read_key(lpCmdLine); // coop: a server's process is known before the mutex, the splash and the core
 
 	if (!IsDebuggerPresent())
 	{
@@ -1207,14 +1125,11 @@ int APIENTRY WinMain_impl(HINSTANCE hInstance,
 	// g_temporary_stuff = &trivial_encryptor::decode;
 
 	compute_build_id();
-	Core._initialize("xray", g_coop_dedicated ? coop_console::log_line : NULL, TRUE, fsgame[0] ? fsgame : NULL);
+	Core._initialize("xray", coop_process_log_callback(), TRUE, fsgame[0] ? fsgame : NULL);
 	renderdoc_initialize();
-	if (g_coop_dedicated)
-		Core.ParamsData.set(ECoreParams::nosound); // Anomaly Coop: and no Steam, the host's process holds it for this PC
-	else if (g_dedicated_server)
-		psSoundSilent = true; // Anomaly Coop: the same, and the game of a level needs its sounds, nobody to hear them
-	else
-		coop_steam_overlay_start();
+	coop_process_configure_sound(); // coop: a server's process plays nothing
+	if (!g_dedicated_server)
+		coop_steam_overlay_start(); // coop: before the first D3D device, so the overlay hooks it
 
 	InitSettings();
 	// RayLink: "RayLink Engine b28 - S.T.A.L.K.E.R. Anomaly 1.5.3 (based on X-Ray Monolith v1.5.3)"

@@ -328,7 +328,7 @@ void CEngineAPI::CreateRendererList()
 
 	// Anomaly Coop: a map server does not probe the GPU, that loads the video driver for nothing: R4 is what this exe links,
 	// on WARP (dx10HW.cpp). xrRender is attached in Initialize.
-	if (g_coop_headless)
+	if (g_dedicated_server)
 	{
 		vid_quality_token = xr_alloc<xr_token>(2);
 		vid_quality_token[0].id = 0;

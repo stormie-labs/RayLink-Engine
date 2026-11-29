@@ -36,7 +36,7 @@ CScriptIniFile* reload_system_ini()
 void section_for_each(CScriptIniFile* self, ::luabind::functor<bool> functor)
 {
 	typedef CInifile::Root sections_type;
-	// Anomaly Coop: read through the const object. The non-const sections() gives the object's own copy for a write, and scripts
+	// coop: read through the const object. The non-const sections() gives the object's own copy for a write, and scripts
 	// walk system_ini() with this: it would take its own copy of system.ltx just to be read.
 	const sections_type& sections = static_cast<const CInifile*>(self)->sections();
 
@@ -127,7 +127,7 @@ int get_modded_exes_version() {
 	return result;
 }
 
-// RayLink: the name of this exe build starts with the engine's ("RayLink Engine b28 (Modded Exes MT-TEST)"). The
+// coop: the name of this exe build starts with the engine's ("RayLink Engine b28 (Modded Exes MT-TEST)"). The
 // modded exes flavour stays in it: scripts detect the MT variant by find("MT") (modded_exes_migration.script applies
 // the MT console defaults that way). The version number functions above stay as they are: mods compare
 // MODDED_EXES_VERSION to enable features.
@@ -135,7 +135,7 @@ LPCSTR get_modded_exes_name() {
 	return RAYLINK_ENGINE_VERSION " (Modded Exes MT-TEST)";
 }
 
-// RayLink: for scripts. raylink_engine_version() = "RayLink Engine b28" (or "RayLink Engine dev"),
+// coop: for scripts. raylink_engine_version() = "RayLink Engine b28" (or "RayLink Engine dev"),
 // raylink_engine_build() = "28" (or "dev" for a development build).
 LPCSTR raylink_engine_version() {
 	return RAYLINK_ENGINE_VERSION;
@@ -239,7 +239,7 @@ void CScriptIniFile::script_register(lua_State* L)
 		def("get_modded_exes_version", &get_modded_exes_version),
 		def("get_modded_exes_name", &get_modded_exes_name),
 
-		// RayLink: which engine runs the game
+		// coop: which engine runs the game
 		def("raylink_engine_version", &raylink_engine_version),
 		def("raylink_engine_build", &raylink_engine_build),
 
