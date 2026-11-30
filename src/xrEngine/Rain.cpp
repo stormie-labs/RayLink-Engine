@@ -187,7 +187,7 @@ void CEffect_Rain::OnFrame()
 #ifdef DEDICATED_SERVER
     return;
 #endif
-	if (g_coop_headless)
+	if (g_dedicated_server)
 		return; // Anomaly Coop: no drops to see, no sound to hear
 
 	// Parse states
@@ -265,7 +265,7 @@ extern float r_rain_k;
 void CEffect_Rain::UpdateItems()
 {
 	PROF_EVENT("CEffect_Rain::UpdateItems");
-	if (g_coop_headless)
+	if (g_dedicated_server)
 		return; // Anomaly Coop: and no ray casts for them
 
 	xrCriticalSectionGuard guard(&rainCS);

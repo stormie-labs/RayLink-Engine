@@ -1,5 +1,5 @@
 #pragma once
-// Anomaly Coop (TZ R74, section 6.16): script files of zero bytes. Pure rules, no engine types (tests/test_script_file_rules.cpp).
+// coop: script files of zero bytes. Pure rules, no engine types (tests/test_script_file_rules.cpp).
 // GAMMA removes a script by shipping an empty file over it, and axr_main.on_game_start skips files of size 0. A script that
 // asks for such a module by name (the _G.__index loader, CScriptEngine::process_file_if_exists) loaded the empty file into a
 // namespace: the header was copied into a buffer of header + body bytes, one short of the terminator, and strncpy_s stopped
