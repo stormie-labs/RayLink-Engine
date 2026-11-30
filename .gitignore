@@ -38,3 +38,19 @@ compressor/mod/
 # emacs temp file
 \#*\#
 *~
+
+# Internal project documentation is maintained privately, not in public snapshots.
+/HEADLESS_AUDIT.md
+/src/xrGame/coop/README.md
+/AGENTS.md
+/CLAUDE.md
+/TZ.md
+/SPEC.md
+/DESIGN.md
+/MODLOG.md
+/docs/CODE_RULES.md
+/docs/TESTERS.md
+/docs/plans/
+/docs/reviews/
+/logic-md/
+/temp/
