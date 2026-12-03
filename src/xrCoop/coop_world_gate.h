@@ -1,8 +1,7 @@
 // Anomaly Coop — game messages for a world that is not there.
 //
-// Live crash 2026-10-23 20:00 (build 9, GAMMA): a client at a level exit asked the group to change level; while the host
-// built the new level (CLevel::CLevel() in the log) the session kept pumping (CGamePersistent::OnFrame -> Session::update
-// -> run_pending), a PlayerVitals reached coop_equip.cpp store_vitals and ai().alife() had no simulator: access violation.
+// While the host builds a new level (CLevel::CLevel()) the session keeps pumping (CGamePersistent::OnFrame -> Session::update
+// -> run_pending): a PlayerVitals reaching coop_equip.cpp store_vitals would find ai().alife() without a simulator.
 // The same window opens at a load, at a client's entry (a client in the main menu, choosing a character, gets what the
 // host sends everybody) and in the main menu. 100+ call sites of ai().alife() / Level() / Actor() cannot each carry the
 // right check, so the session carries one rule for all game messages:
@@ -13,10 +12,9 @@
 //    (it needs the world and changes it: a request, a report of a change, an ordered delta);
 //  - the game tells the WORLD of this machine at the moment a handler is due (Session::set_world_gate): Up (the level
 //    stands and the simulator and the local actor exist), Hole (the host's world is not there right now: it is being
-//    built or torn down), Absent (a client that is not in the host's world: connecting, choosing a character, loading, or
-//    its level gone; what the host sends then is of a world it does not have, the host sends the state again at its join);
-//  - decide(need, world): Free always runs; in an Up world everything runs; a Drop message is dropped when the world is
-//    not Up; a Hold message waits in a queue on the host (Hole) and is dropped on a client (Absent).
+//    built or torn down), Joining (a client receiving or loading its world), or Absent (no current world or join);
+//  - Free runs without a world. A Hold message waits in a Hole. During a client's join, only lifecycle messages
+//    for the current epoch and level wait. Other messages that require a world are dropped.
 //
 // Held messages are stamped with the world epoch they were received in (coop_session.h set_world_epoch, R2 I1). When the
 // world is back they run in arrival order, before anything newer, if the epoch is the same; if it moved on they are void
@@ -31,11 +29,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <map>
 #include <memory>
 #include <utility>
 #include <vector>
 
 #include "coop_protocol.h" // Msg
+#include "coop_online_reconcile_rules.h"
 
 namespace coop
 {
@@ -90,19 +90,19 @@ inline Need need_of(Msg type)
 	case Msg::RestState:
 	case Msg::RestSleep:
 	case Msg::PlayerRules: // survival rules: stored
-	case Msg::DebugState: // protocol 29: the newest state is kept, the flags are the process's (psActorFlags), no world needed
+	case Msg::DebugState: // the newest state is kept, the flags are the process's (psActorFlags), no world needed
 	case Msg::PlayerDied: // relay and a log line
 
-	// --- F3a: the tables and the barrier keep their own books (coop_levels, coop_join), a map server's state is a number
+	// --- the tables and the barrier keep their own books (coop_levels, coop_join), a map server's state is a number
 	case Msg::LevelMap: // the newest table is kept; a loading client applies it when its world is there
 	case Msg::LevelMoveResult: // the answer to a request of a player who is in a world
 	case Msg::LevelFlush: // a map server answers from its own world; a hole there means it is loading
-	case Msg::LevelJournalAck: // R32 W3: the world's answer to a journal batch, applied by the map server in order
+	case Msg::LevelJournalAck: // the world's answer to a journal batch, applied by the map server in order
 	case Msg::Tunnel: // the inner packet passes its own need_of when it is taken out
 	case Msg::MapServerState:
 	case Msg::MapServerOrder:
 	case Msg::LoadWait: // the loading screen is exactly the time there is no world: the barrier must run in the hole
-	case Msg::StateDump: return Need::Free;
+		return Need::Free;
 
 	// --- snapshots and events: the sender sends the next one, or the news is stale when the world is back
 	case Msg::WorldLoaded: // a client's load of a world the host is leaving
@@ -129,12 +129,12 @@ inline Need need_of(Msg type)
 	case Msg::ZoneState: // the host sends the zones again when a client is live (host_on_peer_ready)
 	case Msg::MoneyBalance: // the host sends the balance again when its player is live (host_on_peer_in_world)
 	case Msg::DeathMarker:
-	case Msg::MonsterEffect: // audit A5: an effect of a moment, on a monster of a world that is up
-	case Msg::LevelXferDown: // F3a: the world server repeats it until it is acknowledged
+	case Msg::MonsterEffect: // an effect of a moment, on a monster of a world that is up
+	case Msg::LevelXferDown: // the world server repeats it until it is acknowledged
 	case Msg::LevelBrain: // 1 Hz, the next one replaces it
 	case Msg::LevelHash: // every 10 s
-	case Msg::VehicleInput: // F5: the driver sends his keys again at a change and every 200 ms
-	case Msg::VehicleState: // F5: the decider sends a car's state again; a car of a world that is gone is nobody's
+	case Msg::VehicleInput: // the driver sends his keys again at a change and every 200 ms
+	case Msg::VehicleState: // the decider sends a car's state again; a car of a world that is gone is nobody's
 	case Msg::LevelResync: return Need::Drop;
 
 	// --- requests, reports of a change and the host's ordered deltas
@@ -144,6 +144,8 @@ inline Need need_of(Msg type)
 	case Msg::EntitySpawn:
 	case Msg::EntityDestroy:
 	case Msg::EntitySwitch:
+	case Msg::OnlineSetComplete:
+	case Msg::StateDump:
 	case Msg::EntityEvent:
 	case Msg::EntityParent:
 	case Msg::EntityDied:
@@ -172,14 +174,14 @@ inline Need need_of(Msg type)
 	case Msg::TradeOp:
 	case Msg::CheckpointClaim:
 	case Msg::RestRequest:
-	case Msg::LevelMove: // F3a: a player's leave is a request that changes the world; it waits in a hole, not dropped
-	case Msg::LevelSnapshot: // F3a: a map server's state and its halves of a transfer are deltas, in order
+	case Msg::LevelMove: // a player's leave is a request that changes the world; it waits in a hole, not dropped
+	case Msg::LevelSnapshot: // a map server's state and its halves of a transfer are deltas, in order
 	case Msg::LevelEntity:
-	case Msg::LevelJournal: // R32 W3: a map server's ordered journal batch, held in a hole like LevelEntity
+	case Msg::LevelJournal: // a map server's ordered journal batch, held in a hole like LevelEntity
 	case Msg::LevelXferUp:
-	case Msg::LoadReady: // F3a: the same epoch is played after the world is up (plan §1.5 step 7)
-	case Msg::VehicleReq: // F5: a request for a seat, as ReqTake; the decider checks the body and the car when it runs
-	case Msg::VehicleSeat: // F5: the decider's ordered answer, as ReqResult (a player who comes to the map gets the seats again)
+	case Msg::LoadReady: // the same epoch is played after the world is up
+	case Msg::VehicleReq: // a request for a seat, as ReqTake; the decider checks the body and the car when it runs
+	case Msg::VehicleSeat: // the decider's ordered answer, as ReqResult (a player who comes to the map gets the seats again)
 	case Msg::StateDumpRequest: return Need::Hold;
 
 	default: break;
@@ -192,14 +194,15 @@ enum class World : uint8_t
 {
 	Up, // the level stands, the simulator and the local actor exist; for a client also: it is live in the host's world
 	Hole, // host: no world right now (a level is being built or torn down); a world comes back
-	Absent, // client: not in the host's world (menu, character choice, receiving, loading, or its level gone)
+	Absent, // client: not joining and not in the host's world
+	Joining, // receiving or loading a world; lifecycle messages need a matching stamp
 };
 
 enum class Act : uint8_t
 {
 	Run, // call the handler now
 	Drop, // never call it; counted
-	Hold, // keep it for the world's return (host only), counted
+	Hold, // keep it for the world's return, counted
 };
 
 inline Act decide(Need need, World world)
@@ -210,6 +213,20 @@ inline Act decide(Need need, World world)
 		return Act::Drop;
 	// Hold, and an unclassified message (safe: it never touches a missing world)
 	return world == World::Hole ? Act::Hold : Act::Drop;
+}
+
+inline bool lifecycle(Msg type)
+{
+	return type == Msg::EntitySpawn || type == Msg::EntityDestroy || type == Msg::EntitySwitch || type == Msg::EntityDied;
+}
+
+inline Act decide(Msg type, World world, online_reconcile::Stamp packet, online_reconcile::Stamp current)
+{
+	if (world == World::Joining && lifecycle(type))
+		return online_reconcile::matches(packet, current) ? Act::Hold : Act::Drop;
+	if (world == World::Up && packet.level != kNoLevel && !online_reconcile::matches(packet, current))
+		return Act::Drop;
+	return decide(need_of(type), world);
 }
 
 struct Limits
@@ -225,6 +242,7 @@ struct Held
 	uint64_t conn = 0; // the session's connection serial of the sender
 	uint16_t type = 0;
 	uint32_t epoch = 0; // the world epoch it was received in
+	uint16_t level = kNoLevel; // only client lifecycle messages carry a level stamp
 	uint64_t at_ms = 0;
 	std::shared_ptr<std::vector<uint8_t>> bytes;
 };
@@ -237,6 +255,12 @@ struct HoldStats
 	uint64_t expired = 0; // waited longer than Limits::max_age_ms
 	uint64_t evicted = 0; // pushed out by the entry or byte limit
 	uint64_t gone = 0; // its sender left meanwhile
+};
+
+struct HoldLosses
+{
+	uint64_t evicted = 0;
+	uint64_t voided = 0;
 };
 
 class HoldQueue
@@ -252,6 +276,11 @@ public:
 	size_t size() const { return m_q.size(); }
 	size_t bytes() const { return m_bytes; }
 	const HoldStats& stats() const { return m_stats; }
+	HoldLosses losses(Msg type) const
+	{
+		const auto it = m_losses.find(uint16_t(type));
+		return it == m_losses.end() ? HoldLosses{} : it->second;
+	}
 
 	// Keeps `h` at the back. Over the entry or byte limit the OLDEST entries go (the newest are the likeliest to still be
 	// meant). Returns how many went. One packet over the byte limit alone is not kept at all.
@@ -262,6 +291,7 @@ public:
 		if (size > m_limits.max_bytes)
 		{
 			++m_stats.evicted;
+			++m_losses[h.type].evicted;
 			return 1;
 		}
 		m_bytes += size;
@@ -270,6 +300,7 @@ public:
 		while (!m_q.empty() && (m_q.size() > m_limits.max_entries || m_bytes > m_limits.max_bytes))
 		{
 			m_bytes -= m_q.front().bytes ? m_q.front().bytes->size() : 0;
+			++m_losses[m_q.front().type].evicted;
 			m_q.pop_front();
 			++evicted;
 		}
@@ -283,15 +314,22 @@ public:
 	template <class Ready, class Run>
 	size_t drain(uint32_t epoch, uint64_t now_ms, Ready ready, Run run)
 	{
+		return drain(online_reconcile::Stamp{epoch}, now_ms, ready, run);
+	}
+
+	template <class Ready, class Run>
+	size_t drain(online_reconcile::Stamp world, uint64_t now_ms, Ready ready, Run run)
+	{
 		size_t ran = 0;
 		while (!m_q.empty() && ready())
 		{
 			Held h = std::move(m_q.front());
 			m_bytes -= h.bytes ? h.bytes->size() : 0;
 			m_q.pop_front();
-			if (h.epoch != epoch)
+			if (h.epoch != world.epoch || (h.level != kNoLevel && !online_reconcile::matches({h.epoch, h.level}, world)))
 			{
 				++m_stats.void_epoch;
+				++m_losses[h.type].voided;
 				continue;
 			}
 			if (now_ms > h.at_ms && now_ms - h.at_ms > m_limits.max_age_ms)
@@ -313,21 +351,11 @@ public:
 	// The world epoch moved on: what was made in another one is void now, not when the world comes back. Returns how many.
 	size_t purge(uint32_t epoch)
 	{
-		size_t voided = 0;
-		for (auto it = m_q.begin(); it != m_q.end();)
-		{
-			if (it->epoch == epoch)
-			{
-				++it;
-				continue;
-			}
-			m_bytes -= it->bytes ? it->bytes->size() : 0;
-			it = m_q.erase(it);
-			++voided;
-		}
-		m_stats.void_epoch += voided;
-		return voided;
+		return purge_unless([epoch](const Held& h) { return h.epoch == epoch; });
 	}
+
+	// A fresh join replaces even a previous attempt at the same epoch and level.
+	void void_client_holds() { purge_unless([](const Held& h) { return h.level == kNoLevel; }); }
 
 	// The session ended: nothing is kept.
 	void clear()
@@ -336,11 +364,38 @@ public:
 		m_bytes = 0;
 	}
 
+	void reset_stats()
+	{
+		m_stats = {};
+		m_losses.clear();
+	}
+
 private:
+	template <class Keep>
+	size_t purge_unless(Keep keep)
+	{
+		size_t voided = 0;
+		for (auto it = m_q.begin(); it != m_q.end();)
+		{
+			if (keep(*it))
+			{
+				++it;
+				continue;
+			}
+			m_bytes -= it->bytes ? it->bytes->size() : 0;
+			++m_losses[it->type].voided;
+			it = m_q.erase(it);
+			++voided;
+		}
+		m_stats.void_epoch += voided;
+		return voided;
+	}
+
 	Limits m_limits;
 	std::deque<Held> m_q;
 	size_t m_bytes = 0;
 	HoldStats m_stats;
+	std::map<uint16_t, HoldLosses> m_losses; // limited to the message type space, cleared with session statistics
 };
 } // namespace wgate
 } // namespace coop

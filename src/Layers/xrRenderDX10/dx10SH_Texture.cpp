@@ -511,7 +511,7 @@ void CTexture::Load()
 	}
 
 	// Anomaly Coop: a map server loads no texture. The guard of the old path (xrRender/SH_Texture.cpp) was never brought here.
-	if (g_coop_headless)
+	if (g_dedicated_server)
 	{
 		PostLoad();
 		flags.bLoading = false;

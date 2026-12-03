@@ -898,7 +898,8 @@
     </Manifest>
   </ItemDefinitionGroup>
   <ItemGroup>
-    <ClInclude Include="..\xrGame\coop\srv\coop_host_console.h" />
+    <ClInclude Include="coop_process.h" />
+    <ClInclude Include="srv\coop_host_console.h" />
     <ClInclude Include="..\3rd party\discord\achievement_manager.h" />
     <ClInclude Include="..\3rd party\discord\activity_manager.h" />
     <ClInclude Include="..\3rd party\discord\application_manager.h" />
@@ -1017,7 +1018,9 @@
     <ClInclude Include="_d3d_extensions.h" />
   </ItemGroup>
   <ItemGroup>
-    <ClCompile Include="..\xrGame\coop\srv\coop_host_console.cpp" />
+    <ClCompile Include="hostplay\coop_steam_process.cpp" />
+    <ClCompile Include="srv\coop_host_console.cpp" />
+    <ClCompile Include="srv\coop_server_process.cpp" />
     <ClCompile Include="..\3rd party\discord\achievement_manager.cpp" />
     <ClCompile Include="..\3rd party\discord\activity_manager.cpp" />
     <ClCompile Include="..\3rd party\discord\application_manager.cpp" />
@@ -1222,7 +1225,7 @@
     <ProjectReference Include="..\3rd party\OpenAL-new\OpenAL-new.vcxproj">
       <Project>{10d13331-3282-43f9-bea0-150d80388b52}</Project>
     </ProjectReference>
-    <ProjectReference Include="..\3rd party\optick\optick.vcxproj">
+    <ProjectReference Include="..\3rd party\optick\optick.vcxproj" Condition="'$(Platform)' == 'x64' And ('$(Configuration)' == 'ProfiledDX11' Or '$(Configuration)' == 'VerifiedDX11' Or '$(Configuration)' == 'VerifiedDX11ASAN' Or '$(Configuration)' == 'VerifiedDX8' Or '$(Configuration)' == 'VerifiedDX9')">
       <Project>{4ddc8f7a-3b57-4250-9404-d2ee1991be78}</Project>
     </ProjectReference>
   </ItemGroup>

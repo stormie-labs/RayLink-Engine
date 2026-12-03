@@ -209,6 +209,10 @@ public:
 	// Anomaly Coop (parity audit W5): a client's sky strikes only on the host's word, and the host tells of each bolt.
 	virtual bool OnThunderboltFollows() { return false; }
 	virtual void OnThunderbolt(LPCSTR id, float period, float duration, u32 seed) {}
+	// coop: called before the work of a window switch (CRenderDevice::OnWM_Activate: in exclusive fullscreen the swap chain
+	// leaves or takes the display). It blocks the main thread inside the window message, for many seconds on some systems; the
+	// game layer keeps its co-op session link alive meanwhile, as through a device reset.
+	virtual void OnWindowSwitchBegin() {}
 
 	struct pda_data
 	{
@@ -238,12 +242,10 @@ public:
 	virtual void DestroyInternal(bool bForce) = 0;
 };
 
+// coop: also set by a server's windowless process (-coop_mapserver, -coop_dedicated) at its key, before anything starts:
+// that process runs the single player game with ALife, Lua and the object logic, and skips only what a screen needs
 extern ENGINE_API bool g_dedicated_server;
-// Anomaly Coop: -coop_mapserver, the windowless process of the game that leads a level on the host's PC. It sets
-// g_dedicated_server for what that saves (textures, level visuals, particles), but it runs the single player game with
-// ALife, Lua and the object logic, so the game's own paths read both flags (HEADLESS_AUDIT.md).
-extern ENGINE_API bool g_coop_headless;
-// Anomaly Coop: -coop_dedicated: that process with a console window, as the world server without a player (docs/DEDICATED_HOST.md).
+// coop: -coop_dedicated: that process with a console window, as the world server without a player (docs/DEDICATED_HOST.md).
 extern ENGINE_API bool g_coop_dedicated;
 extern ENGINE_API IGame_Persistent* g_pGamePersistent;
 #endif //IGame_PersistentH
