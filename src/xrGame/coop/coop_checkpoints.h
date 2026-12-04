@@ -53,7 +53,7 @@ void reset(); // session started / ended (sync::on_session_started, sync::reset)
 void frame(); // main thread, every frame (sync::frame)
 void print_status(); // coop_status section (sync::print_status)
 void register_console(); // from coop::register_console_commands
-// Fills coop.checkpoint; called by coop_checkpoints_script_registrator once the `coop` table exists.
+// Fills coop.checkpoint; called by script::register_raw once the `coop` table exists.
 void register_lua(lua_State* L);
 
 // --- host (in a session; false / nothing otherwise). Messages and callbacks go out from frame(), so these may run
@@ -89,7 +89,7 @@ const checkpoint::Slot* host_slot(u16 character);
 // without a host world.
 struct SourceRef
 {
-	u16 character = 0xffff;
+	u16 character = coop::kNoId;
 	u16 source = checkpoint::kNoSource;
 	checkpoint::Kind kind = checkpoint::Kind::None;
 };
@@ -101,10 +101,3 @@ void host_record_sources(xr_vector<SourceRef>& out);
 bool get(u16 local_id, checkpoint::Record& out);
 } // namespace checkpoints
 } // namespace coop
-
-// Script export entry (export_classes, right after coop_script_registrator made the `coop` table): coop.checkpoint
-// and coop.rest (coop_checkpoints_lua.cpp).
-struct coop_checkpoints_script_registrator
-{
-	DECLARE_SCRIPT_REGISTER_FUNCTION
-};

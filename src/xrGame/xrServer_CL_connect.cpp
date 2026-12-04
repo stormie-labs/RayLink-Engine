@@ -4,6 +4,7 @@
 #include "xrserver_objects.h"
 #include "xrServer_Objects_Alife_Monsters.h"
 #include "Level.h"
+#include "coop/coop_spawn_commit.h" // coop: correlate initial local bodies with their deferred ALife switches
 
 
 void xrServer::Perform_connect_spawn(CSE_Abstract* E, xrClientData* CL, NET_Packet& P)
@@ -61,7 +62,7 @@ void xrServer::Perform_connect_spawn(CSE_Abstract* E, xrClientData* CL, NET_Pack
 	}
 	//-----------------------------------------------------
 	E->s_flags = save;
-	SendTo(CL->ID, P, net_flags(TRUE,TRUE));
+	if (coop::spawn_commit::stamp_local_spawn(P, E, CL == GetServerClient(), true)) SendTo(CL->ID, P, net_flags(TRUE,TRUE)); // coop: only the local connection completes a deferred switch
 	E->net_Processed = TRUE;
 }
 

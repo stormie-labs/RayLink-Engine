@@ -484,10 +484,15 @@ LJ_FUNCA EXCEPTION_DISPOSITION lj_err_unwind_win64(EXCEPTION_RECORD *rec,
       ** (including ourselves) again with EH_UNWINDING set. Then set
       ** rsp = cf, rax = errcode and jump to the specified target.
       */
+      // coop: RtlUnwindEx writes into the CONTEXT it is given while it unwinds, so it gets the dispatcher's scratch
+      // copy, never ctx: after a hardware fault or under a debugger ctx is the record KiUserExceptionDispatcher's frame
+      // is unwound from, and once clobbered newer Windows unwinders loop on that frame forever.
+      UNUSED(ctx);
       RtlUnwindEx(cf, (void *)((cframe_unwind_ff(cf2) && errcode != LUA_YIELD) ?
 			       lj_vm_unwind_ff_eh :
 			       lj_vm_unwind_c_eh),
-		  rec, (void *)(uintptr_t)errcode, ctx, dispatch->HistoryTable);
+		  rec, (void *)(uintptr_t)errcode, dispatch->ContextRecord,
+		  dispatch->HistoryTable);
       /* RtlUnwindEx should never return. */
     }
   }

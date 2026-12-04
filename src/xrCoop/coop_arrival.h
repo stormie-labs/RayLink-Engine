@@ -1,12 +1,11 @@
 // Anomaly Coop — a client's character arriving on a new level: where it stands, how healthy it is, and the journal of the
-// transition window (live report 2026-11-07: a G.A.M.M.A. client walked through a level changer with the group, lost
-// health and broke a leg).
+// transition window (a client that walks through a level changer with the group must not lose health or break a leg).
 //
 // Where. The host puts each moving client's character beside the level changer's point (coop_join.cpp host_place_movers,
 // 1.5 m around it) and a late one beside the host (bring_proxy_to_level) at the height of that point: the host still stands
 // on the old level and has no ground of the new one. Single player puts the actor on the designer's point itself. On a
-// slope, at a wall or at a cliff the point beside it is in the air (a fall: GAMMA's Body Health System gives a fall to a
-// leg) or under the ground (the actor's feet in the hill: he drops through the level). The host marks such a character
+// slope, at a wall or at a cliff the point beside it is in the air (a fall: a mod's body health
+// script gives a fall to a leg) or under the ground (the actor's feet in the hill: he drops through the level). The host marks such a character
 // (`placed = 1` in the [coop] block of its custom data, mark_placed); the client, once its new level graph is loaded
 // (alife_storage_manager.cpp, after the objects are registered), puts its actor on the ground with place(): its own point
 // when the AI map has ground under it within [-kMaxDrop, +kMaxRise], else the first of the host's ring around the level
@@ -14,8 +13,8 @@
 //
 // Health. The role swap gave the client's actor the health of its NPC proxy on the host (an unharmable stalker, 1.0) and
 // only after the client went live coop_equip.cpp client_restore_vitals set the player's own health: a drop of up to 0.95
-// in one frame, which every script that watches the health (GAMMA's Body Health System: a hit on a random body part, 5
-// points break a leg) takes for damage. The actor now spawns with the health of the player's last report (spawn_health).
+// in one frame, which every script that watches the health (a mod's body health script: a hit on a random body part
+// that may break a leg) takes for damage. The actor now spawns with the health of the player's last report (spawn_health).
 //
 // Journal. One line per player per transition (rate-limited by the caller): the vitals before leaving and kWindowMs after
 // arriving, and where the health went in between: hits (what, how much, by whom, which bone; dropped ones counted), co-op
@@ -37,7 +36,7 @@ namespace coop
 {
 namespace arrival
 {
-constexpr float kLift = 0.2f; // above the AI map's plane: a drop of 0.2 m (2 m/s), far below GAMMA's crash speed of 15 m/s
+constexpr float kLift = 0.2f; // above the AI map's plane: a drop of 0.2 m (2 m/s), far below a fall that hurts
 constexpr float kMaxRise = 1.5f; // ground this much above the point still counts (the point is inside the slope)
 constexpr float kMaxDrop = 3.f; // ... and this much below it (the point is above the slope); further: another floor or a cliff
 constexpr float kRing = 1.5f; // the host's ring around the level changer's point (coop_join.cpp host_place_movers)
@@ -83,14 +82,19 @@ inline const char* how_name(How h)
 	return "?";
 }
 
+// Ground at height `ground_y` counts as the ground under a point at height `y`: at most kMaxRise above it (the point is inside
+// the slope) and kMaxDrop below it (the point is above the slope); further it is another floor or the foot of a cliff.
+inline bool in_band(float y, float ground_y)
+{
+	return std::isfinite(ground_y) && ground_y <= y + kMaxRise && ground_y >= y - kMaxDrop;
+}
+
 // One candidate: the ground under it within the band, and the candidate put on it.
 inline bool on_ground(const Point& c, const Ground& ground, Point& out, float& ground_y, uint32_t& vertex)
 {
 	float gy = 0.f;
 	uint32_t v = 0xffffffffu;
-	if (!ground || !ground(c.x, c.y + kMaxRise, c.z, gy, v) || !std::isfinite(gy))
-		return false;
-	if (gy > c.y + kMaxRise || gy < c.y - kMaxDrop)
+	if (!ground || !ground(c.x, c.y + kMaxRise, c.z, gy, v) || !in_band(c.y, gy))
 		return false;
 	out = c;
 	out.y = gy + kLift;
@@ -144,6 +148,218 @@ inline Placed place(const Point& own, const Point& anchor, const Ground& ground)
 	return p;
 }
 
+// --- a respawn point on the ground
+
+enum class Settle : uint8_t
+{
+	Ground, // on the ground under the point (the plane of that vertex)
+	Vertex, // no ground within the band, or it is the floor below the point's own: at the vertex the point was stored with
+	AsIs, // no ground and no vertex: the point as it is
+};
+
+// Ground found more than this under a point is not the floor it was stored on when the point's own vertex lies more than this
+// over that ground and nearer the point's height (a stair, a landing, an upper storey whose own floor has no vertex in the
+// point's cell, with the floor below in it). Below this, a start kLift over the found ground clears what lies between: the
+// actor's character stands on a wheel of 0.3 m radius (actor.ltx ph_box sizes), which climbs out of 0.5 m of a step.
+constexpr float kOtherFloor = 0.5f;
+
+// The ground at `ground_y` under a point at `y` is the floor below the one of its own vertex at `own_y`.
+inline bool floor_below(float y, float ground_y, float own_y)
+{
+	return std::isfinite(own_y) && ground_y < y - kOtherFloor && own_y - ground_y > kOtherFloor &&
+		std::fabs(own_y - y) < y - ground_y;
+}
+
+struct Settled
+{
+	Point at;
+	Settle how = Settle::AsIs;
+	uint32_t vertex = 0xffffffffu;
+};
+
+inline const char* settle_name(Settle s)
+{
+	switch (s)
+	{
+	case Settle::Ground: return "on the ground under it";
+	case Settle::Vertex: return "at its own vertex";
+	case Settle::AsIs: return "as it is";
+	}
+	return "?";
+}
+
+// Where a player comes back to life: the point a respawn chose (a checkpoint, the anchor, the arrival point, where the body
+// lies) is put where an AI vertex is walkable, as a placed arrival is. A stored position is not always on the ground: a
+// checkpoint keeps where the actor stood (a stair, a ledge without a vertex), a body sinks into a floor, a server entity's
+// position may be stale; on a level with floors above each other such a point can be under the floor it belongs to. On the
+// ground under it within the band its height is that vertex's plane (the respawn adds its own lift); else, at `own`: the
+// vertex the point was stored with (its centre on its plane) when there is one; else the point stays as it is. The ground
+// under it gives way to `own` when it is the floor below the point's own (floor_below): the probe takes the nearest vertex
+// of the point's cell at or below it, and on a stair or a landing whose cell has no vertex of its own that is the floor
+// under it.
+// A point already on its ground keeps where it is across and takes the plane's height: a vertex plane runs through a stair's
+// steps (a tread is at most half a rise over it, under kLift).
+inline Settled settle(const Point& p, const Ground& ground, const Point* own, uint32_t own_vertex)
+{
+	Settled s;
+	s.at = p;
+	float gy = 0.f;
+	uint32_t v = 0xffffffffu;
+	Point lifted;
+	if (on_ground(p, ground, lifted, gy, v) && !(own && v != own_vertex && floor_below(p.y, gy, own->y)))
+	{
+		s.at.y = gy;
+		s.how = Settle::Ground;
+		s.vertex = v;
+		return s;
+	}
+	if (own)
+	{
+		s.at = *own;
+		s.how = Settle::Vertex;
+		s.vertex = own_vertex;
+	}
+	return s;
+}
+
+// A vertex's centre on its plane (CLevelGraph::vertex_position): where a rule that takes a vertex stands a player. false: no
+// such vertex on this AI map.
+using Centre = std::function<bool(uint32_t vertex, Point& at)>;
+
+// The vertex of a point's own floor among the cells around it, for a point that comes without the vertex it was stored with
+// (a respawn ordered by a process that has no AI map of its level). A query of the point's own cell cannot find it in the case
+// floor_below names: that cell holds only the floor below (a stair, a landing, an upper storey whose floor has no vertex
+// there), its neighbours hold his floor. Each of the 8 cells one `cell` away is probed kOtherFloor over the point (the probe's
+// rule: the nearest vertex at or below, else the nearest above); of the vertices found, the one whose centre lies nearest the
+// point's height is his, the first found on a tie (the cells beside before the cells across a corner). false: no probe, no
+// centres, no cell size or no vertex around; `own` and `vertex` are written only when one is found.
+inline bool floor_around(const Point& p, float cell, const Ground& ground, const Centre& centre, Point& own, uint32_t& vertex)
+{
+	if (!ground || !centre || !std::isfinite(cell) || cell <= 0.f)
+		return false;
+	static const float kAround[][2] = {
+	    {1.f, 0.f}, {0.f, 1.f}, {-1.f, 0.f}, {0.f, -1.f}, {1.f, 1.f}, {-1.f, -1.f}, {1.f, -1.f}, {-1.f, 1.f}};
+	bool found = false;
+	float nearest = 0.f;
+	for (const auto& d : kAround)
+	{
+		float gy = 0.f;
+		uint32_t v = 0xffffffffu;
+		Point c;
+		if (!ground(p.x + d[0] * cell, p.y + kOtherFloor, p.z + d[1] * cell, gy, v) || !centre(v, c))
+			continue;
+		const float off = std::fabs(c.y - p.y);
+		if (!std::isfinite(off) || (found && off >= nearest))
+			continue;
+		found = true;
+		nearest = off;
+		own = c;
+		vertex = v;
+	}
+	return found;
+}
+
+// --- the guard of an arrival
+//
+// From his WorldLoaded a player's character is online on the level and the creatures that waited there through his load see
+// it at once, while his own game may not run yet: the catch-up of his join (all that went online meanwhile) can stall it for
+// seconds. The process that leads his level drops every hit on his character until his game has run kGuardGraceMs without a
+// stall (his state reports at most kGuardGapMs apart), until he acts (walks kGuardMoveM away from where his first report put
+// him, or hits something), and never longer than kGuardMaxMs after his WorldLoaded.
+constexpr uint64_t kGuardGraceMs = 3000;
+constexpr uint64_t kGuardGapMs = 1000;
+constexpr uint64_t kGuardMaxMs = 20000;
+constexpr float kGuardMoveM = 2.f;
+
+enum class GuardEnd : uint8_t
+{
+	None, // still guarded (or never began)
+	Steady, // his game ran kGuardGraceMs
+	Moved, // he walked off
+	Acted, // he hit something
+	Limit, // kGuardMaxMs since his WorldLoaded
+};
+
+inline const char* guard_end_name(GuardEnd e)
+{
+	switch (e)
+	{
+	case GuardEnd::None: return "still guarded";
+	case GuardEnd::Steady: return "his game ran steadily";
+	case GuardEnd::Moved: return "he walked off";
+	case GuardEnd::Acted: return "he hit something";
+	case GuardEnd::Limit: return "the longest guard";
+	}
+	return "?";
+}
+
+class Guard
+{
+public:
+	// His WorldLoaded at `now`.
+	void begin(uint64_t now)
+	{
+		*this = Guard();
+		entered_ = now ? now : 1;
+	}
+	bool active() const { return entered_ != 0 && end_ == GuardEnd::None; }
+	// A state report of his own machine at `at` (its time on this machine's clock), his position then.
+	void report(uint64_t at, const float pos[3])
+	{
+		if (!active() || at < entered_ || (last_ && at <= last_))
+			return; // the level he left, or a report older than the last one
+		if (!have_first_)
+		{
+			for (int i = 0; i < 3; ++i)
+				first_[i] = pos[i];
+			have_first_ = true;
+		}
+		else
+		{
+			// on the ground plane: a fall where he arrived is not a walk
+			const float dx = pos[0] - first_[0], dz = pos[2] - first_[2];
+			if (dx * dx + dz * dz >= kGuardMoveM * kGuardMoveM)
+			{
+				end_ = GuardEnd::Moved;
+				return;
+			}
+		}
+		if (!steady_since_ || at > last_ + kGuardGapMs)
+			steady_since_ = at;
+		last_ = at;
+	}
+	// He hit something: he plays.
+	void acted()
+	{
+		if (active())
+			end_ = GuardEnd::Acted;
+	}
+	// True while a hit on his character is dropped. A guard whose time is over ends here (end() says why).
+	bool protects(uint64_t now)
+	{
+		if (!active())
+			return false;
+		if (now >= entered_ + kGuardMaxMs)
+			end_ = GuardEnd::Limit;
+		else if (steady_since_ && last_ >= steady_since_ + kGuardGraceMs)
+			end_ = GuardEnd::Steady;
+		return end_ == GuardEnd::None;
+	}
+	void dropped_hit() { ++dropped_; }
+	GuardEnd end() const { return end_; }
+	uint64_t entered() const { return entered_; }
+	unsigned dropped() const { return dropped_; }
+
+private:
+	uint64_t entered_ = 0;
+	uint64_t steady_since_ = 0; // the first report of the current unbroken run of reports
+	uint64_t last_ = 0; // the last report
+	float first_[3] = {0.f, 0.f, 0.f}; // where his first report put him
+	bool have_first_ = false;
+	GuardEnd end_ = GuardEnd::None;
+	unsigned dropped_ = 0;
+};
+
 // --- health
 
 // The "vitals = h,s,r,p,w,b" line the host keeps in a proxy's custom data (coop_equip.cpp store_vitals).
@@ -169,7 +385,7 @@ inline float spawn_health(const char* proxy_ini, float proxy_health)
 	return std::fmin(std::fmax(v[0], kMinSpawnHealth), 1.f);
 }
 
-// --- wounds (live 2026-11-07, round 2)
+// --- wounds
 
 constexpr float kWoundMax = 10.f; // CWound::AddHit clamps a wound's size there (Wound.cpp WOUND_MAX)
 

@@ -12,6 +12,7 @@
 #include "stdafx.h"
 #include "MonitorList.h"
 #include "../xrCoop/coop_device_rules.h"
+#include "../xrCoop/coop_device_stalls.h" // coop: the length of a long enumeration
 
 #pragma comment(lib, "cfgmgr32.lib")
 #include <cfgmgr32.h>
@@ -337,6 +338,7 @@ void fill_vid_monitor_list()
 {
     if (vid_monitor_token != nullptr)
         return;
+    const u64 coop_from = coop::device::steady_ms(); // coop: a long enumeration blocks the frame, its line says how long
 
     GdiToInfoMap friendly_map;
     BuildFriendlyNameMap(friendly_map);
@@ -379,7 +381,7 @@ void fill_vid_monitor_list()
     vid_monitor_token[N + 1].name = nullptr;
     vid_monitor_token[N + 1].id   = -1;
 
-    Msg("* vid_monitor: enumerated %u monitor(s)", N);
+    Msg("* vid_monitor: enumerated %u monitor(s)%s", N, coop::device::took(" in", coop_from, coop::device::steady_ms()).text); // coop: the length when long (coop_device_stalls.h)
 }
 
 void free_vid_monitor_list()

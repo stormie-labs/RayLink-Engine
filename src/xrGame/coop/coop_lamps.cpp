@@ -20,7 +20,7 @@ namespace
 using relay::LampEntry;
 
 // Preserve lamp publication wherever the session already kept the authority's book.
-bool publishes_lamps() { return mgr().active() && (mode().decides_world() || mode().leads_level()); }
+bool publishes_lamps() { return mgr().active() && mode().decides_here(); }
 
 xrCriticalSection g_lock; // on_changed may run on the game thread
 relay::LampBook g_book; // host, under g_lock

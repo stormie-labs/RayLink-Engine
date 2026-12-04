@@ -18,17 +18,21 @@
 #include "stdafx.h"
 #include "coop/coop_manager.h"
 #include "coop/srv/coop_dedicated.h"
+#include "coop/srv/coop_id_pool.h" // H5: a map server's new ids and creates
 #include "coop/coop_entities.h" // H-JOIN: the place of a joining player's character to the map server of its level
 #include "coop/coop_items.h" // H-ITEMTELL
 #include "coop/coop_join.h"
 #include "coop/coop_levels.h"
 #include "coop/srv/coop_mapserver.h"
+#include "coop/srv/coop_mapserver_stats.h" // the stats line of a server's process
 #include "coop/coop_net.h"
-#include "coop/coop_script.h" // H-DEATHMARK: the marker's Lua callback
+#include "coop/coop_script.h" // the marker's Lua callback
 #include "coop/coop_sync.h"
 #include "coop/coop_world.h"
-#include "coop/srv/coop_srv_join.h" // A-S6J: the server's part of the join, the feed lines
-#include "coop_host_console.h" // the @rl lines of the dedicated autostart; H-SAY: the window
+#include "coop/srv/coop_srv_join.h" // the server's part of the join, the feed lines
+#include "coop/srv/coop_srv_layer.h" // register_console, register_lua
+#include "coop/srv/coop_srv_settings.h"
+#include "../../../xrEngine/srv/coop_host_console.h" // the @rl lines of the dedicated autostart; H-SAY: the window
 #include "ai_space.h" // place_ghost: the game graph
 #include "alife_object_registry.h"
 #include "game_graph.h"
@@ -40,6 +44,7 @@
 #include "xrCoop/coop_mode.h"
 #include "xrCoop/coop_reconcile.h" // R32 A10: echo_reaches, the reporting bridge skipped (to_bridges)
 #include "xrCoop/srv/coop_operator.h"
+#include "xrCoop/srv/coop_scope.h"
 #include "xrCoop/coop_roles.h"
 #include "xrCoop/srv/coop_world_server_rules.h"
 #include "xrCoop/srv/coop_writer_seats.h" // R32 W1: the seats of the writer answers
@@ -81,9 +86,6 @@ void up_item_facts(u16 id);
 
 namespace srv
 {
-void register_console(); // srv/coop_srv_console.cpp: srv_* and the old coop_* names
-void register_lua(lua_State* L); // srv/coop_srv_script.cpp: the table srv.*
-
 namespace
 {
 // tests/test_mode_answers.cpp reads these rows and compares them with the table of tests/support/fake_mode.h
@@ -94,13 +96,22 @@ constexpr ModeAnswers kMapServer{/*actor_is_player*/ false, /*decides_world*/ fa
 constexpr ModeAnswers kServerClient{/*actor_is_player*/ true, /*decides_world*/ false, /*leads_level*/ false,
     /*group_travels*/ false, client_roles()};
 
-// The players of this process's session that a broadcast of type `type` reaches (levels::passes_to: a stream of a map to a player
-// on another one does not), queued while one loads the world.
+// The reporting level already has the fact. All other recipients pass the ordinary scope filter.
+bool passes_to(Msg type, PeerId peer)
+{
+	const auto echo = levels::echo_now();
+	if (echo != kNoLevel && mgr().active() && mode().decides_world() && levels::level_of_player(peer) == echo)
+		return false;
+	return level_passes(type, levels::split(), levels::on_host_level(peer));
+}
+
+// Queue a broadcast for a player while he loads his world.
 void to_players(Msg type, const Writer& payload, Lane lane, PeerId except)
 {
-	for (const PeerInfo& p : mgr().session().peers())
-		if (p.id != except && p.state == PeerState::Joined && levels::passes_to(type, p.id))
+	mgr().session().for_each_joined([&](const PeerInfo& p) {
+		if (p.id != except && p.state == PeerState::Joined && passes_to(type, p.id))
 			net::to_peer(p.id, type, payload, lane);
+	});
 }
 
 void stream_to_players(Msg type, const Writer& payload, PeerId except)
@@ -111,9 +122,10 @@ void stream_to_players(Msg type, const Writer& payload, PeerId except)
 		s.broadcast(Lane::Unreliable, type, payload, except);
 		return;
 	}
-	for (const PeerInfo& p : s.peers())
-		if (p.id != except && p.state == PeerState::Joined && levels::passes_to(type, p.id))
+	s.for_each_joined([&](const PeerInfo& p) {
+		if (p.id != except && p.state == PeerState::Joined && passes_to(type, p.id))
 			s.send(p.id, Lane::Unreliable, type, payload);
+	});
 }
 
 // The world server: the map servers are clients of the world: what reaches every level reaches them, a bridge that loads its world
@@ -188,7 +200,7 @@ public:
 	{
 		const auto& on = mapserver::trunk_peers().on();
 		const auto it = on.find(peer);
-		return it == on.end() ? u16(0xffff) : u16(it->second.proxy);
+		return it == on.end() ? kNoId : u16(it->second.proxy);
 	}
 	PeerId level_peer_of(u16 character) const override
 	{
@@ -285,12 +297,25 @@ writer::MapLead world_lead_of(u16 level)
 // The world server's books, as writer::world_character_seat and world_seat ask them.
 struct WorldTables
 {
+	// late binding: the writer templates read them
 	PeerId player_of(u16 character) const { return played_by(character); }
+	// late binding: the writer templates read them
 	u16 seat_of(PeerId player) const { return levels::level_of_player(player); } // the map he stands on or loads into
+	// late binding: the writer templates read them
 	u16 own_map() const { return levels::my_level(); } // its ghost's
+	// late binding: the writer templates read them
 	writer::MapLead lead_of_map(u16 level) const { return world_lead_of(level); }
+	// late binding: the writer templates read them
 	PeerId holder_of(u16 root) const { return levels::holder_of(root); } // a squad, or a living monster, granted to a map server
+	// late binding: the writer templates read them
 	u16 map_of_bridge(PeerId bridge) const { return mapserver::level_of_bridge(bridge); }
+	PeerId maker_of(u16 root) const // the map server whose ids it has: what it made (at no map: a psy phantom)
+	{
+		for (const PeerId bridge : mapserver::host_bridges())
+			if (levels::host_id_is_senders(bridge, root))
+				return bridge;
+		return kInvalidPeer;
+	}
 };
 
 writer::Writer world_writer_of(const writer::RootFacts& r)
@@ -302,8 +327,12 @@ writer::Writer world_writer_of(const writer::RootFacts& r)
 struct MapTables
 {
 	bool plays_here(u16 character) const { return played_by(character) != kInvalidPeer; } // a player of its session (his virtual peer)
+	// late binding: the writer templates read them
 	bool authors(u16 root) const { return levels::xfer_authors(root); } // granted to it, or born and flushed (W1.2b)
+	// late binding: the writer templates read them
 	bool born(u16 root) const { return levels::xfer_born(root); } // made under its slice, not flushed yet (review R32 B3)
+	// late binding: the writer templates read them
+	bool made_here(u16 root) const { return levels::xfer_made_here(root); } // an id of its own pool
 };
 
 writer::Writer map_writer_of(const writer::RootFacts& r)
@@ -318,6 +347,7 @@ class WorldServerMode final : public ModeWithAnswers
 public:
 	WorldServerMode() : ModeWithAnswers(kWorldServer) {}
 	const char* name() const override { return "world server"; }
+	uint32_t map_capacity(uint32_t players) const override { return settings::map_capacity(players); }
 
 	writer::Writer writer_of(const writer::RootFacts& r) const override { return world_writer_of(r); } // R32 W1
 
@@ -380,6 +410,8 @@ public:
 	}
 	void frame() override
 	{
+		PROF_EVENT("coop/coop_srv_mode/WorldServerMode::frame");
+		settings::settle_machine_settings();
 		levels::frame(); // the seats, LevelMap, the map servers, the transfers
 		join_world_frame(); // A-S6J: the map servers that wait for a world to load
 	}
@@ -390,13 +422,13 @@ public:
 	bool binder_may_update(CGameObject*) override { return true; }
 	void held_update() override {}
 	void switched_offline(u16) override {}
-	bool takes_own_ids() const override { return false; }
-	u16 own_free_id() override { return 0xffff; }
+	u16 new_id(u16 id, StockIds& stock) override { return stock.take(id); }
+	bool may_create(const char*) override { return true; }
 
-	// A-S6-IF (S6): no map of a player here. A map's message reaches the players on that map only; what touches a player's character
+	// No map of a player here. A map's message reaches the players on that map only; what touches a player's character
 	// goes to the map server of his map; the links are the bridges; a player of a map that has a map server joins there.
 	LevelSide* level() override { return nullptr; }
-	bool reaches(PeerId peer, Msg type) const override { return levels::passes_to(type, peer); }
+	bool reaches(PeerId peer, Msg type) const override { return passes_to(type, peer); }
 	void deliver_links(Msg type, const Writer& payload, Lane lane) override
 	{
 		to_bridges(type, payload, lane, kInvalidPeer); // no host player's link (install detached it)
@@ -498,26 +530,33 @@ public:
 	}
 	void frame() override
 	{
-		levels::frame();
+		PROF_EVENT("coop/coop_srv_mode/MapServerMode::frame");
+		settings::settle_machine_settings();
+		if (mgr().active())
+		{
+			levels::xfer_client_frame();
+			mapserver::server_frame();
+		}
 		if (world_up())
 			worldstate::level_sky_frame(mgr().now_ms()); // time is the world server's, the sky of its map its own
 	}
 	void session_over() override { mapserver::server_session_over(); } // a map server without its world is nobody's
 
 	// H5 (A-S4H): the objects of its map it holds for the world server: their binders, their stock update offline, the way home, ids
-	// of its own slice; nothing of its world is online at another map server as it sees it
+	// of its own pool and the creates it may start (srv/coop_id_pool); nothing of its world is online at another map server as it
+	// sees it
 	bool online_elsewhere(u16) const override { return false; }
 	bool binder_may_update(CGameObject* object) override { return levels::logic_may_update(object); }
 	void held_update() override { levels::xfer_scheduled(); }
 	void switched_offline(u16 id) override { levels::xfer_on_switched_offline(id); }
-	bool takes_own_ids() const override { return true; }
-	u16 own_free_id() override { return levels::leader_free_id(); }
+	u16 new_id(u16 id, StockIds& stock) override { return id_pool::take(id, stock); }
+	bool may_create(const char* what) override { return id_pool::may_create(what); }
 
 	// A-S6-IF (S6): its side of its level (the books are the world server's); every peer of its session stands on its map; it has no
 	// link (deliver above: its reports go up through up(), map_server_sends); its world going live parks the characters of that world
 	// until their players are on this level; its actor is a ghost, so what its logic says of that actor is its players' word.
 	LevelSide* level() override { return &map_level_side(); }
-	bool reaches(PeerId peer, Msg type) const override { return levels::passes_to(type, peer); }
+	bool reaches(PeerId peer, Msg type) const override { return passes_to(type, peer); }
 	void deliver_links(Msg, const Writer&, Lane) override {}
 	bool led_elsewhere(PeerId) const override { return false; }
 	bool to_level_of(PeerId, Msg, const Writer&, Lane) override { return false; }
@@ -569,7 +608,8 @@ public:
 	void install(ModeTables&) override { feed_start(); }
 	void frame() override
 	{
-		levels::frame();
+		PROF_EVENT("coop/coop_srv_mode/ServerClientMode::frame");
+		settings::settle_machine_settings();
 		feed_frame(); // A-S6J (S5): "went to" / "came from" in his PDA feed, from the world server's table
 	}
 	void session_over() override {}
@@ -579,10 +619,10 @@ public:
 	bool binder_may_update(CGameObject*) override { return true; }
 	void held_update() override {}
 	void switched_offline(u16) override {}
-	bool takes_own_ids() const override { return false; }
-	u16 own_free_id() override { return 0xffff; }
+	u16 new_id(u16 id, StockIds& stock) override { return stock.take(id); }
+	bool may_create(const char*) override { return true; }
 
-	// A-S6-IF (S6): a player's machine sends nobody anything of the world and joins nobody; its loading screen waits for the map
+	// A player's machine sends nobody anything of the world and joins nobody; its loading screen waits for the map
 	// server of its level.
 	LevelSide* level() override { return nullptr; }
 	bool reaches(PeerId, Msg) const override { return true; }
@@ -649,9 +689,9 @@ public:
 		}
 		if (m_world)
 			world_autostart();
-		// F3a T5: a server's process (-coop_mapserver, -coop_dedicated: x_ray.cpp sets g_coop_headless) logs what it costs every 60 s,
+		// F3a T5: a server's process (-coop_mapserver, -coop_dedicated: coop_headless_read_key sets g_dedicated_server) logs what it costs every 60 s,
 		// from its first frame, in a session or not (A-S4H: from the Core's on_frame)
-		if (g_coop_headless)
+		if (g_dedicated_server)
 			mapserver_stats_frame();
 		return m_world || m_map;
 	}
@@ -670,6 +710,12 @@ public:
 	// In every process: user.ltx keeps a machine's settings whatever it runs, and the server's layer script asks srv.* everywhere.
 	void register_console() override { srv::register_console(); }
 	void register_lua(lua_State* L) override { srv::register_lua(L); }
+
+	void reset_world_sync() override
+	{
+		mapserver::reset();
+		levels::xfer_reset();
+	}
 
 	// A-S6-IF, H-JOIN (coop_join.cpp on_alife_objects_loaded): the actor of the save is the ghost of a map server (the world it loads
 	// from the world server) and of the world server (from its start, before its session: its mode is still none then).

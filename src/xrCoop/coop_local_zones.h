@@ -1,22 +1,28 @@
-// Anomaly Coop - personal map zones: a script_zone a client creates for himself.
-// Personal Adjustable Waypoint (tasks_placeable_waypoints.script, a route "owner" script: coop_route_mods.ltx) puts a
-// script_zone under every pin, waypoint and right click on the PDA map: alife_create("script_zone", pos, lvid, gvid) with no
-// parent, and a map spot of the player's own on it (CMapLocation::Update needs a real server object under the spot's id).
-// On a client that create went to the host's request path, which only knows items in the own inventory: nil, no right-click
-// menu on the map, no pin. The host's zone would be everybody's too (its entity reaches all clients), and the spot is private.
+// Anomaly Coop - personal map zones: a zone a client's map script creates for him alone.
+// A map script may put a zone under every pin, waypoint and right click on the PDA map: alife_create(section, pos, lvid, gvid)
+// with no parent, and a map spot of the player's own on it (CMapLocation::Update needs a real server object under the spot's
+// id). On a client that create went to the host's request path, which only knows items in the own inventory: nil, no
+// right-click menu on the map, no pin. The host's zone would be everybody's too (its entity reaches all clients), and the spot
+// is private. Which sections are such zones is the script's to say: it registers them (coop.personal_section) on every
+// machine, and with none registered no create is personal.
 // So the client makes the zone here and only here: under an id of the lease the host lent him (coop_id_lease.h ClientPool),
 // registered in his ALife copy, never asked of the host, never in a roster or a save (flCanSave off). Releasing it takes it
-// out of his copy, and the id goes back to his pool (reserved again in his generator) - not to the host: PAW makes many
-// zones, and every id given back counts against the player's lease (kMaxGivenBack). The pool keeps kKeepForItems ids for the
-// items he creates; with fewer to spare a zone is not made and the call answers nil, as before.
+// out of his copy, and the id goes back to his pool (reserved again in his generator) - not to the host: a map script makes
+// many zones, and every id given back counts against the player's lease (kMaxGivenBack). The pool keeps kKeepForItems ids for
+// the items he creates; with fewer to spare a zone is not made and the call answers nil, as before.
 // Pure C++17, header-only, no engine dependencies: used by the engine and by the unit-test exe.
 #pragma once
 
 #include "coop_id_lease.h"
+#include "coop_ids.h"
+#include "coop_spawn.h"
+#include "coop_validate.h"
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <set>
+#include <string>
 #include <string_view>
 #include <utility>
 
@@ -24,16 +30,42 @@ namespace coop
 {
 namespace zones
 {
-constexpr uint16_t kNoId = lease::kNoId;
+using coop::kNoId;
 // Ids of the lease a zone never takes: the player's own items (alife():create into his actor) need them at once.
 constexpr size_t kKeepForItems = 8;
+constexpr size_t kMaxSections = 32; // personal sections a process keeps
 
-// The section of a zone that stays on the machine of whoever made it.
-inline bool local_section(std::string_view section) { return section == "script_zone"; }
+// The sections whose parentless create stays on the machine of whoever made it, as the scripts that make them register them.
+class Sections
+{
+public:
+	// An invalid resource name or a full registry is refused. Repeating an existing section adds nothing.
+	bool add(std::string section)
+	{
+		if (section.find('\0') != std::string::npos || !validate::resource_name_ok(section.c_str(), spawn::kMaxSection))
+			return false;
+		if (has(section))
+			return true;
+		if (m_sections.size() >= kMaxSections)
+			return false;
+		m_sections.emplace(std::move(section));
+		return true;
+	}
+
+	bool has(std::string_view section) const { return m_sections.find(section) != m_sections.end(); }
+	size_t size() const { return m_sections.size(); }
+	void clear() { m_sections.clear(); }
+
+private:
+	std::set<std::string, std::less<>> m_sections;
+};
 
 // A create (alife():create(section, pos, lvid, gvid), the id of its parent kNoId when it has none) a client makes a personal
-// zone of: no parent, a zone section. Into the actor (or any holder) it is an item's create, whatever its section.
-inline bool wants(std::string_view section, uint16_t parent) { return parent == kNoId && local_section(section); }
+// zone of: no parent, a registered section. Into the actor (or any holder) it is an item's create, whatever its section.
+inline bool wants(const Sections& sections, std::string_view section, uint16_t parent)
+{
+	return parent == kNoId && sections.has(section);
+}
 
 // Where the id of a released zone went.
 enum class Fate : uint8_t

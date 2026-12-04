@@ -8,11 +8,12 @@
 
 #include "stdafx.h"
 #include "script_sound.h"
+#include "script_sound_deferred.h" // coop: hand GC-owned sounds to the frame drain
 #include "script_game_object.h"
 #include "gameobject.h"
 #include "ai_space.h"
 #include "script_engine.h"
-#include "coop/coop_sound.h" // Anomaly Coop
+#include "coop/coop_sound.h"
 
 // { volume_mult = number } from a sound hook's return. 1.0 (vanilla) when nil, not a table, or not a number.
 static float ambient_hook_volume_mult(const ::luabind::object& output)
@@ -62,11 +63,7 @@ CScriptSound::CScriptSound(LPCSTR caSoundName, ESoundTypes sound_type)
 
 CScriptSound::~CScriptSound()
 {
-#ifdef DEBUG
-	THROW3(!m_sound._feedback(), "playing sound is not completed, but is destroying",
-	       m_sound._handle() ? m_sound._handle()->file_name() : "unknown");
-#endif
-	m_sound.destroy();
+	script_sound_deferred::destroy(m_sound); // coop: finalizers must not stop an emitter during its update
 }
 
 Fvector CScriptSound::GetPosition() const
@@ -93,7 +90,7 @@ void CScriptSound::Play(CScriptGameObject* object, float delay, int flags)
 	m_sound.play((object) ? &object->object() : NULL, flags, delay);
 	if (volume_mult < 1.0f)
 		m_sound.set_volume(volume_mult);
-	if (object) coop::sound::on_script_sound(&object->object(), m_sound, nullptr, flags, delay, volume_mult); // Anomaly Coop
+	if (object) coop::sound::on_script_sound(&object->object(), m_sound, nullptr, flags, delay, volume_mult); // coop: the other players hear it
 }
 
 void CScriptSound::PlayAtPos(CScriptGameObject* object, const Fvector& position, float delay, int flags)
@@ -106,7 +103,7 @@ void CScriptSound::PlayAtPos(CScriptGameObject* object, const Fvector& position,
 	m_sound.play_at_pos((object) ? &object->object() : NULL, position, flags, delay);
 	if (volume_mult < 1.0f)
 		m_sound.set_volume(volume_mult);
-	if (object) coop::sound::on_script_sound(&object->object(), m_sound, &position, flags, delay, volume_mult); // Anomaly Coop
+	if (object) coop::sound::on_script_sound(&object->object(), m_sound, &position, flags, delay, volume_mult); // coop: the other players hear it
 }
 
 void CScriptSound::PlayNoFeedback(CScriptGameObject* object, u32 flags/*!< Looping */, float delay/*!< Delay */,
@@ -118,5 +115,5 @@ void CScriptSound::PlayNoFeedback(CScriptGameObject* object, u32 flags/*!< Loopi
 		return;
 	vol *= volume_mult;
 	m_sound.play_no_feedback((object) ? &object->object() : NULL, flags, delay, &pos, &vol, &freq);
-	if (object) coop::sound::on_script_sound(&object->object(), m_sound, &pos, flags, delay, vol); // Anomaly Coop
+	if (object) coop::sound::on_script_sound(&object->object(), m_sound, &pos, flags, delay, vol); // coop: the other players hear it
 }

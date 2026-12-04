@@ -22,7 +22,7 @@ float observer_distance(const Fvector& pos)
 	// a map server's actor is a ghost: it watches nothing (plan §1.6), the players of its level do
 	float best = (actor && !ghost_actor()) ? actor->o_Position.distance_to(pos) : flt_max;
 	const Mode& current = mode();
-	if (!mgr().active() || (!current.decides_world() && !current.leads_level()))
+	if (!mgr().active() || !current.decides_here())
 		return best;
 
 	// A process that leads this level already has only its own peers in the proxy table.
@@ -31,7 +31,7 @@ float observer_distance(const Fvector& pos)
 	for (u32 peer = 1; peer < kMaxPeerSlots; ++peer)
 	{
 		const u16 proxy = join::proxy_of_peer(peer);
-		if (proxy == 0xffff || (check_remote_seats && current.where(peer) == Where::Away))
+		if (proxy == coop::kNoId || (check_remote_seats && current.where(peer) == Where::Away))
 			continue; // F3a multilevel: a player on another level watches nothing here, whatever his coordinates say
 		const CSE_ALifeDynamicObject* e = ai().alife().objects().object(proxy, true);
 		if (!e)

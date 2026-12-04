@@ -210,8 +210,8 @@ private:
 	friend bool claim_upgrade_payment(u16 local_item, u16& mechanic, u32& paid, u32& hold);
 	money::ClientSpendScope m_scope; // first: alive for the whole purchase
 	UpgradePurchase* m_outer = nullptr;
-	u16 m_item = 0xffff; // local numbering
-	u16 m_mechanic = 0xffff;
+	u16 m_item = coop::kNoId; // local numbering
+	u16 m_mechanic = coop::kNoId;
 	u32 m_carried = 0; // what upgrade events took of m_scope.spent()
 };
 } // namespace items

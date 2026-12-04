@@ -21,6 +21,7 @@ class xrServer;
 class game_cl_GameState;
 class NET_Queue_Event;
 class CSE_Abstract;
+namespace coop::spawn_commit { class Receipt; } // coop: local ALife spawn outcome
 class CSpaceRestrictionManager;
 class CSeniorityHierarchyHolder;
 class CClientSpawnManager;
@@ -62,7 +63,7 @@ struct prefetch_event
 };
 using prefetch_event_queue = xr_vector<prefetch_event>;
 using spawn_events_data_map = xr_unordered_flat_map<u16, prefetch_event>;
-struct LevelPrefetchLife; // Anomaly Coop: the prefetch thread's lock, events and stop flag (Level.cpp, coop_prefetch_life.h)
+struct LevelPrefetchLife; // coop: the prefetch thread's lock, events and stop flag (Level.cpp, coop_prefetch_life.h)
 
 class CLevel :
 	public IGame_Level,
@@ -261,7 +262,7 @@ public:
     spawn_events_data_map* spawn_events_data = nullptr;
 	prefetch_event_queue* prefetch_events = nullptr;
 	models_set* prefetched_models = nullptr;
-	// Anomaly Coop: the lock lives in prefetch_life on the heap, not in the level: the thread may outlive a level whose
+	// coop: the lock lives in prefetch_life on the heap, not in the level: the thread may outlive a level whose
 	// destructor timed out waiting for it (then the life is leaked with the containers, never freed under the thread)
 	xrSRWLock* prefetch_lock = nullptr;
     bool PostponedSpawn(u16 id);
@@ -302,7 +303,7 @@ public:
 	u32 Objects_net_Save(NET_Packet* _Packet, u32 start, u32 count);
 	virtual void Send(NET_Packet& P, u32 dwFlags = DPNSEND_GUARANTEED, u32 dwTimeout = 0);
 	void g_cl_Spawn(LPCSTR name, u8 rp, u16 flags, Fvector pos); // only ask server
-	void g_sv_Spawn(CSE_Abstract* E); // server reply/command spawning
+	void g_sv_Spawn(CSE_Abstract* E, coop::spawn_commit::Receipt* receipt = nullptr); // coop: report the local packet's outcome
 	// Save/Load/State
 	void SLS_Load(LPCSTR name); // Game Load
 	void SLS_Default(); // Default/Editor Load

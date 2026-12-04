@@ -358,6 +358,7 @@ public:
     bool GetBulletCheckVisual() { return BulletCheckVisual; }
     void SetBulletCheckVisual(bool value) { BulletCheckVisual = value; }
 #endif
+	u64 coop_o_order = 0; // Anomaly Coop (PERF-3): place in the object list's walk, written by CObjectList only (xrCoop/coop_puppet_index.h); last, so no offset moves
 };
 
 #pragma pack(pop)

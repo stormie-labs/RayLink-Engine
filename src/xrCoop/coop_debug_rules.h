@@ -1,4 +1,4 @@
-// Anomaly Coop — the server's debug (docs/DEBUG_DESIGN.md §B, protocol 29): the pure half.
+// Anomaly Coop — the server's debug (docs/DEBUG_DESIGN.md §B): the pure half.
 //
 // Debug is a right of the server, as sv_cheats: the world server (the host's process, or the dedicated host) keeps it on or off, the
 // key -dbg of that process or its console (coop_debug on|off) switches it. Every player, the host player too, and every map server gets
@@ -7,8 +7,9 @@
 //   - StateMsg, the layout of DebugState, read with every check (a client that misreads a flag must not get god);
 //   - ServerState, the world server's book: the switch, the flags, the serial;
 //   - apply_local: what a player's machine sets on its own actor from the message, and what it takes back (only its own);
+//   - park_own, unpark: the player's own flags (g_god before the session) are off for the session and come back at its end;
 //   - refuses_request: the engine's gate of the coop.dbg.* requests (coop.sync): while debug is off only coop.dbg.view passes;
-//   - local_cheat: the engine's own cheats of the -dbg key (g_god, run_string, ...) in a session;
+//   - local_cheat: the engine's own cheats of the -dbg key (g_god, run_string, ...) in a session and in the config of the start;
 //   - the console of the world server: coop_debug's word, the gates of coop_debug and coop_dbg, and coop_dbg's line;
 //   - work package 4: who the AI of a level's authority leaves out (ai_ignores), whom a monster's stamina blow spares (blow_spares).
 //
@@ -25,6 +26,7 @@
 #include <vector>
 
 #include "coop_protocol.h"
+#include "coop_text.h"
 #include "coop_wire.h"
 
 namespace coop
@@ -243,8 +245,8 @@ struct LocalApply
 };
 
 // `applied`: what this machine set on its actor from DebugState before; `wanted`: its row now (wanted_local); `current`: what its actor
-// has now. Only kLocalFlags count. What is wanted and missing is set (and owned); what it owns and is no longer wanted is cleared; a flag
-// the player had himself (g_god before the session) is never taken: it stays his.
+// has now. Only kLocalFlags count. What is wanted and missing is set (and owned); what it owns and is no longer wanted is cleared. The
+// player's own flags are parked before (park_own), so in a session the actor has only what the server's row gives.
 inline LocalApply apply_local(uint8_t applied, uint8_t wanted, uint8_t current)
 {
 	applied &= kLocalFlags;
@@ -266,11 +268,52 @@ inline uint8_t wanted_local(const StateMsg& m, PeerId self, bool has_player)
 
 // What a reset of this machine's state (sync::reset) takes off its actor of the flags it set (`applied`). The debug is the server's
 // and goes on through a world replaced inside the session (a trip, a rejoin, a save the host loaded): those keep them, and the
-// DebugState at the end of the join decides (apply_local). Only the session's end takes them. b57i creator10_server: every trip
-// took god off and the end of the join gave it back, 3.4-6.3 s after the client was live.
+// DebugState at the end of the join decides (apply_local). Only the session's end takes them: a trip must not take god off
+// until the end of its join gives it back.
 inline uint8_t flags_taken_at_reset(uint8_t applied, bool session_goes_on)
 {
 	return session_goes_on ? uint8_t(0) : uint8_t(applied & kLocalFlags);
+}
+
+// In a session the server decides the personal flags (§B.8): a flag the player's process had before it (g_god of a -dbg run, the
+// stock F7 in single player) is no flag of the session, and nothing in the session switches it off. A machine with a player of
+// its own takes such flags off its actor when the session starts and before it applies each DebugState, and keeps them for the
+// session's end. A process without a player (a map server's ghost, the dedicated host) keeps what its actor has.
+struct Parking
+{
+	uint8_t take = 0; // to switch off on the actor now
+	uint8_t parked = 0; // everything this machine keeps for the session's end
+};
+
+// `parked`: kept so far; `applied`: what the server's state set (never the player's); `current`: what the actor has now.
+inline Parking park_own(uint8_t parked, uint8_t applied, uint8_t current, bool has_player)
+{
+	Parking p;
+	p.parked = uint8_t(parked & kLocalFlags);
+	if (!has_player)
+		return p;
+	p.take = uint8_t(current & kLocalFlags & ~applied);
+	p.parked = uint8_t(p.parked | p.take);
+	return p;
+}
+
+// sync::reset: the session's end gives the parked flags back (after the server's are taken, flags_taken_at_reset) and forgets them;
+// a world replaced inside the session keeps them parked.
+struct Unparking
+{
+	uint8_t give = 0; // to switch on on the actor now
+	uint8_t parked = 0; // still kept
+};
+
+inline Unparking unpark(uint8_t parked, uint8_t current, bool session_goes_on)
+{
+	Unparking u;
+	parked &= kLocalFlags;
+	if (session_goes_on)
+		u.parked = parked;
+	else
+		u.give = uint8_t(parked & ~current);
+	return u;
 }
 
 // ---------------------------------------------------------------- the gate of the requests (coop.sync.request, §B.5)
@@ -291,7 +334,8 @@ enum class Cheat : uint8_t
 {
 	Run, // as the stock: out of a session, or not one of these
 	RefuseClient, // a process without the world server in a session (a client, a map server): the server's debug decides
-	ServerFlags, // the world server in a session: g_god / g_unlimitedammo go through the personal flags (F7, coop_dbg god)
+	ServerFlags, // the world server in a session: g_god / g_unlimitedammo go through the personal flags (coop_dbg god)
+	StartConfig, // the config the process runs at its start (user.ltx): a cheat is a switch of one run, no file turns it on
 };
 
 // What the key -dbg registers in the engine's console (console_commands.cpp, MASTER_GOLD); log_missing_ini is no cheat.
@@ -301,9 +345,16 @@ inline bool is_local_cheat(std::string_view cmd)
 	    cmd == "ph_gravity" || cmd == "g_end_modif";
 }
 
-inline Cheat local_cheat(std::string_view cmd, bool in_session, bool world_server)
+// `at_start`: the game is not up yet, so the line comes from the config of the start (user.ltx). The co-op cheats write nothing into
+// it (console_commands.cpp CCC_CoopCheat::Save); a line found there (the stock Save writes one) is ignored, and the next cfg_save
+// drops it.
+inline Cheat local_cheat(std::string_view cmd, bool in_session, bool world_server, bool at_start)
 {
-	if (!in_session || !is_local_cheat(cmd))
+	if (!is_local_cheat(cmd))
+		return Cheat::Run;
+	if (at_start)
+		return Cheat::StartConfig;
+	if (!in_session)
 		return Cheat::Run;
 	if (!world_server)
 		return Cheat::RefuseClient;
@@ -314,27 +365,8 @@ inline Cheat local_cheat(std::string_view cmd, bool in_session, bool world_serve
 
 namespace detail
 {
-inline bool blank(char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; }
-
-inline std::string_view trim(std::string_view s)
-{
-	while (!s.empty() && blank(s.front()))
-		s.remove_prefix(1);
-	while (!s.empty() && blank(s.back()))
-		s.remove_suffix(1);
-	return s;
-}
-
-inline bool ident_char(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'; }
-
-inline std::string lower(std::string_view s)
-{
-	std::string out(s);
-	for (char& c : out)
-		if (c >= 'A' && c <= 'Z')
-			c = char(c - 'A' + 'a');
-	return out;
-}
+// Transitional: coop_debug.cpp still calls it; it goes when that file calls ascii::trim.
+inline std::string_view trim(std::string_view s) { return ascii::trim(s, ascii::space_or_eol); }
 } // namespace detail
 
 // coop_debug [on | off]: what its argument says.
@@ -348,7 +380,7 @@ enum class Switch : uint8_t
 
 inline Switch parse_switch(std::string_view arg)
 {
-	arg = detail::trim(arg);
+	arg = ascii::trim(arg, ascii::space_or_eol);
 	if (arg.empty())
 		return Switch::Status;
 	if (arg == "on" || arg == "1")
@@ -363,8 +395,8 @@ enum class Operator : uint8_t
 	Ok,
 	NoSession, // no co-op session
 	NotServer, // a process without the world server: a client, a map server
-	DebugOff, // coop_dbg while the debug is off (owner 2026-11-07: as sv_cheats)
-	ToServer, // plan 2026-11-12 §2.3: the operator of a world server (a client): the line goes to the server as an OperatorCommand
+	DebugOff, // coop_dbg while the debug is off
+	ToServer, // the operator of a world server (a client): the line goes to the server as an OperatorCommand
 	ServerConsoleOnly, // a command only the world server's own console runs (the Lua of `coop_dbg lua`): never over the network
 };
 
@@ -444,10 +476,10 @@ inline bool parse_console_line(std::string_view line, ConsoleLine& out, std::str
 	}
 	// the command: the first word
 	size_t i = 0;
-	while (i < line.size() && detail::blank(line[i]))
+	while (i < line.size() && ascii::space_or_eol(line[i]))
 		++i;
 	const size_t cmd_from = i;
-	while (i < line.size() && !detail::blank(line[i]))
+	while (i < line.size() && !ascii::space_or_eol(line[i]))
 		++i;
 	const std::string_view cmd = line.substr(cmd_from, i - cmd_from);
 	if (cmd.empty())
@@ -456,7 +488,7 @@ inline bool parse_console_line(std::string_view line, ConsoleLine& out, std::str
 		return false;
 	}
 	for (const char c : cmd)
-		if (!detail::ident_char(c))
+		if (!ascii::ident_char(c))
 		{
 			why = "a command is letters, digits and '_': '" + std::string(cmd) + "'";
 			return false;
@@ -466,8 +498,8 @@ inline bool parse_console_line(std::string_view line, ConsoleLine& out, std::str
 		why = "the command is longer than " + std::to_string(kMaxCommand);
 		return false;
 	}
-	out.cmd = detail::lower(cmd);
-	out.rest = std::string(detail::trim(line.substr(i)));
+	out.cmd = ascii::lowered(cmd);
+	out.rest = std::string(ascii::trim(line.substr(i), ascii::space_or_eol));
 	if (raw_command(out.cmd))
 		return true;
 
@@ -475,14 +507,14 @@ inline bool parse_console_line(std::string_view line, ConsoleLine& out, std::str
 	const size_t n = line.size();
 	while (i < n)
 	{
-		while (i < n && detail::blank(line[i]))
+		while (i < n && ascii::space_or_eol(line[i]))
 			++i;
 		if (i >= n)
 			break;
 		// a token: up to a blank outside quotes; quoted parts lose their quotes; quote_at: where the first quoted part begins in it
 		std::string text;
 		size_t quote_at = npos;
-		while (i < n && !detail::blank(line[i]))
+		while (i < n && !ascii::space_or_eol(line[i]))
 		{
 			if (line[i] != '"')
 			{
@@ -529,7 +561,7 @@ inline bool parse_console_line(std::string_view line, ConsoleLine& out, std::str
 		}
 		else if (eq != npos && (quote_at == npos || eq < quote_at))
 		{
-			const std::string key = detail::lower(text.substr(0, eq));
+			const std::string key = ascii::lowered(text.substr(0, eq));
 			std::string value = text.substr(eq + 1);
 			if (key.empty())
 			{
@@ -537,7 +569,7 @@ inline bool parse_console_line(std::string_view line, ConsoleLine& out, std::str
 				return false;
 			}
 			for (const char c : key)
-				if (!detail::ident_char(c))
+				if (!ascii::ident_char(c))
 				{
 					why = "a key is letters, digits and '_': '" + key + "'";
 					return false;
@@ -587,7 +619,7 @@ inline bool parse_console_line(std::string_view line, ConsoleLine& out, std::str
 	return true;
 }
 
-// ---------------------------------------------------------------- the AI and the monsters' blows (§B.9, A.2 p. 7; work package 4)
+// ---------------------------------------------------------------- the AI and the monsters' blows (§B.9)
 
 // Who a body the AI looks at, or a monster's blow lands on, is on this machine.
 enum class Body : uint8_t

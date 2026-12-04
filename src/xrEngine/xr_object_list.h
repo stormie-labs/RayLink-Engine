@@ -22,6 +22,7 @@ private:
 	Objects objects_sleeping;
 	Objects m_crows[2];
 	u32 m_owner_thread_id;
+	u64 m_order_serial = 0; // Anomaly Coop (PERF-3): the counter behind CObject::coop_o_order (xrCoop/coop_puppet_index.h object_order)
 
 public:
 	typedef xr_delegate<void(CObject*)> RELCASE_CALLBACK;
@@ -73,7 +74,7 @@ public:
 	void net_Register(CObject* O);
 	void net_Unregister(CObject* O);
 
-	u32 net_Export(NET_Packet* P, u32 _start, u32 _count); // return next start
+	u32 net_Export(NET_Packet* P, u32 _start, u32 _count, bool (*relevant)(CObject*) = nullptr); // return next start
 	void net_Import(NET_Packet* P);
 
 	ICF CObject* net_Find(u16 ID) const

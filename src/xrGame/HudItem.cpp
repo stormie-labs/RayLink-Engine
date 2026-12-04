@@ -22,6 +22,7 @@
 #include "weaponpistol.h"
 #include "HUDManager.h"
 #include "coop/coop_presence.h"
+#include "coop/coop_hud_motion.h" // Anomaly Coop: a script UI bone the HUD model lacks
 
 ENGINE_API extern float psHUD_FOV_def;
 int g_nearwall = NW_FOV;
@@ -107,14 +108,14 @@ void CHudItem::Load(LPCSTR section)
 void CHudItem::PlaySound(LPCSTR alias, const Fvector& position)
 {
 	m_sounds.PlaySound(alias, position, object().H_Root(), !!GetHUDmode());
-	coop::presence::on_item_sound(&object(), alias, position); // Anomaly Coop (audit F6)
+	coop::presence::on_item_sound(&object(), alias, position); // coop: the other players hear it
 }
 
 //Alundaio: Play at index
 void CHudItem::PlaySound(LPCSTR alias, const Fvector& position, u8 index)
 {
 	m_sounds.PlaySound(alias, position, object().H_Root(), !!GetHUDmode(), false, index);
-	coop::presence::on_item_sound(&object(), alias, position); // Anomaly Coop (audit F6)
+	coop::presence::on_item_sound(&object(), alias, position); // coop: the other players hear it
 }
 
 //-Alundaio
@@ -693,6 +694,7 @@ void CHudItem::render_item_3d_ui()
 		Fmatrix LM;
 		Fmatrix trans = HudItemData()->m_item_transform;
 		u16 bid = HudItemData()->m_model->LL_BoneID(script_ui_bone);
+		bid = coop::hud_models::item_bone(HudItemData()->m_model, bid, HudItemData()->m_sect_name.c_str(), "custom_ui_bone"); // coop: a UI bone the model lacks is read from its root bone
 		Fmatrix ui_bone = HudItemData()->m_model->LL_GetTransform(bid);
 		LM.mul(trans, ui_bone);
 

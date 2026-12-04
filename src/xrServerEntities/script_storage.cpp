@@ -15,7 +15,11 @@
 #include <set>
 #include <sstream>
 #include <regex>
-#include "script_file_rules.h" // Anomaly Coop (TZ R74): room for the terminator of the namespace header
+#if defined(_WIN64) && !defined(USE_GSC_MEM_ALLOC) && !defined(USE_LUAJIT_ONE)
+#include "../3rd party/luajit-2/src/xr_alloc.h"
+#define XR_SCRIPT_LOW_ARENA
+#endif
+#include "script_file_rules.h" // coop: room for the terminator of the namespace header
 
 #if !defined(DEBUG) && defined(USE_LUAJIT_ONE)
 #	include "opt.lua.h"
@@ -396,6 +400,9 @@ void CScriptStorage::reinit()
 #ifdef USE_GSC_MEM_ALLOC
     m_virtual_machine = lua_newstate(lua_alloc, NULL);
 #else
+#ifdef XR_SCRIPT_LOW_ARENA
+	XR_SET_LOG([](const char* line) { Msg("%s", line); }); // coop: the first allocation can already exhaust the arena
+#endif
 	m_virtual_machine = luaL_newstate();
 #endif //-USE_GSC_MEM_ALLOC
 
@@ -726,7 +733,7 @@ bool CScriptStorage::load_buffer(lua_State* L, LPCSTR caBuffer, size_t tSize, LP
 
 		xr_sprintf(insert, header, caNameSpaceName, a, b);
 		u32 str_len = xr_strlen(insert);
-		// Anomaly Coop (TZ R74, section 6.16): xr_strcpy below writes the header's terminator; with an empty body the buffer
+		// coop: xr_strcpy below writes the header's terminator; with an empty body the buffer
 		// was one byte short and strncpy_s stopped the game. Lua still reads str_len + tSize bytes.
 		u32 const total_size = u32(script_file_rules::buffer_size(str_len, tSize));
 		LPSTR script = 0;
@@ -1255,6 +1262,19 @@ bool CScriptStorage::print_output(lua_State* L, LPCSTR caScriptFileName, int iEr
 
 void CScriptStorage::print_error(lua_State* L, int iErrorCode)
 {
+#ifdef XR_SCRIPT_LOW_ARENA
+	// coop: luabind reports allocation failure as a runtime error with LuaJIT's interned message.
+	if (iErrorCode == LUA_ERRMEM || (iErrorCode == LUA_ERRRUN && lua_type(L, -1) == LUA_TSTRING &&
+		!xr_strcmp(lua_tostring(L, -1), "not enough memory")))
+	{
+		XR_ARENA_STATS arena;
+		XR_STATS(&arena);
+		Msg("! [lua] OOM: Lua heap %d KB, arena %d used / %d free chunks, longest free run %d chunks "
+			"(%d KB/chunk), last failed request %zu bytes, failures %u",
+			lua_gc(L, LUA_GCCOUNT, 0), arena.used_chunks, arena.free_chunks, arena.longest_free,
+			arena.chunk_kb, arena.last_failed_bytes, arena.failures);
+	}
+#endif
 	switch (iErrorCode)
 	{
 	case LUA_ERRRUN:

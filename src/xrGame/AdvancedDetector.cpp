@@ -188,6 +188,7 @@ void CUIArtefactDetectorAdv::SetBoneCallbacks()
 {
 	attachable_hud_item* itm = m_parent->HudItemData();
 	m_bid = itm->m_model->LL_BoneID("screen_bone");
+	if (m_bid == BI_NONE) return; // coop: a model without the screen bone takes no callback (update() skips it already)
 
 	CBoneInstance& bi = itm->m_model->LL_GetBoneInstance(m_bid);
 	bi.set_callback(bctCustom, BoneCallback, this);
@@ -200,6 +201,7 @@ void CUIArtefactDetectorAdv::ResetBoneCallbacks()
 {
 	attachable_hud_item* itm = m_parent->HudItemData();
 	u16 bid = itm->m_model->LL_BoneID("screen_bone");
+	if (bid == BI_NONE) return; // coop: a model without the screen bone has no callback to reset
 
 	CBoneInstance& bi = itm->m_model->LL_GetBoneInstance(bid);
 	bi.reset_callback();

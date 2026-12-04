@@ -1,7 +1,6 @@
-// Anomaly Coop — split levels, the rules (docs/plans/2026-10-24-f3a-split-levels.md §1.1, §1.5, §1.10, §3). Each player
-// may be on a different level. The world server's PC leads them all: a background map server (Mk) leads every level that has
-// players (owner 2026-11-18: the server mode only, no hybrid). This header is the pure part of that, with no engine in it:
-//   - Gate / effective_gate   how a level is entered (free, better together, together) and how split levels fold into it;
+// The rules of the levels of the server mode. Each player may be on a different level; the world server leads them all: a
+// background map server leads every level that has players. This header is the pure part of that, with no engine in it:
+//   - Gate / effective_gate   how a level is entered (free, better together, together) and how a move folds it;
 //   - Table                   who sits on which level: which process leads a level, whom its messages reach, who sees what;
 //   - decide_move             the verdict on a player's move: go, wait at the board, refused (the map-server cap);
 //   - ServerLife              the life of one map server: when to launch it, when to stop it (the pause, "linger");
@@ -12,18 +11,17 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <string_view>
 #include <utility>
 #include <vector>
 
+#include "coop_ids.h"
 #include "coop_protocol.h"
 
 namespace coop
 {
 namespace levels
 {
-// A seat that is on no level (choosing a character, joining) and the level id nobody has.
-constexpr uint16_t kNoLevel = 0xffff;
+using coop::kNoLevel; // a seat that is on no level (choosing a character, joining)
 
 // The wire uses u16, but GameGraph::_LEVEL_ID is u8. Only a player who is off-map may use kNoLevel.
 constexpr uint16_t kMaxLevelId = 0xff;
@@ -69,8 +67,7 @@ bool receive_level_map(PeerId from, bool world_client, bool welcomed, Reader& r,
 
 // ---------------------------------------------------------------- gates
 
-// How a level is entered (docs/research/2026-10-24-story-levels-together.md §5). The numbers are the enum of the wire
-// (LevelMap: u8 gate); the words are those of configs/coop_levels_together.ltx and of coop.levels.set_gate.
+// How a level is entered. LevelMap carries these values as a u8; gate_name spells them for diagnostics.
 enum class Gate : uint8_t
 {
 	Free = 0, // nothing: a player goes where he wants, alone
@@ -89,32 +86,9 @@ inline const char* gate_name(Gate g)
 	return "";
 }
 
-// Exactly one of the three words (lower case, nothing around it). `out` is left as it was on false.
-inline bool parse_gate(std::string_view word, Gate& out)
-{
-	for (Gate g : {Gate::Free, Gate::BetterTogether, Gate::Together})
-		if (word == gate_name(g))
-		{
-			out = g;
-			return true;
-		}
-	return false;
-}
-
-// The gate that rules a move:
-//   split levels off     the group moves as one through the waiting point at every exit (the co-op): Together;
-//   split levels on      nobody is waited for, each player moves alone (owner 2026-11-18: no "story maps together"): a
-//                        Together level is only a suggestion, BetterTogether. Any other gate stands; a value that is none of
-//                        the three passes through and decide_move refuses it. With split levels off every value, valid or
-//                        not, becomes Together.
-inline Gate effective_gate(Gate g, bool split)
-{
-	if (!split)
-		return Gate::Together;
-	if (g == Gate::Together)
-		return Gate::BetterTogether;
-	return g;
-}
+// The gate that rules a move: nobody is waited for, each player moves alone, so a Together level is only a suggestion,
+// BetterTogether. Any other gate stands; a value that is none of the three passes through and decide_move refuses it.
+inline Gate effective_gate(Gate g) { return g == Gate::Together ? Gate::BetterTogether : g; }
 
 // ---------------------------------------------------------------- who is where
 
@@ -297,18 +271,35 @@ enum class ServerState : uint8_t
 	Lost, // the process died or hung: the world server resolves its journal, a new one starts if players wait
 };
 
-constexpr uint32_t kStartTimeoutMs = 240000; // a process that is not Ready by then is given up on (a GAMMA load takes minutes)
+constexpr uint32_t kStartTimeoutMs = 240000; // a process that is not Ready by then is given up on (a modded load takes minutes)
 constexpr uint32_t kStopTimeoutMs = 15000; // a process that has not exited by then after Stop is killed
-// The pause: coop_mapserver_linger = 600 s (build 50, the dynamic mode). It is the pause of the map emptied last; every other empty
+// The pause: coop_mapserver_linger = 600 s. It is the pause of the map emptied last; every other empty
 // map has at most kColdLingerMs (coop_levels_dynamic.h linger_of).
 constexpr uint32_t kDefaultLingerMs = 600000;
 constexpr uint32_t kFlushTimeoutMs = 3000; // a map server that has not sent its snapshot by then is left to its stream
-// A process that dies again and again before it serves anybody must not be started for ever (the players would wait on the
+// A process that dies again and again before it has run long must not be started for ever (the players would wait on the
 // loading screen for good): this many deaths in a row without a healthy run, and ServerLife gives up (gave_up()).
 constexpr uint32_t kMaxStartFailures = 3;
-// A process that has lived this long after Ready has proved itself: its failures so far are forgotten, and a later death is a
-// crash (a new start is wanted), not a failed start.
-constexpr uint32_t kHealthyRunMs = 30000;
+// A process that has lived this long after Ready has proved itself: the deaths so far are forgotten, and its own death begins a
+// new series. Minutes, not seconds: a map is Ready while its first player still loads his own copy of the level, and a map that
+// dies when he arrives and his area comes online must count as the same failure every time.
+constexpr uint32_t kHealthyRunMs = 600000;
+// The pause between the second death of a series and the next start, doubled after each further death. The first death has
+// none: a one-off crash after a healthy run keeps its players on the loading screen no longer than the new load takes (the next
+// start of the same number still waits until the dead process is gone, srv/coop_mapserver.cpp). From the second death on, the
+// dead process's memory goes first, and a map that dies at once does not eat the PC's commit in a tight loop.
+constexpr uint32_t kRestartBackoffMs = 10000;
+static_assert(kMaxStartFailures >= 2 && kMaxStartFailures <= 32, "the pauses double from the second death up to the last start");
+
+// The pause before the next start after `failures` deaths in a row (ServerLife::failures): none without a death or after the first
+// one, kRestartBackoffMs after the second, doubled after each further death up to the last start the limit allows (after
+// kMaxStartFailures - 1 deaths: the longest pause). More deaths ask no longer pause: gave_up() starts nothing.
+constexpr uint64_t restart_backoff_ms(uint32_t failures)
+{
+	const uint32_t last = kMaxStartFailures - 1; // the deaths before the last start
+	const uint32_t f = failures < last ? failures : last;
+	return f < 2 ? 0 : uint64_t(kRestartBackoffMs) << (f - 2);
+}
 
 // One map server of one level, as the world server keeps it. It decides nothing by itself: the caller feeds it what he
 // sees and does what it asks. One tick of the caller:
@@ -328,13 +319,16 @@ constexpr uint32_t kHealthyRunMs = 30000;
 // ready(), stopped() and lost() have no clock of their own: they use the latest `now` that players() or started() saw, so
 // players() must be called every tick (a death is judged young, the careful way, if the clock was not told for long).
 //
-// Failed starts. A process that is lost while it loads (Starting), or that is lost fewer than kHealthyRunMs after it was
-// Ready, is a failed start; so is one that exits by itself in those cases. kMaxStartFailures of them in a row and the server
-// "gave up": want_start() is false, the state stays Lost, and the caller must not leave the movers on the loading screen.
-// The series ends (failures() back to 0) when a process has lived kHealthyRunMs after Ready (seen in players()), when one is
-// stopped cleanly, when the players of the level are gone (players(0): the movers went back; the next player who tries gets
-// a fresh series, so a retry always needs a player's action) or when the caller says retry_allowed(). Ready alone does not
-// end it: a map that loads and dies at the first player would otherwise be restarted for ever.
+// Deaths in a row. A process that is lost (or exits by itself) while it loads (Starting), or before it has lived kHealthyRunMs
+// after Ready, adds one to the series; one that dies after such a run begins a new series of one (series() counts the series
+// begun). The first death of a series is followed by a new start at once, every further one by a pause (restart_backoff_ms:
+// want_start() is false until it is over), and kMaxStartFailures of them in a row and the server "gave up": want_start() is
+// false, the state stays Lost, and the caller
+// must not leave the movers on the loading screen. The series ends (failures() back to 0) when a process has lived
+// kHealthyRunMs after Ready (seen in players()), when one is stopped cleanly, when the players of the level are gone after a
+// give-up (players(0): the movers went back; the next player who tries gets a fresh series, so a retry always needs a
+// player's action) or when the caller says retry_allowed(). Ready alone does not end it, nor does the arrival of the first
+// player: a map that loads and dies when its first player comes would otherwise be restarted for ever.
 struct ServerLife
 {
 	uint32_t linger_ms = kDefaultLingerMs; // how long a server with no players stays
@@ -342,12 +336,16 @@ struct ServerLife
 	ServerState state() const { return state_; }
 	uint32_t count() const { return n_; }
 
-	// Failed starts in a row (see above).
+	// Deaths in a row (see above).
 	uint32_t failures() const { return failures_; }
-	// Too many failed starts in a row: no process is launched for these players (want_start() is false).
+	// How many series of deaths have begun: it changes with the first death of each series (whose log the caller keeps).
+	uint32_t series() const { return series_; }
+	// Too many deaths in a row: no process is launched for these players (want_start() is false).
 	bool gave_up() const { return failures_ >= kMaxStartFailures; }
-	// Forget the failed starts: the next want_start() may launch again (the caller knows something changed).
+	// Forget the deaths: the next want_start() may launch again at once (the caller knows something changed).
 	void retry_allowed() { failures_ = 0; }
+	// The clock from which the pause after the last death is over; 0 with no death in the series.
+	uint64_t restart_at() const { return failures_ == 0 ? 0 : died_at_ + restart_backoff_ms(failures_); }
 
 	// Does this server count against coop_max_map_servers (decide_move's `running`)? Yes while a process is there to serve
 	// or to be served: Starting, Ready, Serving, Draining. No for Off and Lost (no process) and for Stopping (it is on its
@@ -383,8 +381,12 @@ struct ServerLife
 		}
 	}
 
-	// Players want a level that no process leads: launch one, then say started(). Not once the server gave up.
-	bool want_start() const { return (state_ == ServerState::Off || state_ == ServerState::Lost) && n_ > 0 && !gave_up(); }
+	// Players want a level that no process leads: launch one, then say started(). Not while the pause after a death runs (by
+	// the clock players() saw last), not once the server gave up.
+	bool want_start() const
+	{
+		return (state_ == ServerState::Off || state_ == ServerState::Lost) && n_ > 0 && !gave_up() && now_ >= restart_at();
+	}
 
 	// The process was launched. Only an Off or a Lost server is (re)started.
 	void started(uint64_t now)
@@ -469,27 +471,28 @@ private:
 	uint64_t elapsed(uint64_t now) const { return now > since_ ? now - since_ : 0; }
 	bool loaded() const { return state_ == ServerState::Ready || state_ == ServerState::Serving || state_ == ServerState::Draining; }
 
-	// A process that nobody asked to end is gone. While loading, or not yet healthy, that is a failed start; after a healthy
-	// run it is a crash and the series starts over. A death while Stopping is the end it was going to have anyway.
+	// A process that nobody asked to end is gone: one more death of the series, or, after a healthy run, the first of a new one
+	// (players() may not have seen that run end yet). A death while Stopping is the end it was going to have anyway.
 	void note_death()
 	{
-		if (state_ == ServerState::Starting)
-			++failures_;
-		else if (loaded())
-		{
-			if (now_ - ready_at_ >= kHealthyRunMs)
-				failures_ = 0;
-			else
-				++failures_;
-		}
+		if (state_ != ServerState::Starting && !loaded())
+			return;
+		if (loaded() && now_ - ready_at_ >= kHealthyRunMs)
+			failures_ = 0;
+		if (failures_ == 0)
+			++series_;
+		++failures_;
+		died_at_ = now_;
 	}
 
 	ServerState state_ = ServerState::Off;
 	uint32_t n_ = 0;
-	uint32_t failures_ = 0; // failed starts in a row
+	uint32_t failures_ = 0; // deaths in a row
+	uint32_t series_ = 0; // series of deaths begun
 	uint64_t now_ = 0; // the latest clock value seen
 	uint64_t since_ = 0; // when the state that runs a timer was entered
 	uint64_t ready_at_ = 0; // when the process said Ready
+	uint64_t died_at_ = 0; // when the last death was seen
 };
 
 // ---------------------------------------------------------------- the flush round before a save

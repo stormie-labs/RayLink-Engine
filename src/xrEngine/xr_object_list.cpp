@@ -10,6 +10,7 @@
 #include "../xrCore/net_utils.h"
 
 #include "CustomHUD.h"
+#include "../xrCoop/coop_puppet_index.h" // Anomaly Coop (PERF-3): object_order, the order of the walk as a number
 
 class fClassEQ
 {
@@ -89,6 +90,7 @@ void CObjectList::o_activate(CObject* O)
 	VERIFY(O && O->processing_enabled());
 	o_remove(objects_sleeping, O);
 	objects_active.push_back(O);
+	coop::object_order::put(O, m_order_serial, false); // Anomaly Coop (PERF-3)
 	O->MakeMeCrow();
 }
 
@@ -97,6 +99,7 @@ void CObjectList::o_sleep(CObject* O)
 	VERIFY(O && !O->processing_enabled());
 	o_remove(objects_active, O);
 	objects_sleeping.push_back(O);
+	coop::object_order::put(O, m_order_serial, true); // Anomaly Coop (PERF-3)
 	O->MakeMeCrow();
 }
 
@@ -227,7 +230,7 @@ void CObjectList::Update(bool bForce)
 				Objects* required_workload;
 				// Anomaly Coop: a crow is an object the renderer saw. A map server sees nothing and serves the players' clients:
 				// every object updates each frame, or they would all move at the rate of the scheduler
-				if (!psDeviceFlags.test(rsDisableObjectsAsCrows) && !g_coop_headless)
+				if (!psDeviceFlags.test(rsDisableObjectsAsCrows) && !g_dedicated_server)
 					required_workload = &crows;
 				else
 				{
@@ -350,7 +353,7 @@ void CObjectList::net_Unregister(CObject* O)
 
 int g_Dump_Export_Obj = 0;
 
-u32 CObjectList::net_Export(NET_Packet* _Packet, u32 start, u32 max_object_size)
+u32 CObjectList::net_Export(NET_Packet* _Packet, u32 start, u32 max_object_size, bool (*relevant)(CObject*))
 {
 	if (g_Dump_Export_Obj) Msg("---- net_export --- ");
 
@@ -361,7 +364,7 @@ u32 CObjectList::net_Export(NET_Packet* _Packet, u32 start, u32 max_object_size)
 		CObject* P = (start < objects_active.size())
 			             ? objects_active[start]
 			             : objects_sleeping[start - objects_active.size()];
-		if (P->net_Relevant() && !P->getDestroy())
+		if (P->net_Relevant() && !P->getDestroy() && (!relevant || relevant(P)))
 		{
 			Packet.w_u16(u16(P->ID()));
 			Packet.w_chunk_open8(position);
@@ -494,6 +497,7 @@ CObject* CObjectList::Create(LPCSTR name)
 
     if (O)
 	    objects_sleeping.push_back(O);
+	coop::object_order::put(O, m_order_serial, true); // Anomaly Coop (PERF-3): a null O gets nothing
 
 	return O;
 }

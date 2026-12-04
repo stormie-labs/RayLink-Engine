@@ -1,16 +1,14 @@
-// Ядро: без проверок режима (docs/MODES.md)
-// Anomaly Coop - weapon state riders follow the concrete weapon (F4 G3-1c, the engine part of group G3: findings m01:2,
-// the 3DSS camo of a weapon, and m27:5, the Lua jam type of arti_jamming; temp/b58/out/G3-1b.md, RV-G3-1.md).
+// Anomaly Coop - weapon state riders follow the concrete weapon (a weapon's camo and its Lua jam type kept by mods).
 //
-// gamedata/scripts/coop_mods_item_state.script keeps both as item riders: the holder's machine writes them and sends them in
-// the economy's se channel, whose receiver on the deciding process checks the sender against the item's holder. Two engine
-// facts broke that:
+// The script bound to the points rider_carry and rider_carried (coop_lua_hooks.h) keeps both as item riders: the holder's
+// machine writes them and sends them in the economy's se channel, whose receiver on the deciding process checks the sender
+// against the item's holder. Two engine facts broke that:
 //  1. A client's ReqDrop / ReqTransfer is applied when it arrives (coop_requests.cpp host_move), its script events wait in
 //     the Lua inbox (coop_script.cpp deliver_inbox), and a client sends the requests of a frame before its script events
 //     (sync::frame: requests::frame, then script::frame). The deciding Lua saw the next holder and dropped the former
 //     holder's last change (a camo, a jam, a jam cleared), whatever the order of the two on the wire.
-//     Carry: the client appends the weapon's riders (coop_mods_item_state.carry) to the request, and the process that
-//     applies the move hands them to coop_mods_item_state.carried before apply_move, under the move's own holder check.
+//     Carry: the client appends the weapon's riders (the rider_carry point) to the request, and the process that
+//     applies the move hands them to the rider_carried point before apply_move, under the move's own holder check.
 //     That process writes them as its own facts through the economy: the co-op host relays them to the players; a map
 //     server's go up to the world server, which keeps them and relays them as a map's facts.
 //  2. The engine names an ordinary item after its section and id, and the host reuses a freed id at once: a rider that
@@ -36,7 +34,7 @@ namespace coop
 namespace riders
 {
 // Bytes of riders one move carries: the camo and the jam of one weapon, each at most 2048 packed bytes in the adapter's
-// own bound (coop_mods_item_state.script), with their batch keys and instances.
+// own bound (the script of the rider points), with their batch keys and instances.
 constexpr size_t kMaxCarry = 4096;
 constexpr uint64_t kMaxTick = (uint64_t(1) << 53); // exact in a Lua number
 
@@ -48,7 +46,7 @@ inline bool carries(bool weapon, bool from_ours, bool to_ours, bool applied_here
 	return weapon && from_ours && !to_ours && !applied_here;
 }
 
-// The text coop_mods_item_state.carry gave a client: sent with the request, or not.
+// The text the rider_carry point gave a client: sent with the request, or not.
 enum class Text : uint8_t
 {
 	None, // nothing to carry
@@ -67,7 +65,7 @@ inline Text text_of(size_t size)
 enum class Carried : uint8_t
 {
 	None, // the request carried none
-	Take, // to coop_mods_item_state.carried, before apply_move
+	Take, // to the rider_carried point, before apply_move
 	TooLong, // over kMaxCarry: never reaches Lua
 	NotHolder // the requester's character does not hold the item: never reaches Lua
 };

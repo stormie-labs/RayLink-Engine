@@ -9,11 +9,14 @@
 #include "client_spawn_manager.h"
 #include "../xrEngine/xr_object.h"
 #include "../xrEngine/IGame_Persistent.h"
-#include "coop/coop_remote.h" // Anomaly Coop
-#include "coop/coop_events.h" // Anomaly Coop
+#include "coop/coop_remote.h"
+#include "coop/coop_events.h"
+#include "coop/coop_spawn_commit.h" // coop: report the tagged local spawn outcome
 
 void CLevel::cl_Process_Spawn(NET_Packet& P)
 {
+	coop::spawn_commit::Receipt receipt(P); // coop: default to failure unless the local body finishes spawning
+	if (receipt.stale()) return; // coop: a superseded packet must not spawn a body
 	// Begin analysis
 	shared_str s_name;
 	P.r_stringZ(s_name);
@@ -23,10 +26,11 @@ void CLevel::cl_Process_Spawn(NET_Packet& P)
 
 	// Create DC (xrSE)
 	CSE_Abstract* E = F_entity_Create(*s_name);
+	if (receipt.no_factory(E)) return; // coop: no local body can be made for this attempt
 	R_ASSERT2(E, *s_name);
 
 
-	E->Spawn_Read(P);
+	if (receipt.bad_read(E->Spawn_Read(P), E)) return; // coop: refuse a bad packet for the tagged attempt
 	if (E->s_flags.is(M_SPAWN_UPDATE))
 		E->UPDATE_Read(P);
 
@@ -35,9 +39,27 @@ void CLevel::cl_Process_Spawn(NET_Packet& P)
 		F_entity_Destroy(E);
 		return;
 	}
-	// Anomaly Coop (RL-UGYE-3WGE): on a co-op client no game object for an entity that is gone or whose id another one has now
-	if (!coop::events::client_spawn_allowed(E))
+	// coop: on a co-op client no game object for an entity that is gone or whose id another one has now.
+	// Nor while a game object still holds its id (GE_DESTROY came in this frame, the destroy queue has
+	// not run) or its holder's object is on its way out: the stock net_Spawn below would refuse it after half-making the
+	// object and run its whole net_Destroy chain. The whole M_SPAWN goes back into the event queue and is decided again at a
+	// next frame, by the stock pipeline from the start (xrCoop/coop_spawn_wait_rules.h).
+	switch (coop::events::client_spawn_gate(E))
 	{
+	case coop::events::SpawnGate::Make:
+		break;
+	case coop::events::SpawnGate::Wait:
+		{
+#ifdef SPAWN_ANTIFREEZE
+			xrSRWLockGuard g(prefetch_lock);
+#endif
+			receipt.defer(); // coop: requeue the same attempt, not a terminal failure
+			game_events->insert(P); // the packet is whole (reading moved only r_pos); this frame's events were taken already
+		}
+		F_entity_Destroy(E);
+		return;
+	case coop::events::SpawnGate::Refuse:
+	default:
 		F_entity_Destroy(E);
 		return;
 	}
@@ -54,7 +76,7 @@ void CLevel::cl_Process_Spawn(NET_Packet& P)
 	game_spawn_queue.push_back(E);
 	if (g_bDebugEvents)		ProcessGameSpawns();
 	/*/
-	g_sv_Spawn(E);
+	g_sv_Spawn(E, &receipt); // coop: only this packet can report success for its attempt
 
 	F_entity_Destroy(E);
 	//*/
@@ -93,7 +115,7 @@ void CLevel::g_cl_Spawn(LPCSTR name, u8 rp, u16 flags, Fvector pos)
 #	include "ai_debug.h"
 #endif // DEBUG
 
-void CLevel::g_sv_Spawn(CSE_Abstract* E)
+void CLevel::g_sv_Spawn(CSE_Abstract* E, coop::spawn_commit::Receipt* receipt) // coop: the local packet owns the result
 {
 #ifdef DEBUG_MEMORY_MANAGER
 	size_t							E_mem = 0;
@@ -135,8 +157,7 @@ void CLevel::g_sv_Spawn(CSE_Abstract* E)
 	{
         Msg("! Failed to spawn entity '%s', net_Spawn failed", *E->s_name);
 		O->net_Destroy();
-		if (!g_dedicated_server || g_coop_headless)
-			client_spawn_manager().clear(O->ID());
+		client_spawn_manager().clear(O->ID());
 		Objects.Destroy(O);
 		Msg("! Failed to spawn entity '%s'", *E->s_name);
 
@@ -147,14 +168,13 @@ void CLevel::g_sv_Spawn(CSE_Abstract* E)
 	}
 	else
 	{
-		coop::remote::on_net_spawn(O); // Anomaly Coop: remote-driven creatures become Remote puppets
+		coop::remote::on_net_spawn(O); // coop: remote-driven creatures become Remote puppets
 
 #ifdef DEBUG_MEMORY_MANAGER
 		mem_alloc_gather_stats	(!!psAI_Flags.test(aiDebugOnFrameAllocs));
 #endif // DEBUG_MEMORY_MANAGER
 
-		if (!g_dedicated_server || g_coop_headless)
-			client_spawn_manager().callback(O);
+		client_spawn_manager().callback(O);
 		//Msg			("--spawn--SPAWN: %f ms",1000.f*T.GetAsync());
 
 		if ((E->s_flags.is(M_SPAWN_OBJECT_LOCAL)) &&
@@ -207,6 +227,7 @@ void CLevel::g_sv_Spawn(CSE_Abstract* E)
             smart_cast<CGameObject*>(O)->callback(GameObject::eNetSpawnAfter)();
         }
 #endif
+		if (receipt) receipt->succeed(); // coop: stock net_Spawn and its success callbacks completed
 	}
 
 	/*if (E->s_flags.is(M_SPAWN_UPDATE)) {
