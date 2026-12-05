@@ -78,11 +78,12 @@ namespace R_dsgraph
 		Fmatrix* pMatrix = nullptr;
 		ShaderElement* pSE = nullptr;
 		bool b_hud_mode = false;
+		u8 hud_role = 0;
 
         DSGraphItem(T key, float _ssa, IRenderable* obj, dxRender_Visual* vis,
-            Fmatrix* mat, ShaderElement* se, bool hud)
+            Fmatrix* mat, ShaderElement* se, bool hud, u8 role = 0)
             : sortKey(key), ssa(_ssa), pObject(obj), pVisual(vis),
-            pMatrix(mat), pSE(se), b_hud_mode(hud) {
+            pMatrix(mat), pSE(se), b_hud_mode(hud), hud_role(role) {
         }
 
         bool operator<(const DSGraphItem& other) const noexcept
@@ -98,8 +99,8 @@ namespace R_dsgraph
 	using vs_type = SVS*;
 	using gs_type = ID3DGeometryShader*;
 #ifdef USE_DX11
-	using hs_type = ID3D11HullShader*;
-	using ds_type = ID3D11DomainShader*;
+	using hs_type = ID3DHullShader*;
+	using ds_type = ID3DDomainShader*;
 #endif
 #else	//	USE_DX10
 	using vs_type = ID3DVertexShader*;
@@ -140,6 +141,7 @@ namespace R_dsgraph
 	{
 		// Sorting key
         RenderPacketSortKey sortKey;
+		u64 instKey = 0; // tree instancing: the same geometry, sorted after sortKey (0: not instanced)
 
 		// Visual data
 		DSGraphItem<u32, false> item;
@@ -194,7 +196,13 @@ namespace R_dsgraph
             u64 keyHigh = 0;
             u64 keyLow = 0;
 
-            keyHigh |= ((u64)pState >> 4 & 0xFFFF) << 48;
+            // item.sortKey: draw order hint (shadow maps, r4_smap_order): bit 31 draws after everything without it,
+            // bits 0..15 order the draws of a vertex and pixel shader pair before their textures do
+            const u32 hint = item.sortKey;
+            if (hint)
+                keyHigh |= (u64(hint >> 31) << 63) | ((u64)pState >> 4 & 0x7FFF) << 48;
+            else
+                keyHigh |= ((u64)pState >> 4 & 0xFFFF) << 48;
 
 #if defined(USE_DX10) || defined(USE_DX11)
             keyHigh |= ((u64)pGS >> 4 & 0xFFFF) << 32;
@@ -207,7 +215,10 @@ namespace R_dsgraph
 
             keyLow |= ((u64)pVS >> 4 & 0xFFFF) << 48;
             keyLow |= ((u64)pPS >> 4 & 0xFFFF) << 32;
-            keyLow |= ((u64)pCS >> 4 & 0xFFFF) << 16;
+            if (hint)
+                keyLow |= u64(hint & 0xFFFF) << 16; // the constant table follows the shaders: no bits for it
+            else
+                keyLow |= ((u64)pCS >> 4 & 0xFFFF) << 16;
             keyLow |= ((u64)pTextures >> 4 & 0xFFFF);
 
             sortKey = { keyHigh, keyLow };
@@ -219,7 +230,11 @@ namespace R_dsgraph
         }
 	};
 
-	using RenderQueue = xr_vector<RenderPacket, render_allocator::helper<RenderPacket>::result>;
+	// sorted tracks whether the packets are already in sort key order, every append clears it
+	struct RenderQueue : xr_vector<RenderPacket, render_allocator::helper<RenderPacket>::result>
+	{
+		bool sorted = false;
+	};
 	using RenderQueueArray = xr_array<xr_array<RenderQueue, SHADER_PASSES_MAX>, 2>;
 
 	struct DynamicSceneRgraph
@@ -251,7 +266,10 @@ namespace R_dsgraph
 		mapDSGraphItems<float, false> mapWater;
 #ifdef USE_DX11
 		mapDSGraphItems<float, true> mapScopeHUDSorted;
+		mapDSGraphItems<float, true> mapScopeHUDObjective; // pip the FRONT (objective) scope lens, real geometry for the svpscope-2 camera, never drawn
+		mapDSGraphItems<float, true> mapReflexHUDSorted; // pip reflex-sight lenses (iScopeLense==10)
 		mapDSGraphItems<float, false> mapScopeHUD;
+		mapDSGraphItems<float, true> mapPDALate; // the PDA screen held back for after the upscaler (upscale_pda_late)
 #endif
 		template<bool free = true>
 		IC void clear_graph(RenderQueueArray& queue, u32 _priority)
@@ -263,6 +281,7 @@ namespace R_dsgraph
 					queue[_priority][iPass].clear_and_free();
 				else
 					queue[_priority][iPass].clear();
+				queue[_priority][iPass].sorted = false;
 			}
 		}
 
@@ -329,6 +348,9 @@ namespace R_dsgraph
 #ifdef USE_DX11
 				mapScopeHUD.clear_and_free();
 				mapScopeHUDSorted.clear_and_free();
+				mapPDALate.clear_and_free();
+				mapScopeHUDObjective.clear_and_free();
+				mapReflexHUDSorted.clear_and_free();
 #endif
 			}
 			else
@@ -347,6 +369,9 @@ namespace R_dsgraph
 #ifdef USE_DX11
 				mapScopeHUD.clear();
 				mapScopeHUDSorted.clear();
+				mapPDALate.clear();
+				mapScopeHUDObjective.clear();
+				mapReflexHUDSorted.clear();
 #endif
 			}
 		}

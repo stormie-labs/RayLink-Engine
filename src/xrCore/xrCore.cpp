@@ -34,6 +34,7 @@ static u32 init_counter = 0;
 //. extern xr_vector<shared_str>* LogFile;
 
 // demonized: print modded exes version
+#include "nextray_version.h"
 extern int get_modded_exes_version();
 extern xr_string get_modded_exes_version_string();
 extern LPCSTR get_modded_exes_name();
@@ -138,12 +139,22 @@ void xrCore::_initialize(LPCSTR _ApplicationName, xrLogger::LogCallback cb, BOOL
 		flags &= ~CLocatorAPI::flCacheFiles;
 #endif // _EDITOR
 		flags |= CLocatorAPI::flScanAppRoot;
+#if XRCORE_PROFILER == PROFILER_NONE
+		// appdata\stat_startup (x_ray.cpp): the CPU passes from here to the main menu
+		extern BOOL logTimestampsStartup;
+		if (logTimestampsStartup)
+			xr_prof::start_total_capture("startup to the main menu");
+#endif
 		FS._initialize(flags, 0, fs_fname);
 		// RayLink: the engine names itself first (raylink_version.h); the 'xrCore' build line below stays as log
 		// readers know it. "modded exes version" is the MODDED_EXES_VERSION mods compare (demonized: the build date).
 		Msg("%s (%s fork, modded exes version %s)\n", RAYLINK_ENGINE_VERSION, RAYLINK_ENGINE_BASE,
 		    get_modded_exes_version_string().c_str());
 		Msg("'%s' build %d, %s\n", "xrCore", build_id, build_date);
+
+		// demonized: Print modded exes version
+		Msg("%s version %s\n", get_modded_exes_name(), get_modded_exes_version_string().c_str());
+		Msg("neXt-Ray %s\n", NEXTRAY_VERSION);
 		Msg("Game started: %s\n", timeInDMYHMSMMM().c_str());
 		EFS._initialize();
 #ifdef DEBUG

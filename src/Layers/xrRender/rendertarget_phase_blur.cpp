@@ -1,9 +1,13 @@
 #include "stdafx.h"
 
 
+// Lights the camera is inside first (sss_priority 0), then by distance. The old "distance < && priority <" is not a
+// strict weak ordering (undefined behaviour for std::sort) and in practice ignored the priority
 IC bool SortLights(light* i, light* j)
 {
-	return (i->distance < j->distance&& i->sss_priority < j->sss_priority);
+	if (i->sss_priority != j->sss_priority)
+		return i->sss_priority < j->sss_priority;
+	return i->distance < j->distance;
 }
 
 void CRenderTarget::phase_blur()
@@ -15,8 +19,8 @@ void CRenderTarget::phase_blur()
 	u32 C = color_rgba(0, 0, 0, 255);
 
 	//Full resolution
-	float w = float(Device.dwWidth);
-	float h = float(Device.dwHeight);
+	float w = float(Device.dwRenderWidth);
+	float h = float(Device.dwRenderHeight);
 
 	Fvector2 p0, p1;
 #if defined(USE_DX10) || defined(USE_DX11)
@@ -30,8 +34,8 @@ void CRenderTarget::phase_blur()
 	///////////////////////////////////////////////////////////////////////////////////
 	////Horizontal blur
 	///////////////////////////////////////////////////////////////////////////////////
-	w = float(Device.dwWidth) * 0.5f;
-	h = float(Device.dwHeight) * 0.5f;
+	w = float(Device.dwRenderWidth) * 0.5f;
+	h = float(Device.dwRenderHeight) * 0.5f;
 
 #if defined(USE_DX10) || defined(USE_DX11)
 	u_setrt(rt_blur_h_2, 0, 0, 0);
@@ -81,8 +85,8 @@ void CRenderTarget::phase_blur()
 	///////////////////////////////////////////////////////////////////////////////////
 	////Horizontal blur / Half res
 	///////////////////////////////////////////////////////////////////////////////////
-	w = float(Device.dwWidth) * 0.25f;
-	h = float(Device.dwHeight) * 0.25f;
+	w = float(Device.dwRenderWidth) * 0.25f;
+	h = float(Device.dwRenderHeight) * 0.25f;
 
 #if defined(USE_DX10) || defined(USE_DX11)
 	u_setrt(rt_blur_h_4, 0, 0, 0);
@@ -132,8 +136,8 @@ void CRenderTarget::phase_blur()
 	///////////////////////////////////////////////////////////////////////////////////
 	////Horizontal blur
 	///////////////////////////////////////////////////////////////////////////////////
-	w = float(Device.dwWidth) * 0.125f;
-	h = float(Device.dwHeight) * 0.125f;
+	w = float(Device.dwRenderWidth) * 0.125f;
+	h = float(Device.dwRenderHeight) * 0.125f;
 
 #if defined(USE_DX10) || defined(USE_DX11)
 	u_setrt(rt_blur_h_8, 0, 0, 0);
@@ -193,8 +197,8 @@ void CRenderTarget::phase_ssfx_ssr()
 
 	float d_Z = EPS_S;
 	float d_W = 1.0f;
-	float w = float(Device.dwWidth);
-	float h = float(Device.dwHeight);
+	float w = float(Device.dwRenderWidth);
+	float h = float(Device.dwRenderHeight);
 
 	float ScaleFactor = std::min(std::max(ps_ssfx_ssr.x, 1.0f), 2.0f);
 
@@ -218,8 +222,10 @@ void CRenderTarget::phase_ssfx_ssr()
 
 	// Draw COLOR
 	RCache.set_Element(s_ssfx_ssr->E[5]);
+	RCache.set_c("ssr_setup", ps_ssfx_ssr); // the patch mod's gloss pass (r4_shader_patches 0x800) checks the SSR resolution
+	RCache.set_c("nextray_ssr_sky", 1.f, 0.f, 0.f, 0.f); // the SSR pass binds the sky (r4_shader_patches 0x400)
 	RCache.set_Geometry(g_combine);
-	RCache.Render(D3DPT_TRIANGLELIST, Offset, 0, 4, 0, 2);
+	{ PIX_EVENT(ssr_gloss); RCache.Render(D3DPT_TRIANGLELIST, Offset, 0, 4, 0, 2); }
 	///////////////////////////////////////////////////////////////////////////
 
 	p1.set(1.0f / ScaleFactor, 1.0f / ScaleFactor);
@@ -251,11 +257,12 @@ void CRenderTarget::phase_ssfx_ssr()
 	RCache.set_c("cam_pos", ::Random.randF(-1.0, 1.0), ::Random.randF(-1.0, 1.0), 0.0f, 0.0f);
 
 	RCache.set_c("ssr_setup", ps_ssfx_ssr);
+	RCache.set_c("nextray_ssr_sky", 1.f, 0.f, 0.f, 0.f); // the sky is bound for this pass (r4_shader_patches 0x400)
 	RCache.set_Geometry(g_combine);
-	RCache.Render(D3DPT_TRIANGLELIST, Offset, 0, 4, 0, 2);
+	{ PIX_EVENT(ssr_march); RCache.Render(D3DPT_TRIANGLELIST, Offset, 0, 4, 0, 2); }
 
 	// COPY SSR RESULT ( ACC ) ////////////////////////////////////////////
-	HW.pContext->CopyResource(rt_ssfx_ssr->pTexture->surface_get(), rt_ssfx->pTexture->surface_get());
+	{ PIX_EVENT(ssr_copy); HW.pContext->CopyResource(rt_ssfx_ssr->pTexture->surface_get(), rt_ssfx->pTexture->surface_get()); }
 
 	// Disable/Enable Blur if the value is <= 0
 	//if (ps_ssfx_ssr.y > 0 || ps_ssfx_ssr.x > 1.0)
@@ -278,7 +285,7 @@ void CRenderTarget::phase_ssfx_ssr()
 		RCache.set_c("blur_params", 1.0, 0.0, scale_X, scale_Y);
 		RCache.set_c("ssr_setup", ps_ssfx_ssr);
 		RCache.set_Geometry(g_combine);
-		RCache.Render(D3DPT_TRIANGLELIST, Offset, 0, 4, 0, 2);
+		{ PIX_EVENT(ssr_blur_1); RCache.Render(D3DPT_TRIANGLELIST, Offset, 0, 4, 0, 2); }
 
 
 		// BLUR PHASE 2 //////////////////////////////////////////////////////////
@@ -299,7 +306,7 @@ void CRenderTarget::phase_ssfx_ssr()
 		RCache.set_c("blur_params", 0.0, 1.0, w, h);
 		RCache.set_c("ssr_setup", ps_ssfx_ssr);
 		RCache.set_Geometry(g_combine);
-		RCache.Render(D3DPT_TRIANGLELIST, Offset, 0, 4, 0, 2);
+		{ PIX_EVENT(ssr_blur_2); RCache.Render(D3DPT_TRIANGLELIST, Offset, 0, 4, 0, 2); }
 	}
 
 	// COMBINE //////////////////////////////////////////////////////////
@@ -329,7 +336,7 @@ void CRenderTarget::phase_ssfx_ssr()
 	RCache.set_Element(s_ssfx_ssr->E[3]);
 	RCache.set_c("ssr_setup", ps_ssfx_ssr);
 	RCache.set_Geometry(g_combine);
-	RCache.Render(D3DPT_TRIANGLELIST, Offset, 0, 4, 0, 2);
+	{ PIX_EVENT(ssr_combine); RCache.Render(D3DPT_TRIANGLELIST, Offset, 0, 4, 0, 2); }
 };
 
 void CRenderTarget::phase_ssfx_volumetric_blur()
@@ -355,8 +362,8 @@ void CRenderTarget::phase_ssfx_volumetric_blur()
 	u32 C = color_rgba(0, 0, 0, 255);
 
 	FVF::TL* pv;
-	float w = float(Device.dwWidth);
-	float h = float(Device.dwHeight);
+	float w = float(Device.dwRenderWidth);
+	float h = float(Device.dwRenderHeight);
 
 	Fvector2 p0, p1;
 	p0.set(0.0f, 0.0f);
@@ -412,7 +419,9 @@ void CRenderTarget::phase_ssfx_volumetric_blur()
 	RCache.set_Geometry(g_combine);
 	RCache.Render(D3DPT_TRIANGLELIST, Offset, 0, 4, 0, 2);
 
+	svp_copy_begin(SVP_CP_PASS, rt_copy_bytes(rt_Generic_2));
 	HW.pContext->CopyResource(rt_Generic_2->pTexture->surface_get(), rt_ssfx_accum->pTexture->surface_get());
+	svp_copy_end(SVP_CP_PASS);
 };
 
 void CRenderTarget::phase_ssfx_water_blur()
@@ -423,8 +432,8 @@ void CRenderTarget::phase_ssfx_water_blur()
 
 	float d_Z = EPS_S;
 	float d_W = 1.0f;
-	float w = float(Device.dwWidth);
-	float h = float(Device.dwHeight);
+	float w = float(Device.dwRenderWidth);
+	float h = float(Device.dwRenderHeight);
 
 	Fvector2 p0, p1;
 	p0.set(0.0f, 0.0f);
@@ -509,8 +518,8 @@ void CRenderTarget::phase_ssfx_water_waves()
 
 	float d_Z = EPS_S;
 	float d_W = 1.0f;
-	u32 w = Device.dwWidth;
-	u32 h = Device.dwHeight;
+	u32 w = Device.dwRenderWidth;
+	u32 h = Device.dwRenderHeight;
 
 
 	Fvector2 p0, p1;
@@ -548,8 +557,8 @@ void CRenderTarget::phase_ssfx_sss()
 
 	float d_Z = EPS_S;
 	float d_W = 1.0f;
-	float w = float(Device.dwWidth);
-	float h = float(Device.dwHeight);
+	float w = float(Device.dwRenderWidth);
+	float h = float(Device.dwRenderHeight);
 
 	Fvector2 p0, p1;
 	p0.set(0.0f, 0.0f);
@@ -603,7 +612,9 @@ void CRenderTarget::phase_ssfx_sss()
 
 
 	// BLUR
-	u_setrt(rt_ssfx_temp2, nullptr, nullptr, nullptr);
+	// Straight into rt_ssfx_sss (was rt_ssfx_temp2 and a copy): this pass reads rt_ssfx_temp only, and rt_ssfx_temp2
+	// is cleared before its next use (phase_combine)
+	u_setrt(rt_ssfx_sss, nullptr, nullptr, nullptr);
 
 	RCache.set_CullMode(CULL_NONE);
 	RCache.set_Stencil(FALSE);
@@ -625,7 +636,7 @@ void CRenderTarget::phase_ssfx_sss()
 	RCache.Render(D3DPT_TRIANGLELIST, Offset, 0, 4, 0, 2);
 
 
-	HW.pContext->CopyResource(rt_ssfx_sss->pTexture->surface_get(), rt_ssfx_temp2->pTexture->surface_get());
+	// (no copy: the pass above wrote rt_ssfx_sss)
 
 };
 
@@ -652,8 +663,8 @@ void CRenderTarget::phase_ssfx_sss_ext(light_Package& LP)
 
 	float d_Z = EPS_S;
 	float d_W = 1.0f;
-	float w = Device.dwWidth;
-	float h = Device.dwHeight;
+	float w = Device.dwRenderWidth;
+	float h = Device.dwRenderHeight;
 
 	Fvector2 p0, p1;
 	p0.set(0.0f, 0.0f);
@@ -858,10 +869,45 @@ void CRenderTarget::phase_ssfx_sss_ext(light_Package& LP)
 		}
 	}
 
-	RCache.set_Geometry(g_combine);
-	RCache.Render(D3DPT_TRIANGLELIST, Offset, 0, 4, 0, 2);
+	// Slots without a light: marked faded out (a = 1, the shader's result is 1 for them, which no light reads).
+	// A pass whose four slots are all empty is skipped: its channels are read by no light this frame, its target
+	// holds 1 (cleared once, so the combine's bilinear seam between the halves reads "no shadow"). With one to four
+	// lights all of them sit in slots 4-7 (free slots are handed out from the top), so the first pass is skipped.
+	// Without any light the combine is skipped too: no light reads it
+	static ID3DTexture2D* s_pass_cleared[2] = { nullptr, nullptr }; // the target last cleared (recreated on a reset)
+	bool pass_used[2] = { false, false };
+	for (int slot = 0; slot < 8; slot++)
+	{
+		if (LightSlot[slot])
+			pass_used[slot / 4] = true;
+		else if (Lights_Array)
+			Lights_Array[slot].set(0, 0, 0, 1);
+	}
+	auto skip_pass = [](ref_rt& target, ID3DTexture2D*& cleared)
+	{
+		if (cleared != target->pSurface)
+		{
+			const FLOAT one[4] = { 1.f, 1.f, 1.f, 1.f };
+			HW.pContext->ClearRenderTargetView(target->pRT, one);
+			cleared = target->pSurface;
+		}
+	};
 
-	HW.pContext->CopyResource(rt_ssfx_sss_ext->pTexture->surface_get(), rt_ssfx_sss_tmp->pTexture->surface_get());
+	if (pass_used[0])
+	{
+		RCache.set_Geometry(g_combine);
+		RCache.Render(D3DPT_TRIANGLELIST, Offset, 0, 4, 0, 2);
+		HW.pContext->CopyResource(rt_ssfx_sss_ext->pTexture->surface_get(), rt_ssfx_sss_tmp->pTexture->surface_get());
+		s_pass_cleared[0] = nullptr;
+	}
+	else
+		skip_pass(rt_ssfx_sss_ext, s_pass_cleared[0]);
+
+	if (!pass_used[0] && !pass_used[1])
+	{
+		skip_pass(rt_ssfx_sss_ext2, s_pass_cleared[1]);
+		return;
+	}
 
 	// SSS Ext 2 -------------------------------------------------------
 
@@ -886,10 +932,15 @@ void CRenderTarget::phase_ssfx_sss_ext(light_Package& LP)
 	RCache.set_c("id_offset", 1);
 	RCache.get_ConstantDirect(strLights, 4 * sizeof(Fvector4) * 2, 0, 0, &LightData);
 
-	RCache.set_Geometry(g_combine);
-	RCache.Render(D3DPT_TRIANGLELIST, Offset, 0, 4, 0, 2);
-
-	HW.pContext->CopyResource(rt_ssfx_sss_ext2->pTexture->surface_get(), rt_ssfx_sss_tmp->pTexture->surface_get());
+	if (pass_used[1])
+	{
+		RCache.set_Geometry(g_combine);
+		RCache.Render(D3DPT_TRIANGLELIST, Offset, 0, 4, 0, 2);
+		HW.pContext->CopyResource(rt_ssfx_sss_ext2->pTexture->surface_get(), rt_ssfx_sss_tmp->pTexture->surface_get());
+		s_pass_cleared[1] = nullptr;
+	}
+	else
+		skip_pass(rt_ssfx_sss_ext2, s_pass_cleared[1]);
 
 	// Combine ---------------------------------------------------------
 
@@ -920,8 +971,8 @@ void CRenderTarget::phase_ssfx_fog_scattering()
 	Fvector2 p0, p1;
 
 	u32 C = color_rgba(255, 255, 255, 255);
-	float w = float(Device.dwWidth);
-	float h = float(Device.dwHeight);
+	float w = float(Device.dwRenderWidth);
+	float h = float(Device.dwRenderHeight);
 
 	p0.set(0.0f, 0.0f);
 	p1.set(1.0f, 1.0f);
@@ -979,7 +1030,11 @@ void CRenderTarget::phase_ssfx_fog_scattering()
 
 	RCache.Render(D3DPT_TRIANGLELIST, Offset, 0, 4, 0, 2);
 
+#ifdef USE_DX11
+	post_result(dest_rt); // ping-pong in the post chain (r4_post_pingpong)
+#else
 	HW.pContext->CopyResource(rt_Generic_0->pTexture->surface_get(), dest_rt->pTexture->surface_get());
+#endif
 
 }
 
@@ -989,8 +1044,8 @@ void CRenderTarget::phase_ssfx_motion_blur()
 	Fvector2 p0, p1;
 
 	u32 C = color_rgba(255, 255, 255, 255);
-	float w = float(Device.dwWidth);
-	float h = float(Device.dwHeight);
+	float w = float(Device.dwRenderWidth);
+	float h = float(Device.dwRenderHeight);
 
 	p0.set(0.0f, 0.0f);
 	p1.set(1.0f, 1.0f);
@@ -1018,7 +1073,11 @@ void CRenderTarget::phase_ssfx_motion_blur()
 	RCache.set_Geometry(g_combine);
 	RCache.Render(D3DPT_TRIANGLELIST, Offset, 0, 4, 0, 2);
 
+#ifdef USE_DX11
+	post_result(dest_rt); // ping-pong in the post chain (r4_post_pingpong)
+#else
 	HW.pContext->CopyResource(rt_Generic_0->pTexture->surface_get(), dest_rt->pTexture->surface_get());
+#endif
 }
 
 #endif

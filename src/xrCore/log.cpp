@@ -27,6 +27,8 @@ xr_string FormatString(LPCSTR fmt, ...)
 
 // Timestamp flag and helpers
 BOOL logTimestamps = FALSE;
+// appdata\stat_startup: every line timed until the main menu shows, whatever user.ltx sets (x_ray.cpp)
+BOOL logTimestampsStartup = FALSE;
 enum Console_mark;
 extern bool is_console_mark(Console_mark type);
 
@@ -194,7 +196,7 @@ void xrLogger::SimpleMessage(LPCSTR Message, u32 MessageSize /*= 0*/)
 	}
 
 	xr_string msgToLog = Message;
-	if (coop::log_close::stamp(logTimestamps != FALSE, bIsAlive))
+	if (logTimestamps || logTimestampsStartup)
 	{
 		xr_string t = msgToLog;
 		xr_string c = "";
@@ -216,11 +218,10 @@ void xrLogger::SimpleMessage(LPCSTR Message, u32 MessageSize /*= 0*/)
 			queued = true;
 		}
 	}
-	// Anomaly Coop (TZ R38): out of logDataGuard: in immediate mode this thread prints now, and a printer takes logPrintGuard first
+	// Not under logDataGuard: printing (immediate mode) takes logFlushGuard, then logDataGuard
 	if (queued)
 		UnpauseLogging();
-	else
-		InternalWriteLate(msgToLog.c_str()); // the log closed meanwhile
+
 }
 
 void xrLogger::OpenLogFile()
@@ -458,7 +459,6 @@ void xrLogger::InternalOpenLogFile()
 	bFileOpened = true; // Anomaly Coop (TZ R38)
 }
 
-// Anomaly Coop (TZ R38): the test for an empty queue and the pop in one hold (coop_log_close.h)
 bool xrLogger::InternalTakeRecord(LogRecord& record)
 {
 	xrCriticalSectionGuard g(&logDataGuard);
@@ -549,7 +549,6 @@ void xrLogger::InternalPrintRecord(const LogRecord& theRecord)
 
 void xrLogger::InternalPrintAllRecords()
 {
-	// Anomaly Coop (TZ R38): one printer at a time (the log thread, InternalCloseLog, a thread in immediate mode), each record taken once
 	xrCriticalSectionGuard print(&logPrintGuard);
 	LogRecord record;
 	while (InternalTakeRecord(record))

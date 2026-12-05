@@ -14,169 +14,82 @@ IC Fvector4* dx10ConstantBuffer::Access(u16 offset)
 	return (Fvector4*)res;
 }
 
+extern int ps_r4_cbuffer_skip_unchanged;
+
+IC void dx10ConstantBuffer::Write(u32 offset, const void* data, u32 size)
+{
+	VERIFY(offset + size <= m_uiBufferSize);
+	BYTE* dst = ((BYTE*)m_pBufferData) + offset;
+	if (!m_bChanged && ps_r4_cbuffer_skip_unchanged && !memcmp(dst, data, size))
+		return;
+	CopyMemory(dst, data, size);
+	m_bChanged = true;
+}
+
+// Matrix as 2, 3 or 4 rows of the transposed matrix
+IC u32 dx10ConstantBuffer_rows(u16 cls, const Fmatrix& A, Fvector4* rows)
+{
+	rows[0].set(A._11, A._21, A._31, A._41);
+	rows[1].set(A._12, A._22, A._32, A._42);
+	if (cls == RC_2x4)
+		return 2;
+	rows[2].set(A._13, A._23, A._33, A._43);
+	if (cls == RC_3x4)
+		return 3;
+	rows[3].set(A._14, A._24, A._34, A._44);
+	return 4;
+}
+
 IC void dx10ConstantBuffer::set(R_constant* C, R_constant_load& L, const Fmatrix& A)
 {
 	VERIFY(RC_float == C->type);
-	//	TEST
-	//return;
-
-	//Fvector4*	it	= c_f.access	(L.index);
-	Fvector4* it = Access(L.index);
-	switch (L.cls)
-	{
-	case RC_2x4:
-		//c_f.dirty			(L.index,L.index+2);
-		VERIFY(u32((u32)L.index+2*lineSize) <= m_uiBufferSize);
-		it[0].set(A._11, A._21, A._31, A._41);
-		it[1].set(A._12, A._22, A._32, A._42);
-		break;
-	case RC_3x4:
-		//c_f.dirty			(L.index,L.index+3);
-		VERIFY(u32((u32)L.index+3*lineSize) <= m_uiBufferSize);
-		it[0].set(A._11, A._21, A._31, A._41);
-		it[1].set(A._12, A._22, A._32, A._42);
-		it[2].set(A._13, A._23, A._33, A._43);
-		break;
-	case RC_4x4:
-		//c_f.dirty			(L.index,L.index+4);
-		VERIFY(u32((u32)L.index+4*lineSize) <= m_uiBufferSize);
-		it[0].set(A._11, A._21, A._31, A._41);
-		it[1].set(A._12, A._22, A._32, A._42);
-		it[2].set(A._13, A._23, A._33, A._43);
-		it[3].set(A._14, A._24, A._34, A._44);
-		break;
-	default:
-#ifdef DEBUG
-		Debug.fatal		(DEBUG_INFO,"Invalid constant run-time-type for '%s'",*C->name);
-#else
-		NODEFAULT;
-#endif
-	}
+	VERIFY(RC_2x4 == L.cls || RC_3x4 == L.cls || RC_4x4 == L.cls);
+	Fvector4 rows[4];
+	const u32 n = dx10ConstantBuffer_rows(L.cls, A, rows);
+	Write(L.index, rows, n * lineSize);
 }
 
 IC void dx10ConstantBuffer::set(R_constant* C, R_constant_load& L, const Fvector4& A)
 {
 	VERIFY(RC_float == C->type);
 	VERIFY(RC_1x4 == L.cls || RC_1x3 == L.cls || RC_1x2 == L.cls);
-	//Fvector4*	it	= Access(L.index);
-	//it->set	(A);
 
-	VERIFY(u32((u32)L.index+lineSize) <= m_uiBufferSize);
-	float* it = (float*)Access(L.index);
-
-	size_t count = 4;
-	switch (L.cls)
-	{
-	case RC_1x2:
+	u32 count = 4;
+	if (L.cls == RC_1x2)
 		count = 2;
-		break;
-	case RC_1x3:
+	else if (L.cls == RC_1x3)
 		count = 3;
-		break;
-	case RC_1x4:
-		count = 4;
-		break;
-	default:
-		break;
-	}
-
-	CopyMemory(it, &A[0], count*sizeof(float));
-
-	//c_f.access	(L.index)->set	(A);
-	//c_f.dirty	(L.index,L.index+1);
+	Write(L.index, &A[0], count * sizeof(float));
 }
 
 IC void dx10ConstantBuffer::set(R_constant* C, R_constant_load& L, float A)
 {
 	VERIFY(RC_float == C->type);
 	VERIFY(RC_1x1 == L.cls);
-	float* it = (float*)Access(L.index);
-	VERIFY(u32((u32)L.index+sizeof(float)) <= m_uiBufferSize);
-	*it = A;
-
-	//c_f.access	(L.index)->set	(A);
-	//c_f.dirty	(L.index,L.index+1);
+	Write(L.index, &A, sizeof(float));
 }
 
 IC void dx10ConstantBuffer::set(R_constant* C, R_constant_load& L, int A)
 {
 	VERIFY(RC_int == C->type);
 	VERIFY(RC_1x1 == L.cls);
-	int* it = (int*)Access(L.index);
-	VERIFY(u32((u32)L.index+sizeof(int)) <= m_uiBufferSize);
-	*it = A;
-
-	//c_f.access	(L.index)->set	(A);
-	//c_f.dirty	(L.index,L.index+1);
+	Write(L.index, &A, sizeof(int));
 }
 
 IC void dx10ConstantBuffer::seta(R_constant* C, R_constant_load& L, u32 e, const Fmatrix& A)
 {
-	//	TEST
-	//return;
 	VERIFY(RC_float == C->type);
-	u32 base;
-	Fvector4* it;
-	switch (L.cls)
-	{
-	case RC_2x4:
-		//base				= L.index + 2*e;
-		//it					= c_f.access	(base);
-		//c_f.dirty			(base,base+2);
-		base = (u32)L.index + 2 * lineSize * e;
-		it = Access((u16)base);
-		VERIFY((base+2*lineSize) <= m_uiBufferSize);
-		it[0].set(A._11, A._21, A._31, A._41);
-		it[1].set(A._12, A._22, A._32, A._42);
-		break;
-	case RC_3x4:
-		//base				= L.index + 3*e;
-		//it					= c_f.access	(base);
-		//c_f.dirty			(base,base+3);
-		base = (u32)L.index + 3 * lineSize * e;
-		it = Access((u16)base);
-		VERIFY((base+3*lineSize) <= m_uiBufferSize);
-		it[0].set(A._11, A._21, A._31, A._41);
-		it[1].set(A._12, A._22, A._32, A._42);
-		it[2].set(A._13, A._23, A._33, A._43);
-		break;
-	case RC_4x4:
-		//base				= L.index + 4*e;
-		//it					= c_f.access	(base);
-		//c_f.dirty			(base,base+4);
-		base = (u32)L.index + 4 * lineSize * e;
-		it = Access((u16)base);
-		VERIFY((base+4*lineSize) <= m_uiBufferSize);
-		it[0].set(A._11, A._21, A._31, A._41);
-		it[1].set(A._12, A._22, A._32, A._42);
-		it[2].set(A._13, A._23, A._33, A._43);
-		it[3].set(A._14, A._24, A._34, A._44);
-		break;
-	default:
-#ifdef DEBUG
-		Debug.fatal		(DEBUG_INFO,"Invalid constant run-time-type for '%s'",*C->name);
-#else
-		NODEFAULT;
-#endif
-	}
+	VERIFY(RC_2x4 == L.cls || RC_3x4 == L.cls || RC_4x4 == L.cls);
+	Fvector4 rows[4];
+	const u32 n = dx10ConstantBuffer_rows(L.cls, A, rows);
+	Write((u32)L.index + n * lineSize * e, rows, n * lineSize);
 }
 
 IC void dx10ConstantBuffer::seta(R_constant* C, R_constant_load& L, u32 e, const Fvector4& A)
 {
-	//	TEST
-	//return;
 	VERIFY(RC_float == C->type);
 	VERIFY(RC_1x4 == L.cls || RC_1x3 == L.cls || RC_1x2 == L.cls);
-
-	static const u16 lineSize = 4 * sizeof(float);
-	u32 base = (u32)L.index + lineSize * e;
-	Fvector4* it = Access((u16)base);
-	VERIFY((base+lineSize) <= m_uiBufferSize);
-	it->set(A);
-
-	//u32			base	= L.index + e;
-	//c_f.access	(base)->set	(A);
-	//c_f.dirty	(base,base+1);
+	Write((u32)L.index + lineSize * e, &A, lineSize);
 }
 
 IC void* dx10ConstantBuffer::AccessDirect(R_constant_load& L, u32 DataSize)
@@ -189,6 +102,8 @@ IC void* dx10ConstantBuffer::AccessDirect(R_constant_load& L, u32 DataSize)
 	if ((u32)L.index + DataSize <= m_uiBufferSize)
 	{
 		m_bChanged = true;
+		if (m_bDirectOnly)
+			m_uiDirectEnd = L.index + DataSize;
 		return res;
 	}
 	else return 0;

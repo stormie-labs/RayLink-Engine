@@ -58,6 +58,7 @@ struct R_statistics
 class ECORE_API CBackend
 {
 public:
+	u32 constants_epoch = 0; // one per frame and per scene render: per-frame constant handlers run once in it
 #if defined(USE_DX10) || defined(USE_DX11)
 	enum MaxTextures
 	{
@@ -74,7 +75,18 @@ public:
 
 	enum
 	{
-		MaxCBuffers = 14
+		MaxCBuffers = 14,
+		MaxCBStages = 6
+	};
+
+	enum CBStage
+	{
+		CBStage_Vertex = 0,
+		CBStage_Pixel,
+		CBStage_Geometry,
+		CBStage_Hull,
+		CBStage_Domain,
+		CBStage_Compute
 	};
 #else	//	USE_DX10
 	enum MaxTextures
@@ -108,6 +120,9 @@ public:
 	ref_cbuffer m_aDomainConstants[MaxCBuffers];
 	ref_cbuffer m_aComputeConstants[MaxCBuffers];
 #	endif
+	// The buffers bound by the current constant table (set_Constants), flushed before each draw
+	dx10ConstantBuffer* m_bound_cbuffers[6 * MaxCBuffers];
+	u32 m_bound_cbuffers_count = 0;
 	D3D_PRIMITIVE_TOPOLOGY m_PrimitiveTopology;
 	ID3DInputLayout* m_pInputLayout;
 	DWORD dummy0; //	Padding to avoid warning	
@@ -132,6 +147,9 @@ private:
 	// Pixel/Vertex constants
 	ALIGN(16) R_constants constants;
 	R_constant_table* ctable;
+	// s_base resolved for the active ctable, known says the lookup already ran and the result stands
+	R_constant* m_sbase_c;
+	bool m_sbase_known;
 
 	// Shaders/State
 	ID3DState* state;
@@ -140,9 +158,9 @@ private:
 #if defined(USE_DX10) || defined(USE_DX11)
 	ID3DGeometryShader* gs;
 #	ifdef USE_DX11
-	ID3D11HullShader* hs;
-	ID3D11DomainShader* ds;
-	ID3D11ComputeShader* cs;
+	ID3DHullShader* hs;
+	ID3DDomainShader* ds;
+	ID3DComputeShader* cs;
 #	endif
 #endif	//	USE_DX10
 
@@ -194,8 +212,20 @@ private:
 	CMatrix*						matrices	[8	];	// matrices are supported only for FFP
 #endif
 
-	void Invalidate();
 public:
+#ifdef USE_DX11
+	// Forgets that a texture is bound on any stage, so its next use binds its view again (the view changed in place)
+	void forget_texture(const CTexture* t)
+	{
+		for (CTexture*& s : textures_ps) if (s == t) s = nullptr;
+		for (CTexture*& s : textures_vs) if (s == t) s = nullptr;
+		for (CTexture*& s : textures_gs) if (s == t) s = nullptr;
+		for (CTexture*& s : textures_hs) if (s == t) s = nullptr;
+		for (CTexture*& s : textures_ds) if (s == t) s = nullptr;
+		for (CTexture*& s : textures_cs) if (s == t) s = nullptr;
+	}
+#endif
+	void Invalidate(); // pip: SetActive needs a full cache reset per viewport (was private)
 	struct _stats
 	{
 		u32 polys;
@@ -304,13 +334,13 @@ public:
 	ICF void set_GS(ref_gs& _gs) { set_GS(_gs->gs, _gs->cName.c_str()); }
 
 #	ifdef USE_DX11
-	ICF void set_HS(ID3D11HullShader* _hs, LPCSTR _n = 0);
+	ICF void set_HS(ID3DHullShader* _hs, LPCSTR _n = 0);
 	ICF void set_HS(ref_hs& _hs) { set_HS(_hs->sh, _hs->cName.c_str()); }
 
-	ICF void set_DS(ID3D11DomainShader* _ds, LPCSTR _n = 0);
+	ICF void set_DS(ID3DDomainShader* _ds, LPCSTR _n = 0);
 	ICF void set_DS(ref_ds& _ds) { set_DS(_ds->sh, _ds->cName.c_str()); }
 
-	ICF void set_CS(ID3D11ComputeShader* _cs, LPCSTR _n = 0);
+	ICF void set_CS(ID3DComputeShader* _cs, LPCSTR _n = 0);
 	ICF void set_CS(ref_cs& _cs) { set_CS(_cs->sh, _cs->cName.c_str()); }
 #	endif
 
@@ -365,6 +395,17 @@ public:
 		else return nullptr;
 	}
 
+	// s_base is asked for on every draw and only moves with the constant table, so resolve it once
+	ICF R_constant* get_c_sbase(shared_str& n)
+	{
+		if (!m_sbase_known)
+		{
+			m_sbase_c = get_c(n);
+			m_sbase_known = true;
+		}
+		return m_sbase_c;
+	}
+
 	// constants - direct (fast)
 	ICF void set_c(R_constant* C, const Fmatrix& A) { if (C) constants.set(C, A); }
 	ICF void set_c(R_constant* C, const Fvector4& A) { if (C) constants.set(C, A); }
@@ -416,7 +457,13 @@ public:
 #endif	//	USE_DX10
 
 	ICF void Render(D3DPRIMITIVETYPE T, u32 baseV, u32 startV, u32 countV, u32 startI, u32 PC);
+#ifdef USE_DX11
+#endif
 	ICF void Render(D3DPRIMITIVETYPE T, u32 startV, u32 PC);
+
+#if defined(USE_DX10) || defined(USE_DX11)
+	ICF void RenderInstanced(D3DPRIMITIVETYPE T, u32 instanceCount, u32 baseV, u32 startV, u32 countV, u32 startI, u32 PC, u32 startInstance = 0);
+#endif
 
 #ifdef USE_DX11
 	ICF void Compute(UINT ThreadGroupCountX, UINT ThreadGroupCountY, UINT ThreadGroupCountZ);
@@ -465,6 +512,34 @@ public:
 	void dbg_DrawLINE				(Fmatrix& T, Fvector& p1, Fvector& p2, u32 C);
 	void dbg_DrawEllipse			(Fmatrix& T, u32 C);
 
+#if defined(USE_DX10) || defined(USE_DX11)
+	// drops the input layout memo, for when a declaration or a vertex shader layout is released
+	IC void invalidate_layout_memo() { m_layout_cached = false; }
+
+	// looks up the dims u_setrt's zb-only overload last recovered via GetDesc for this view
+	IC bool get_smapsize_memo(ID3DDepthStencilView* zb, u32& w, u32& h)
+	{
+		if (!zb || zb != m_smapsize_zb) return false;
+		w = m_smapsize_w;
+		h = m_smapsize_h;
+		return true;
+	}
+	IC void set_smapsize_memo(ID3DDepthStencilView* zb, u32 w, u32 h)
+	{
+		m_smapsize_zb = zb;
+		m_smapsize_w = w;
+		m_smapsize_h = h;
+	}
+
+	// arms the depth only substitution for the sun cascade opaque caster raster
+	IC void arm_smap_null_ps(bool on)
+	{
+		m_smap_null_ps = on;
+		if (on && !m_smap_null_ps_name)
+			m_smap_null_ps_name = "dumb";
+	}
+#endif
+
 	CBackend() { Invalidate(); };
 
 private:
@@ -488,8 +563,23 @@ private:
 	void ApplyPrimitieTopology(D3D_PRIMITIVE_TOPOLOGY Topology);
 	bool CBuffersNeedUpdate(ref_cbuffer buf1[MaxCBuffers], ref_cbuffer buf2[MaxCBuffers], u32& uiMin, u32& uiMax);
 
+
 private:
 	ID3DBlob* m_pInputSignature;
+
+	// the declaration and signature pair ApplyVertexLayout last resolved, valid while m_layout_cached
+	SDeclaration* m_layout_decl;
+	ID3DBlob* m_layout_sig;
+	bool m_layout_cached;
+
+	// the depth-stencil view and dims u_setrt's zb-only overload last recovered via GetDesc
+	ID3DDepthStencilView* m_smapsize_zb;
+	u32 m_smapsize_w;
+	u32 m_smapsize_h;
+
+	// set while the sun cascade rasters opaque casters, with the interned shadow shader name
+	bool m_smap_null_ps;
+	shared_str m_smap_null_ps_name;
 
 	bool m_bChangedRTorZB;
 #endif	//	USE_DX10

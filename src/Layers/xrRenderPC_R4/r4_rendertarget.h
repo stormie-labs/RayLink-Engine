@@ -1,8 +1,14 @@
 #pragma once
 
+#include <functional> // pip draw_scope phase bind callback
 #include "../xrRender/ColorMapManager.h"
 #include "../xrRender/light_db.h"
+#include "SvpDlss.h" // pip SVP DLSS-SR input contract
 class light;
+
+// pip SVP scene render extent for the color/depth/MV targets, full display-res (svp_height) at gate 0
+// so r__svp_render_scale is inert until the DLSS scaffolding is active (r__svp_dlss != 0)
+u32 svp_render_extent();
 
 //#define DU_SPHERE_NUMVERTEX 92
 //#define DU_SPHERE_NUMFACES	180
@@ -17,6 +23,41 @@ private:
 	u32 dwWidth;
 	u32 dwHeight;
 	u32 dwAccumulatorClearMark;
+
+	// Upscaler (DLSS / FSR) state
+	IBlender* b_postprocess_upscaled;
+	class CUpscaler* m_upscaler;
+	bool m_upscale_enabled;
+	bool m_upscale_in_scene;
+	bool m_upscale_done; // phase_pp reads rt_upscale_output this frame
+	bool m_upscale_hud_depth; // HW.pBaseZB still needs the scene's depth for the HUD UI (upscale_hud_ui_depth)
+	bool m_upscale_reset;
+	u32 m_upscale_render_w, m_upscale_render_h;
+	u32 m_upscale_output_w, m_upscale_output_h;
+	u32 m_upscale_jitter_phases;
+	u32 m_upscale_jitter_index;
+	Fvector2 m_upscale_jitter; // render pixels
+	u32 m_upscale_last_frame;
+	Fvector m_upscale_last_cam;
+	ID3DDepthStencilView* m_upscale_saved_zb;
+	bool m_overlays_after_upscale; // this frame the screen overlays run after the upscaler, at output resolution
+	bool m_lens_after_upscale; // this frame the 3DSS lenses draw after the upscaler, at output resolution (r4_upscaler_scope_late)
+	bool m_lens_before_upscale; // the frame before drew 3DSS lenses before the upscaler (r4_upscaler_jitter 2 then turns it off)
+	ref_rt* m_overlay_target;      // set while they do
+	// Post-process ping-pong (r4_post_pingpong): passes that draw the scene image into rt_Color and copied it back into
+	// rt_Generic_0 exchange the two targets' resources instead; post_chain_end copies once so both hold the result
+	bool m_post_chain = false;
+	u32 m_post_swaps = 0;
+	// Night vision after an upscaler (r4_upscaler_nvg_blur): its blur buffers built again from the upscaled image at
+	// output resolution, in these targets exchanged with rt_blur_h_2..rt_blur_8 for the overlay passes
+	ref_rt m_blur_out[6];
+	u32 m_blur_out_w = 0, m_blur_out_h = 0;
+	// The position buffer stretched to the output's size (phase_screen_overlays_upscaled, r4_upscaler_nvg_res)
+	ref_rt m_position_out;
+	bool upscale_position_target();
+	void swap_position_target();
+	bool upscale_blur_targets();
+	void swap_blur_targets();
 public:
 	enum eStencilOptimizeMode
 	{
@@ -101,6 +142,14 @@ public:
 	xr_vector<Fplane>												dbg_planes;
 #endif
 
+	// PiP base RT/ZB, main = HW.secret_pBaseRT, SVP renders into its own rt_baseRT/baseZB
+	ID3DRenderTargetView* baseRT;
+	ID3DDepthStencilView* baseZB;
+	ref_rt rt_baseRT;
+	ref_rt rt_baseZB;
+	// SVP RTs are created $svp-suffixed and remapped over the stock names in SetActive
+	xr_vector<std::pair<ref_texture, ref_rt>> RenderTargetRemaps;
+
 	// MRT-path
 	ref_rt rt_Depth; // Z-buffer like - initial depth
 	ref_rt rt_MSAADepth; // z-buffer for MSAA deferred shading
@@ -120,17 +169,27 @@ public:
 	ref_rt rt_sunshafts_0; // ss0
 	ref_rt rt_sunshafts_1; // ss1
 	ref_rt rt_Generic_0; // 32bit		(r,g,b,a)				// post-process, intermidiate results, etc.
+	ref_rt rt_nextray_hdr_scene; // R16G16F: the scene's brightness and sky from combine_2, HDR output's scene highlights
 	ref_rt rt_Generic_1; // 32bit		(r,g,b,a)				// post-process, intermidiate results, etc.
 
 	resptr_core<CRT, resptrcode_crt> rt_Generic_temp;
 
 	ref_rt rt_secondVP;	// 32bit		(r,g,b,a) --//#SM+#-- +SecondVP+
+	ID3DTexture2D* m_svp_nb_mip_surf = nullptr; // pip mip-prefiltered svp color for near-blur
+	ref_texture m_svp_nb_mip_tex; // pip holds the all-mip srv for GenerateMips
 
 
 	ref_rt rt_fakescope;	// crookr fakescope
 
 	ref_rt rt_dof;
 	ref_rt rt_ui_pda;
+
+	// Upscaler (DLSS / FSR)
+	ref_rt rt_upscale_depth;  // scene depth/stencil at render resolution, readable by the upscaler
+	ref_rt rt_upscale_output; // upscaled scene color at output resolution
+	ref_rt rt_upscale_overlay; // output resolution, the screen overlays draw here and are copied to rt_upscale_output
+	ref_rt rt_upscale_lens_src;   // output resolution: the upscaled image the 3DSS lenses magnify (r4_upscaler_scope_late)
+	ref_rt rt_upscale_lens_depth; // output resolution: scene depth for the lenses, from rt_upscale_depth
 
 	ref_rt rt_blur_h_2;
 	ref_rt rt_blur_2;
@@ -163,6 +222,7 @@ public:
 	// env
 	ref_texture t_envmap_0; // env-0
 	ref_texture t_envmap_1; // env-1
+	ref_texture t_reticle; // pip per-lens reticle art bound for the scope color shader ($user$reticle)
 
 	// smap
 	ref_rt rt_smap_surf; // 32bit,		color
@@ -228,6 +288,23 @@ public:
 	ref_rt rt_tempzb; // Redotix99: for 3D Shader Based Scopes
 
 	ref_shader s_ssfx_dumb;
+
+	// pip scope lens glue shaders, created lazily (never at init) so a setup without the PiP mod is unaffected
+	ref_shader s_scope_color_write;
+	ref_shader s_scope_depth_write;
+	ref_shader s_scope_debug; // pip r__scope_debug on-screen multi-view inspector overlay
+	ref_shader s_scope_lensfx; // pip r__svp_lensfx additive lens FX (CA, distortion, exit-pupil dimming)
+	ref_shader s_svp_nearblur; // pip near-field defocus on the scope image (svpscope 2)
+	ref_shader s_svp_distort_stamp; // pip neutral distort-mask stamp over the composited lens
+	ref_shader s_svp_taa_stamp; // pip raw taa skip mask over the composited lens
+	bool m_scope_shaders_ready = false;
+	// taa history seeds from the current frame on the next resolve, true at creation and on scope edges
+	bool m_taa_seed_history = true;
+	bool m_svp_dlss_built = false; // pip this SVP target was built with the DLSS gate on (toggle-recreate key)
+	// lean gate one-shot clear, the water reflection buffer gets wiped once on entering the skip
+	bool m_lean_water_cleared = false;
+	void EnsureScopeShaders();
+	void phase_scope_debug(); // pip draw the scope debug overlay (main+SVP views, ssfx, smap), main only
 
 	//	Igor: for async screenshots
 	ID3DTexture2D* t_ss_async; //32bit		(r,g,b,a) is situated in the system memory
@@ -363,6 +440,7 @@ private:
 public:
 	ref_shader s_postprocess;
 	ref_shader s_postprocess_msaa;
+	ref_shader s_postprocess_upscaled;
 	ref_geom g_postprocess;
 	ref_shader s_menu;
 	ref_geom g_menu;
@@ -391,8 +469,14 @@ private:
 	bool m_bHasActiveVolumetric;
 	bool m_bHasActiveVolumetric_spot;
 public:
+	// dims at creation, the SVP target is square so svpCamera reads these for its aspect
+	const u32 Width;
+	const u32 Height;
+
 	CRenderTarget();
+	CRenderTarget(LPCSTR name, u32 width, u32 height);
 	~CRenderTarget();
+	void SetActive(bool force = false);
 	void accum_point_geom_create();
 	void accum_point_geom_destroy();
 	void accum_omnip_geom_create();
@@ -415,8 +499,6 @@ public:
 	void u_calc_tc_duality_ss(Fvector2& r0, Fvector2& r1, Fvector2& l0, Fvector2& l1);
 	BOOL u_need_PP();
 	bool u_need_CM();
-	BOOL u_DBT_enable(float zMin, float zMax);
-	void u_DBT_disable();
 	void phase_sunshafts();
 	void phase_blur();
 	void phase_pp_bloom();
@@ -424,9 +506,28 @@ public:
 	void phase_gasmask_drops();
 	void phase_gasmask_dudv();
 	void phase_nightvision();
+	// Screen overlays (gas mask, night vision, shader scopes): their target, and the passes before or after an upscaler
+	ref_rt& overlay_target();
+	// A pass drew the next scene image into dest: rt_Generic_0 takes it (exchanged with rt_Color in the post chain,
+	// copied otherwise)
+	void post_result(ref_rt& dest);
+	void post_chain_begin();
+	void post_chain_end();
+	void phase_screen_overlays();
+	void phase_screen_overlays_upscaled();
 	void phase_fakescope(); //crookr
 	void phase_heatvision(); //--DSR-- HeatVision
 	void phase_3DSSReticle(); // Redotix99: for 3D Shader Based Scopes
+	void phase_3DSSReticle_upscaled(); // the same over the upscaled image (r4_upscaler_scope_late)
+	void phase_svp_capture(); // pip copy the SVP combined color into rt_secondVP for the lens to sample
+	bool svp_nearblur_pass(); // pip near-field defocus dispatch, true when it ran else the caller copies
+	void draw_scope(ref_shader se, std::function<void()> bind); // pip render the scope lens meshes forcing se per phase
+	void svp_objective_hud_prepare(bool svp_follows); // pip validate one native objective weapon draw
+	void svp_objective_hud_report(); // pip report the native objective draw
+	void EvalSVP_DLSS(const SvpDlssInputs& in); // pip DLSS-SR eval, bilinear-passthrough stub for now (Task 7)
+	u32 draw_reflex(bool svp = false); // pip render captured reflex materials with their own shaders
+	bool draw_hybrid_reflex(); // pip render an engaged magnifier reflex through the objective camera
+	bool svp_nvg_pass();
 	void phase_lut();
 	void phase_smaa();
 	void phase_scene_prepare();
@@ -437,11 +538,16 @@ public:
 	void phase_hdao();
 	void phase_downsamp();
 	void phase_wallmarks();
-	void phase_smap_direct(light* L, u32 sub_phase);
+	void phase_smap_direct(light* L, u32 sub_phase, bool clear = true); // clear: false keeps a kept cascade's window (r4_sun_cache.h)
 	void phase_smap_direct_tsh(light* L, u32 sub_phase);
 	void phase_smap_spot_clear();
 	void phase_smap_spot(light* L);
 	void phase_smap_spot_tsh(light* L);
+	// Lamp shadow maps kept between frames (light_smap_keep): draw into the lamp's own depth texture
+	void phase_smap_keep(ID3DDepthStencilView* zb, u32 size);
+	// ... and sample it in place of the atlas while the lamp is accumulated (bind before, unbind after)
+	void smap_keep_bind(light* L);
+	void smap_keep_unbind(light* L);
 	void phase_accumulator();
 	void phase_vol_accumulator();
 	void shadow_direct(light* L, u32 dls_phase);
@@ -474,12 +580,17 @@ public:
 	void draw_rain(light& RainSetup);
 
 	void mark_msaa_edges();
+	void stamp_svp_corner_mask(); // pip zero the geometry stencil in the dead disc corners so the svp lighting skips them
 
 	bool need_to_render_sunshafts();
 	bool use_minmax_sm_this_frame();
 
+	// Part of the shadow map (width and height) the current sun cascade uses, r4_sun_smap_scale; the shadow lookup is scaled to it
+	float m_sun_smap_scale = 1.f;
+
 	BOOL enable_scissor(light* L); // true if intersects near plane
-	void enable_dbt_bounds(light* L);
+	// conservative screen rect for the light volume, false leaves the draw unscissored
+	BOOL compute_light_scissor(light* L, BOOL near_intersect, Irect& R);
 
 	void disable_aniso();
 
@@ -501,6 +612,19 @@ public:
 	void phase_combine();
 	void phase_combine_volumetric();
 	void phase_pp();
+
+	// Upscaler: the 3D scene renders at upscale_render_width() x upscale_render_height() and is upscaled before phase_pp.
+	// Between upscale_begin_scene() and upscale_end_scene() Device.dwRenderWidth/dwHeight and HW.pBaseZB
+	// describe the render resolution, so the existing passes need no changes.
+	bool upscale_enabled() const { return m_upscale_enabled; }
+	bool upscale_in_scene() const { return m_upscale_in_scene; }
+	u32 upscale_render_width() const { return m_upscale_render_w; }
+	u32 upscale_render_height() const { return m_upscale_render_h; }
+	void upscale_begin_scene();
+	void upscale_end_scene();
+	void phase_upscale();
+	void upscale_hud_ui_depth();
+	void phase_pda_upscaled();
 
 	virtual void set_blur(float f) { param_blur = f; }
 	virtual void set_gray(float f) { param_gray = f; }

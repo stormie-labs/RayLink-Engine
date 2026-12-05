@@ -75,12 +75,17 @@ extern ECORE_API float ps_r__Detail_l_ambient;
 extern ECORE_API float ps_r__Detail_l_aniso;
 extern ECORE_API float ps_r__Detail_density;
 extern ECORE_API float ps_r__Detail_height;
+extern ECORE_API float ps_r__Detail_density_knee;
+extern ECORE_API float ps_r__Detail_density_curve;
+extern ECORE_API int ps_r__detail_instancing;
 
 extern ECORE_API float ps_r__Tree_w_rot;
 extern ECORE_API float ps_r__Tree_w_speed;
 extern ECORE_API float ps_r__Tree_w_amp;
 extern ECORE_API float ps_r__Tree_SBC; // scale bias correct
 extern ECORE_API Fvector ps_r__Tree_Wave;
+// vertex cache plus overdraw reorder of the tree index ranges, read once at level load
+extern ECORE_API int ps_r__tree_ib_reorder;
 
 extern ECORE_API float ps_r__WallmarkTTL;
 extern ECORE_API float ps_r__WallmarkSHIFT;
@@ -95,6 +100,7 @@ extern ECORE_API float ps_r__ssaDONTSORT;
 extern ECORE_API float ps_r__ssaHZBvsTEX;
 extern ECORE_API int ps_r__tf_Anisotropic;
 extern ECORE_API float ps_r__tf_Mipbias;
+extern ECORE_API float r__upscaler_mip_bias; // added to ps_r__tf_Mipbias while upscaling
 
 enum
 {
@@ -188,6 +194,10 @@ extern ECORE_API Fvector ps_r2_drops_control; // r2-only
 extern ECORE_API int ps_r2_nightvision;
 extern ECORE_API int scope_fake_enabled; //crookr
 extern ECORE_API int scope_3D_fake_enabled; // Redotix99: for 3D Shader Based Scopes
+#include "svp_console.h" // true PiP svp cvars, the complete extern set
+extern ECORE_API Fvector4 scope_objective_lens_offset;
+extern ECORE_API int r__gpu_markers; // RenderDoc: per-batch GPU debug events + resource naming
+extern ECORE_API int r__shader_debug; // RenderDoc: compile shaders with D3DCOMPILE_DEBUG | SKIP_OPTIMIZATION
 extern ECORE_API int ps_r2_heatvision;			//--DSR-- HeatVision
 extern ECORE_API int heat_vision_cooldown;		//--DSR-- HeatVision
 extern ECORE_API float heat_vision_cooldown_time;	//--DSR-- HeatVision
@@ -225,7 +235,28 @@ extern ECORE_API float ps_r4_hdr10_whitepoint_nits; // r4-only
 extern ECORE_API float ps_r4_hdr10_ui_nits; 		// r4-only
 extern ECORE_API int   ps_r4_hdr10_pda;  			// r4-only (NOTE: this is a hack to not double HDR tonemap the 3D PDA)
 extern ECORE_API int   ps_r4_hdr10_on; 			  	// r4-only
+extern int ps_r4_hdr_output;
+extern float ps_r4_hdr_paper_white, ps_r4_hdr_peak, ps_r4_hdr_expand;
+extern int ps_r4_hdr_debug_split;
+extern int ps_r4_hdr_scene;
+extern float ps_r4_hdr_highlights, ps_r4_hdr_knee, ps_r4_hdr_sky;
 extern ECORE_API float ps_r4_hdr10_pda_intensity; 	// r4-only
+
+/* --- Upscaler (DLSS / FSR) parameters --- */
+extern ECORE_API u32      ps_r4_upscaler;         // r4-only, EUpscalerType
+extern ECORE_API u32      ps_r4_upscaler_available; // r4-only, bit 0 DLSS, bit 1 FSR, bit 2 XeSS
+extern ECORE_API u32      ps_r4_upscaler_quality; // r4-only, EUpscalerQuality
+extern ECORE_API float    ps_r4_fsr_sharpness;    // r4-only
+extern ECORE_API Fvector4 ps_r4_fsr_tuning;       // r4-only
+extern ECORE_API int      ps_r4_fsr_debug_view;   // r4-only
+extern ECORE_API Fvector4 ps_r4_upscaler_signs;   // r4-only
+extern ECORE_API Fvector4 ps_r4_upscaler_mask;    // r4-only
+extern ECORE_API int      ps_r4_upscaler_late_overlays; // r4-only
+extern ECORE_API int      ps_r4_dlss_log;         // r4-only
+
+/* --- Performance overlay --- */
+extern ECORE_API u32      ps_perf_overlay;        // r4-only, 0 off, 1 compact, 2 compact + graph, 3 detailed
+extern ECORE_API u32      ps_perf_overlay_pos;    // r4-only, screen corner
 
 extern ECORE_API int   ps_r4_hdr10_tonemapper;    		 // r4-only
 extern ECORE_API int   ps_r4_hdr10_tonemap_mode;  		 // r4-only
@@ -332,8 +363,7 @@ enum : u64
 	R3FLAG_MSAA_OPT = (1ull << 28),
 	R2FLAG_TERRAIN_PREPASS = (1ull << 29),
 	R3FLAG_USE_DX10_1 = (1ull << 30),
-	R2FLAG_LIGHTS_DETAILS	= (1ull<<31),
-	R2FLAG_FAST_DETAILS_UPDATE = (1ull<<32)
+	R2FLAG_LIGHTS_DETAILS	= (1ull<<31)
 	//R3FLAG_MSAA_ALPHATEST		= (1ull<<31),
 };
 
@@ -349,6 +379,7 @@ enum: u64
 	R_FLAGEXT_HOM_DEPTH_DRAW = (1ull << 7),
 	R2FLAGEXT_SUN_ZCULLING = (1ull << 8),
 	R2FLAGEXT_SUN_OLD = (1ull << 9),
+	R2FLAGEXT_FAST_DETAILS_UPDATE = (1ull << 10),
 };
 
 enum
@@ -386,6 +417,36 @@ extern ECORE_API int ps_r__tex_evict_enabled;
 extern ECORE_API int ps_r__tex_evict_age_frames;
 extern ECORE_API int ps_r__tex_evict_batch_size;
 extern ECORE_API int ps_r__tex_evict_interval;
+
+// dxgi swapchain depth, needs vid_restart to apply, flip-discard requires >= 2
+extern ECORE_API int ps_r__swapchain_buffers;
+// IDXGIDevice1::SetMaximumFrameLatency cap, 0 leaves the driver default
+extern ECORE_API int ps_r__max_frame_latency;
+// 0 generates the sun minmax shadow map on every cascade like today, 1 skips the cascades no consumer reads
+extern ECORE_API int ps_r__sun_minmax_lean;
+// 0 binds the shared return zero shader in the sun shadow raster like today, 1 binds none at all
+extern ECORE_API int ps_r__smap_null_ps;
+// 0 records lod imposters in the shadow graphs like today, 1 skips a push no shadow pass ever draws
+extern ECORE_API int ps_r__sun_lod_skip;
+// 0 draws cascade grass with no accounting like today, 1 tallies slot sphere runs against the cascade frustum
+extern ECORE_API int ps_r__sun_grass_runs;
+// 0 draws every cascade grass instance like today, 1 draws only the slot ranges the cascade frustum keeps
+extern ECORE_API int ps_r__sun_grass_cull;
+// 0 draws cascade grass with the gbuffer element like today, 1 prefers the shadow element when the shader carries one
+extern ECORE_API int ps_r__grass_smap_element;
+// 0 sorts every render queue on every pass like today, 1 skips a queue that nothing appended to since its last sort
+extern ECORE_API int ps_r__dsgraph_sort_memo;
+// 0 walks the declaration layout map on every draw like today, 1 reuses the layout while the decl and signature hold
+extern ECORE_API int ps_r__dx11_layout_memo;
+// 0 draws every non-sun light over the whole frame like today, 1 clips its draws to the projected volume rect
+extern ECORE_API int ps_r__light_scissor;
+// 0 rebinds the volumetric smap texture and rebuilds the accum_direct_cascade RT every call like today,
+// 1 caches the smap resolve after the first hit and skips a provably redundant phase_accumulator rebind
+extern ECORE_API int ps_r__light_lean;
+// test-Present device loss poll interval in frames, 1 polls every frame like today
+extern ECORE_API int ps_r__device_state_interval;
+// 0 scans every constant buffer slot on every draw like today, 1 walks only the bound slots, 2 also runs the full scan and reports misses
+extern ECORE_API int ps_r__cb_dirty_list;
 
 extern void xrRender_initconsole();
 extern BOOL xrRender_test_hw();

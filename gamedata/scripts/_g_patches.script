@@ -95,6 +95,195 @@ _G.str_explode_lim = function(str, sep, n, plain)
 	return t
 end
 
+-- alife_object(id) for ids without an object: nil from the engine at once (alife_object_exists_native). Many mods
+-- scan every id on a load ("for i = 1, 65534 do alife_object(i)"), and most ids have no object; those went through
+-- alife() and its object method only to return nil. Any other case (no simulator yet, an id that isn't a plain
+-- number, an existing object) goes to _g.script's alife_object exactly as before
+if alife_object_exists_native and _G.alife_object then
+	local lua_alife_object = _G.alife_object
+	local exists = alife_object_exists_native
+	_G.alife_object = function(id)
+		if exists(id) == false then
+			return nil
+		end
+		return lua_alife_object(id)
+	end
+end
+
+-- trim and str_explode from _g.script, done by the engine when it can (str_explode_native, trim_native): same
+-- results for string arguments and separators without pattern characters, which is nearly every call. Loading
+-- GAMMA's scripts on every level load spent most of its time in these two.
+if trim_native and str_explode_native then
+	local lua_trim = _G.trim
+	local lua_str_explode = _G.str_explode
+	local literal = {} -- separator -> true when it has no Lua pattern characters
+	local function is_literal(sep)
+		local l = literal[sep]
+		if l == nil then
+			l = not string_find(sep, "[%^%$%(%)%%%.%[%]%*%+%-%?]")
+			literal[sep] = l
+		end
+		return l
+	end
+	-- With the file appdata\str_native_check present every call runs both versions and logs where they differ. Read
+	-- from disk: getFS()'s file list is from the game's start
+	local f = io.open(getFS():update_path("$app_data_root$", "str_native_check"), "r")
+	local check = f and { calls = 0, diffs = 0 }
+	if f then f:close() end
+	local function report(what, a, b)
+		check.diffs = check.diffs + 1
+		if check.diffs <= 20 then
+			log(string_format("! [str_native_check] %s differs: native %s, lua %s", what, tostring(a), tostring(b)))
+		end
+	end
+	if lua_trim then
+		_G.trim = function(s)
+			if type(s) == "string" then
+				local r = trim_native(s)
+				if check then
+					check.calls = check.calls + 1
+					local l = lua_trim(s)
+					if r ~= l then report(string_format("trim(%q)", s), r, l) end
+				end
+				return r
+			end
+			return lua_trim(s)
+		end
+	end
+	if lua_str_explode then
+		_G.str_explode = function(str, sep, plain)
+			if type(str) == "string" and type(sep) == "string" and (plain or is_literal(sep)) then
+				local r = str_explode_native(str, sep)
+				if check then
+					check.calls = check.calls + 1
+					local l = lua_str_explode(str, sep, plain)
+					local same = #r == #l
+					for i = 1, #r do
+						if r[i] ~= l[i] then same = false end
+					end
+					if not same then report(string_format("str_explode(%q, %q)", str, sep), table_concat(r, "|"), table_concat(l, "|")) end
+				end
+				return r
+			end
+			return lua_str_explode(str, sep, plain)
+		end
+	end
+	local lua_str_explode_lim = _G.str_explode_lim
+	if str_explode_lim_native then
+		_G.str_explode_lim = function(str, sep, n, plain)
+			local lim = n or math_huge
+			if type(str) == "string" and type(sep) == "string" and type(lim) == "number" and (plain or is_literal(sep)) then
+				local r = str_explode_lim_native(str, sep, lim)
+				if check then
+					check.calls = check.calls + 1
+					local l = lua_str_explode_lim(str, sep, n, plain)
+					local same = #r == #l
+					for i = 1, #r do
+						if r[i] ~= l[i] then same = false end
+					end
+					if not same then report(string_format("str_explode_lim(%q, %q, %s)", str, sep, tostring(n)), table_concat(r, "|"), table_concat(l, "|")) end
+				end
+				return r
+			end
+			return lua_str_explode_lim(str, sep, n, plain)
+		end
+	end
+
+	-- _g.script's ini readers (r_string_ex, r_bool_ex, r_float_ex, r_line_ex) with one engine call (ini_file.r_value_ex)
+	-- instead of section_exist, line_exist and r_string, and without building a cache key for every read. axr_main
+	-- runs _g.script a second time, as the namespace _g (its ignore list has "_G.script", the file list is lower case),
+	-- which puts _g's readers back over the ones above; axr_main calls this right after that. Only when the functions
+	-- are exactly the known ones (same bytecode): then the results are the same. Their cache is never filled (it only
+	-- stores keys that are already in it), a cache that has entries anyway goes to the original functions.
+	if ini_file.r_value_ex then
+		local function fingerprint(f)
+			local ok, d = pcall(string.dump, f, true)
+			if not ok then return "" end
+			local h = 0
+			for i = 1, #d do h = (h * 31 + d:byte(i)) % 2147483647 end
+			return #d .. ":" .. h
+		end
+		-- Called as a method: the function taken from the class table (ini_file.r_value_ex) fails when called
+		local next = next
+		_G.native_g_ini_readers = function()
+			local orig_string, orig_bool, orig_float, orig_line = ini_file.r_string_ex, ini_file.r_bool_ex, ini_file.r_float_ex, ini_file.r_line_ex
+			local up_name, r_memoize = debug.getupvalue(orig_string, 1)
+			if not (up_name == "r_memoize" and fingerprint(r_memoize) == "425:460674565" and fingerprint(orig_string) == "40:1080281121"
+				and fingerprint(orig_bool) == "44:2027270283" and fingerprint(orig_float) == "44:219816218"
+				and fingerprint(orig_line) == "266:1801200648" and select(2, debug.getupvalue(orig_bool, 1)) == r_memoize
+				and select(2, debug.getupvalue(orig_float, 1)) == r_memoize) then
+				log(string_format("* [_g_patches] _g.script's ini readers are not the known ones (%s %s %s %s %s), kept",
+					fingerprint(r_memoize), fingerprint(orig_string), fingerprint(orig_bool), fingerprint(orig_float), fingerprint(orig_line)))
+				return
+			end
+			-- ini_cache is a global of the namespace _g (unlocalizer_modded_exes_global.ltx)
+			local env = getfenv(r_memoize)
+			local function cache_empty(ini)
+				local c = env.ini_cache
+				local t = c and c[ini]
+				return t == nil or next(t) == nil
+			end
+			-- r_memoize: def when the section or line doesn't exist; the value, as bool ("true"/"1") or number by type;
+			-- def again when that is nil
+			local function read(ini, s, k, def, typ)
+				local status, v = ini:r_value_ex(s, k, "")
+				if status == 0 then return def end
+				local result = nil -- 1: empty value, r_string gives nil
+				if status == 2 then
+					result = v
+					if typ == 0 then
+						result = result == "true" or result == "1" or false
+					elseif typ == 1 then
+						result = tonumber(result)
+					end
+				end
+				return result == nil and def or result
+			end
+			local function reader(orig, typ)
+				return function(ini, s, k, def)
+					if type(s) == "string" and type(k) == "string" and type(ini) == "userdata" and cache_empty(ini) then
+						local r = read(ini, s, k, def, typ)
+						if check then
+							check.calls = check.calls + 1
+							local l = orig(ini, s, k, def)
+							if r ~= l then report(string_format("ini read %s [%s] %s (def %s, type %s)", tostring(ini.get_filename and ini:get_filename()), s, k, tostring(def), tostring(typ)), r, l) end
+						end
+						return r
+					end
+					return orig(ini, s, k, def)
+				end
+			end
+			ini_file.r_string_ex = reader(orig_string, nil)
+			ini_file.r_bool_ex = reader(orig_bool, 0)
+			ini_file.r_float_ex = reader(orig_float, 1)
+			ini_file.r_line_ex = function(ini, s, k)
+				if type(s) == "string" and type(k) == "number" and type(ini) == "userdata" then
+					-- As the original: an (empty) cache table for this ini
+					local c = env.ini_cache
+					if c and not c[ini] then c[ini] = {} end
+					if c and next(c[ini]) == nil then
+						if check then
+							check.calls = check.calls + 1
+							local a, b, d = ini:r_line(s, k, "", "")
+							local la, lb, ld = orig_line(ini, s, k)
+							if a ~= la or b ~= lb or d ~= ld then report(string_format("r_line_ex [%s] %d", s, k), a, la) end
+							return a, b, d
+						end
+						return ini:r_line(s, k, "", "")
+					end
+				end
+				return orig_line(ini, s, k)
+			end
+			log("* [_g_patches] _g.script's ini readers through the engine (r_value_ex)")
+		end
+	end
+	if check then
+		_G.str_native_check_report = function()
+			log(string_format("* [str_native_check] %d calls compared, %d differed", check.calls, check.diffs))
+		end
+	end
+end
+
 -- Inserts character into string
 function string.insert(str1, str2, pos)
     return str1:sub(1,pos)..str2..str1:sub(pos+1)
@@ -728,6 +917,14 @@ end
 function _G.get_object_squad(object,caller)
 	if not (object) then
 		return
+	end
+	-- neXt-Ray: a game object first (its id a method): it has no group_id, whose look-up only missed (the slowest
+	-- look-up on an engine object), and its server object's squad is the answer below
+	local id = type(object) == "userdata" and object.id
+	if type(id) == "function" then
+		local sim = alife()
+		local se_obj = sim:object(object:id())
+		return se_obj and se_obj.group_id ~= nil and se_obj.group_id ~= 65535 and sim:object(se_obj.group_id) or nil
 	end
 	if (object.group_id ~= nil and object.group_id ~= 65535) then
 		return alife_object(object.group_id)

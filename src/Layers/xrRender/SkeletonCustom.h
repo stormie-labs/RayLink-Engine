@@ -7,6 +7,7 @@
 #include		"../../Include/xrRender/Kinematics.h"
 #include "../../xrEngine/IRenderable.h"
 #include <optional>
+#include <atomic>
 
 // refs
 class CKinematics;
@@ -126,8 +127,8 @@ protected:
 	SkeletonWMVec wallmarks;
 	u32 wm_frame;
 	u32 CurrentFrame;
-	Fmatrix	Matrix_Prev;
-	Fmatrix Matrix_Temp;
+	Fmatrix	Matrix_Prev[2]; // per viewport (main, SVP)
+	Fmatrix Matrix_Temp[2];
 
 	// Globals
 	CInifile* pUserData;
@@ -145,6 +146,7 @@ protected:
 	s32 UCalc_Visibox;
 	u32 Visibox_frame = 0;
 	bool UCalc_ThisFrame;
+	std::atomic<bool> UCalc_CallbackHeld{false}; // CalculateBones_HoldCallback: the update callback still to run
 
 	Flags64 visimask;
 	Flags64 hidden_bones;
@@ -178,6 +180,7 @@ public:
 	bool PickBone(const Fmatrix& parent_xform, IKinematics::pick_result& r, float dist, const Fvector& start,
 	              const Fvector& dir, u16 bone_id);
 	virtual void EnumBoneVertices(SEnumVerticesCallback& C, u16 bone_id);
+	virtual bool GetLensDetection(SLensDetection& out);
 public:
 	CKinematics();
 	virtual ~CKinematics();
@@ -341,6 +344,9 @@ public:
 	// Main functionality
 	virtual void CalculateBones(BOOL bForceExact = FALSE); // Recalculate skeleton
 	void CalculateBones_Invalidate();
+	virtual void CalculateTracks();
+	virtual void CalculateBones_HoldCallback(BOOL bForceExact);
+	virtual void CalculateBones_RunCallback();
 
 	void Callback(UpdateCallback C, void* Param)
 	{

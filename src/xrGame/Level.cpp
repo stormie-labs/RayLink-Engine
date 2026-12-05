@@ -61,6 +61,7 @@
 
 #include "alife_simulator.h"
 #include "alife_object_registry.h"
+#include "lua_sampler.h"
 
 #include "xrCoop/coop_prefetch_life.h" // coop: SPAWN_ANTIFREEZE prefetch thread life
 #include "coop/coop_spawn_commit.h" // coop: a discarded local packet has a terminal outcome
@@ -85,6 +86,13 @@ u32 lvInterpSteps = 0;
 #ifdef SPAWN_ANTIFREEZE
 BOOL spawn_antifreeze = TRUE;
 BOOL spawn_antifreeze_debug = FALSE;
+// spawn_frame_budget_ms: prefetched objects (an NPC and its items, ...) stop spawning after this long in a frame and the
+// ones left spawn in the next frames, so a squad that comes online no longer spawns in one frame (0: all at once)
+float g_spawn_frame_budget_ms = 4.f;
+// The objects the budget held back: when their turn comes they must still be online (switched offline meanwhile, the
+// server's destroy found no client object to remove)
+static xr_vector<u16> s_spawn_deferred;
+static HANDLE prefetch_thread_signal;
 
 // coop: the thread's life is per level and outlives nothing (xrCoop/coop_prefetch_life.h). The stock code had
 // one static event for every level, a stop flag and a lock inside the CLevel, and ~CLevel freed the containers before it
@@ -354,6 +362,7 @@ extern CAI_Space* g_ai_space;
 CLevel::~CLevel()
 {
     PROF_EVENT("CLevel::~CLevel");
+    lua_sampler::shutdown();
     //crash_saving::save_impl = nullptr; // CLevel not available, disable crash save
     xr_delete(g_player_hud);
     delete_data(m_script_attachments);
@@ -682,6 +691,13 @@ void CLevel::ProcessSpawnEvents()
         }
 	}
 
+	// Over the budget, objects without a parent wait for the next frame, and so do their items; the items of the ones
+	// spawned spawn with them (the queue has the objects first, then the items)
+	const u64 deadline = g_spawn_frame_budget_ms > 0.f ? CPU::QPC() + u64(double(g_spawn_frame_budget_ms) * double(CPU::qpc_freq) / 1000.0) : 0;
+	bool spawned_one = false;
+	xr_vector<NET_Event> deferred;
+	xr_vector<u16> deferred_ids;
+
 	for (const auto& E : events_to_process)
 	{
 		auto data = make_intrusive<ProcessNetPacket>();
@@ -695,6 +711,27 @@ void CLevel::ProcessSpawnEvents()
 		u16 parent_id;
 		shared_str section;
 		u16 obj_id = GetSpawnInfo(P, parent_id, section);
+
+		if (deadline && (parent_id == 0xffff ? spawned_one && CPU::QPC() > deadline
+		                                     : std::find(deferred_ids.begin(), deferred_ids.end(), parent_id) != deferred_ids.end()))
+		{
+			deferred.push_back(E);
+			deferred_ids.push_back(obj_id);
+			if (std::find(s_spawn_deferred.begin(), s_spawn_deferred.end(), obj_id) == s_spawn_deferred.end())
+				s_spawn_deferred.push_back(obj_id);
+			continue;
+		}
+		if (parent_id == 0xffff)
+			spawned_one = true;
+		bool was_deferred = false;
+		{
+			auto it = std::find(s_spawn_deferred.begin(), s_spawn_deferred.end(), obj_id);
+			if (it != s_spawn_deferred.end())
+			{
+				s_spawn_deferred.erase(it);
+				was_deferred = true;
+			}
+		}
 
 		if (spawn_antifreeze_debug) Msg("[ProcessSpawnEvents] spawning section %s, obj_id %d, parent_id %d, event_id %d", section.c_str(), obj_id, parent_id, dest);
 
@@ -712,7 +749,7 @@ void CLevel::ProcessSpawnEvents()
             if (spawn_data_it->second.hasAlifeObject)
             {
                 auto obj = ai().alife().objects().object(obj_id);
-                if (!obj || !obj->m_bOnline)
+                if (!obj || (was_deferred && !obj->m_bOnline))
                 {
                     if (spawn_antifreeze_debug) Msg("![ProcessSpawnEvents] object absent or offline, do not spawn, section %s, obj_id %d, parent_id %d, event_id %d", section.c_str(), obj_id, parent_id, dest);
                     coop::spawn_commit::discard(P); // coop: the tagged attempt will not reach net_Spawn
@@ -736,7 +773,29 @@ void CLevel::ProcessSpawnEvents()
 	spawn:
 		u16 dummy16;
 		P.r_begin(dummy16);
+		const u64 t0 = g_bEnableStatGather ? CPU::QPC() : 0;
 		cl_Process_Spawn(P);
+		// A long one to the log (stat_frame_pacing)
+		if (t0)
+		{
+			const double ms = double(CPU::QPC() - t0) * 1000.0 / double(CPU::qpc_freq);
+			if (ms > 10.0)
+				Msg("* [Spawn] %.1f ms: %s", ms, section.c_str());
+		}
+	}
+
+	if (!deferred.empty())
+	{
+		// Before the ones prefetched since, with their prefetch data
+		xrSRWLockGuard g(prefetch_lock);
+		auto& queue = spawn_events->queue;
+		queue.insert(queue.begin(), deferred.begin(), deferred.end());
+		for (u16 id : deferred_ids)
+		{
+			auto it = spawn_events_data_copy.find(id);
+			if (it != spawn_events_data_copy.end())
+				spawn_events_data->emplace(id, it->second);
+		}
 	}
 }
 #endif
@@ -1018,9 +1077,70 @@ void CLevel::MakeReconnect()
 
 BOOL mt_ph_commander = FALSE;
 BOOL mt_TaskManager = FALSE;
+extern BOOL psLua_ParallelGC;
+extern int psLua_ParallelGC_Paced;
+extern int psLua_GCFinalizeUs;
+
+static void lua_gc_cycle_log(lua_State* L)
+{
+    if (g_bEnableStatGather)
+        Msg("* [Lua GC] cycle done, heap %d MB; atomic ms: left-overs %.1f, weak + roots %.1f, written tables %.1f, "
+            "userdata separated %.1f (%d visited, %d to finalize, %d without __gc), marked %.1f, clearing weak "
+            "tables %.1f", lua_gc(L, LUA_GCCOUNT, 0) / 1024,
+            lua_gc(L, LUA_GCXRATOMIC, 0) / 1000.f, lua_gc(L, LUA_GCXRATOMIC, 1) / 1000.f,
+            lua_gc(L, LUA_GCXRATOMIC, 2) / 1000.f, lua_gc(L, LUA_GCXRATOMIC, 3) / 1000.f,
+            lua_gc(L, LUA_GCXRATOMIC, 6), lua_gc(L, LUA_GCXRATOMIC, 7), lua_gc(L, LUA_GCXRATOMIC, 8),
+            lua_gc(L, LUA_GCXRATOMIC, 5) / 1000.f, lua_gc(L, LUA_GCXRATOMIC, 4) / 1000.f);
+}
+
+// lua_cpcall discards what the function returns: the count goes out through its argument
+static int lua_gc_finalize_cf(lua_State* L)
+{
+    int* steps = static_cast<int*>(lua_touserdata(L, 1));
+    *steps = lua_gc(L, LUA_GCXRFINALIZE, psLua_GCFinalizeUs);
+    return 0;
+}
+
+// The paced parallel GC's finalize phase on this thread, protected: a finalizer's error goes to the log
+static void lua_gc_finalize_step()
+{
+    static int s_count = 0;
+    static u64 s_ticks = 0;
+    lua_State* L = ai().script_engine().lua();
+    const u64 t0 = CPU::QPC();
+    int n = 0;
+    if (lua_cpcall(L, lua_gc_finalize_cf, &n) != 0)
+    {
+        // The error message is left on the stack
+        Msg("! [Lua GC] a finalizer failed: %s", lua_isstring(L, -1) ? lua_tostring(L, -1) : "?");
+        lua_pop(L, 1);
+        n = 1;
+    }
+    if (n > 0)
+    {
+        s_count += n;
+        s_ticks += CPU::QPC() - t0;
+    }
+    else if (s_count)
+    {
+        // The phase ended (the call before was its last)
+        if (g_bEnableStatGather)
+            Msg("* [Lua GC] finalizers: %d steps, %.1f ms on the main thread", s_count,
+                double(s_ticks) * 1000.0 / double(CPU::qpc_freq));
+        lua_gc_cycle_log(L);
+        s_count = 0;
+        s_ticks = 0;
+    }
+}
+
 void CLevel::OnFrame()
 {
 	PROF_EVENT("CLevel::OnFrame()");
+
+	if (psLua_ParallelGC && psLua_ParallelGC_Paced && Device.LuaGC)
+		lua_gc_finalize_step();
+
+	CALifeUpdateManager::catch_up();
 
     // demonized: update wallmarks before rendering
     ::Render->update_Wallmarks();
@@ -1216,6 +1336,20 @@ void CLevel::OnFrame()
 
 int psLUA_GCSTEP = 300;
 int psLua_ParallelGCStep = 75;
+// lua_parallel_gc_paced: the parallel GC steps only while collecting is due (a cycle running, or the heap near the size
+// Lua's pause starts the next at: setpause, 200% is twice what the last cycle left), in slices of ~0.5 ms of the
+// collector's own steps. Started at once, the cycles ran back to back and each one's atomic phase (a single step, ~30 ms
+// on the Steam Deck with GAMMA) held a frame about once a second; and lua_gc's step runs until the heap is smaller, a
+// whole finalize or sweep phase at once (120-140 ms) in larger cycles. Due a little before Lua's own start, so the
+// cycles are stepped here rather than inside scripts. 2: also the userdata to be finalized separated in steps after
+// the atomic phase rather than in it (walking all userdata, ~300k with GAMMA, made it 40-55 ms)
+int psLua_ParallelGC_Paced = 1;
+// lua_gc_pause: Lua's GC pause (setpause, %: the next cycle starts when the heap is that much of what the last one
+// left), 0 leaves it to scripts (200)
+int psLua_GCPause = 0;
+// lua_gc_finalize_us: with the paced parallel GC the finalizers (their __gc: game code) run on the main thread at the
+// start of the level's frame, for up to this many microseconds a frame, not on the parallel GC's thread
+int psLua_GCFinalizeUs = 1000;
 extern BOOL psLua_ParallelGC;
 extern BOOL psLua_ParallelGC_debug;
 
@@ -1224,6 +1358,7 @@ void CLevel::script_gc()
 	if (mt_ph_commander)
 	{
 		PROF_EVENT("m_ph_commander");
+		mt_timed_sum t(mt_t_level_scripts);
 		ai().script_engine().script_process(ScriptEngine::eScriptProcessorLevel)->update();
 
 		m_ph_commander->update();
@@ -1232,6 +1367,7 @@ void CLevel::script_gc()
 	if (!(psLua_ParallelGC && Device.LuaGC))
 	{
 		PROF_EVENT("CLevel::script_gc");
+		lua_gc(ai().script_engine().lua(), LUA_GCXRDEFER, 0); // no parallel GC: scripts' allocations step it
 		lua_gc(ai().script_engine().lua(), LUA_GCSTEP, psLUA_GCSTEP);
 	}
 	
@@ -1250,7 +1386,41 @@ bool CLevel::Load(u32 dwNum)
 // demonized: called from Device, via Device.LuaGC pointer
 int CLevel::LuaGC()
 {
-    return lua_gc(ai().script_engine().lua(), LUA_GCSTEP, psLua_ParallelGCStep);
+    lua_State* L = ai().script_engine().lua();
+    // The atomic phase (one step, ~30 ms) only here, while the frame renders, never in a script that allocates
+    lua_gc(L, LUA_GCXRDEFER, psLua_ParallelGC_Paced);
+    if (Device.LuaGCCount == 1) // the frame's first call
+    {
+        static int pause_set = 0;
+        if (psLua_GCPause && psLua_GCPause != pause_set)
+        {
+            lua_gc(L, LUA_GCSETPAUSE, psLua_GCPause);
+            pause_set = psLua_GCPause;
+        }
+        // The steps scripts made since the last (stat_frame_pacing): their time, the GC states long ones began in
+        // (0 pause, 1 propagate, 2 atomic, 3 sweep strings, 4 sweep, 5 finalize, 6 userdata separation)
+        const int inline_us = lua_gc(L, LUA_GCXRINLINE, 0);
+        const int slow = lua_gc(L, LUA_GCXRSLOW, 0);
+        if (inline_us > 5000 && g_bEnableStatGather)
+            Msg("* [Lua GC] steps in scripts %.1f ms, long ones in states 0x%x", inline_us / 1000.f, slow);
+    }
+    if (!psLua_ParallelGC_Paced)
+        return lua_gc(L, LUA_GCSTEP, psLua_ParallelGCStep);
+    if (!lua_gc(L, LUA_GCXRDUE, 90))
+        return 1; // nothing to do yet
+    const u64 until = CPU::QPC() + CPU::qpc_freq / 2000;
+    do
+    {
+        const int res = lua_gc(L, LUA_GCXRSTEP, 4);
+        if (res == 2)
+            return 1; // the finalizers wait for the main thread (lua_gc_finalize_step)
+        if (res == 1)
+        {
+            lua_gc_cycle_log(L); // a cycle without finalizers
+            return 1;
+        }
+    } while (CPU::QPC() < until);
+    return 0;
 }
 void CLevel::LuaGCDebug()
 {
@@ -1275,6 +1445,7 @@ extern int ps_r4_hdr10_pda; // NOTE: this is a hack to avoid double HDR tonemapp
 
 void CLevel::OnRender()
 {
+	Device.dwViewport++; // pip advance the per-viewport cache key once per frame (keeps non-R4 invalidating)
 	// PDA
 	if (game && CurrentGameUI() && &CurrentGameUI()->GetPdaMenu() != nullptr)
 	{
@@ -1339,7 +1510,7 @@ void CLevel::OnRender()
 	Game().OnRender();
 	BulletManager().Render();
 
-	if (Device.m_SecondViewport.IsSVPFrame())
+	if (!Device.true_pip_on && Device.m_SecondViewport.IsSVPFrame())
 		Render->RenderToTarget(Render->rtSVP);
 
 	if (use_reshade)

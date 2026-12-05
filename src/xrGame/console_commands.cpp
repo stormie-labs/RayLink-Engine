@@ -1,4 +1,6 @@
 #include "pch_script.h"
+#include "../xrCore/level_preload.h"
+#include "level_changer.h"
 #include "../xrEngine/xr_ioconsole.h"
 #include "../xrEngine/xr_ioc_cmd.h"
 #include "../xrEngine/customhud.h"
@@ -17,6 +19,11 @@
 #include "PHDestroyable.h"
 #include "actor.h"
 #include "Actor_Flags.h"
+#include "Inventory.h"
+#include "xr_level_controller.h"
+#include "../xrEngine/xr_input.h"
+#include "UICursor.h"
+#include "ui_base.h"
 #include "customzone.h"
 #include "script_engine.h"
 #include "script_engine_space.h"
@@ -61,6 +68,8 @@
 #include "..\..\xrEngine\x_ray.h"
 
 #include "NewZoomFlag.h"
+#include "camera_flight.h"
+#include "lua_sampler.h"
 float n_zoom_step_count = 3.0f;
 
 string_path g_last_saved_game;
@@ -84,6 +93,10 @@ extern float psSqueezeVelocity;
 extern int psLUA_GCSTEP;
 extern int psLua_ParallelGCStep;
 extern int psLua_ParallelGC_CallAmount;
+extern int psLua_ParallelGC_Paced;
+extern int psLua_GCPause;
+extern int psLua_GCFinalizeUs;
+extern float g_alife_scheduled_budget_ms;
 extern BOOL psLua_ParallelGC_debug;
 extern BOOL psLua_ParallelGC;
 extern BOOL lua_debug;
@@ -162,6 +175,9 @@ extern int KEYBOARDBUFFERSIZE;
 extern BOOL print_bone_warnings;
 extern BOOL print_dltx_warnings;
 extern BOOL dltx_use_cache;
+extern XRCORE_API int g_ini_index; // Xr_ini.cpp
+int g_fs_prefetch_scripts = 1; // Level_network_messages.cpp
+extern int g_script_chunk_cache; // script_storage.cpp
 extern BOOL poltergeist_spawn_corpse_on_death;
 extern BOOL useNewZoomDeltaAlgorithm;
 extern BOOL g_aimmode_remember;
@@ -180,6 +196,7 @@ extern BOOL mt_UpdateWeaponSounds;
 extern BOOL mt_Scheduler;
 extern BOOL mt_SchedulerRT;
 extern BOOL mt_calc_bones;
+extern BOOL mt_calc_bones_parallel;
 extern BOOL mt_ph_commander;
 extern BOOL mt_TaskManager;
 extern BOOL mt_ui;
@@ -191,6 +208,7 @@ extern BOOL duplicate_story_id_crash;
 
 extern BOOL spawn_antifreeze;
 extern BOOL spawn_antifreeze_debug;
+extern float g_spawn_frame_budget_ms;
 
 extern float IK_CALC_DIST;
 extern float IK_CALC_SSA;
@@ -395,6 +413,11 @@ static void full_memory_stats(bool assert = true)
 
 	Msg("* [ D3D ]: textures[%d K]", (m_base + m_lmaps) / 1024);
 
+	// GPU memory by kind (DX11 renderer only, other renderers don't have the command). Called directly, not
+	// through Console->Execute: stat_memory_async runs this on a worker thread
+	if (IConsole_Command* gpu_stats = Console->GetCommand("stat_gpu_memory"))
+		gpu_stats->Execute("0");
+
 #ifndef SEVERAL_ALLOCATORS
 	Msg("* [x-ray]: process heap[%u K]", _process_heap / 1024);
 #else // SEVERAL_ALLOCATORS
@@ -423,6 +446,80 @@ static void full_memory_stats(bool assert = true)
 	dump_file_mappings();
 #endif // DEBUG
 }
+
+// Automation aids that must not stay on in normal play
+extern int g_rc_silent_level_changers;
+// Frames after a level load while the loading screen still shows (the camera turns once around the actor): 30
+// instead of the original 60, ~1-2 s shorter level loads on the Steam Deck with no visible difference after arrival
+int g_precache_frames = 30;
+class CCC_IntegerNotSaved : public CCC_Integer
+{
+public:
+	CCC_IntegerNotSaved(LPCSTR N, int* V, int _min, int _max) : CCC_Integer(N, V, _min, _max) {}
+	virtual void Save(IWriter*) {}
+};
+
+// Synthetic input for automated tests through the remote console:
+//   rc_key <key name or DIK code> [down|up]   e.g. rc_key kI (pressed and released unless down/up)
+//   rc_click <left|right|middle> [down|up]    at the UI cursor
+//   rc_cursor <x> <y>                         the UI cursor to (x, y) in UI coordinates (1024x768)
+class CCC_RcKey : public IConsole_Command
+{
+public:
+	CCC_RcKey(LPCSTR N) : IConsole_Command(N) {}
+
+	virtual void Execute(LPCSTR args)
+	{
+		string64 key = "", mode = "";
+		sscanf(args, "%63s %63s", key, mode);
+		int dik = (key[0] >= '0' && key[0] <= '9') ? atoi(key) : keyname_to_dik(key);
+		if (dik <= 0)
+		{
+			Msg("! rc_key: unknown key '%s'", key);
+			return;
+		}
+		if (xr_strcmp(mode, "up"))
+			pInput->inject_key(dik, true);
+		if (xr_strcmp(mode, "down"))
+			pInput->inject_key(dik, false);
+	}
+};
+
+class CCC_RcClick : public IConsole_Command
+{
+public:
+	CCC_RcClick(LPCSTR N) : IConsole_Command(N) {}
+
+	virtual void Execute(LPCSTR args)
+	{
+		string64 button = "", mode = "";
+		sscanf(args, "%63s %63s", button, mode);
+		const int btn = !xr_strcmp(button, "right") ? 1 : (!xr_strcmp(button, "middle") ? 2 : 0);
+		if (xr_strcmp(mode, "up"))
+			pInput->inject_mouse_button(btn, true);
+		if (xr_strcmp(mode, "down"))
+			pInput->inject_mouse_button(btn, false);
+	}
+};
+
+class CCC_RcCursor : public IConsole_Command
+{
+public:
+	CCC_RcCursor(LPCSTR N) : IConsole_Command(N) {}
+
+	virtual void Execute(LPCSTR args)
+	{
+		Fvector2 pos;
+		if (sscanf(args, "%f %f", &pos.x, &pos.y) != 2)
+		{
+			Msg("! rc_cursor: x y expected");
+			return;
+		}
+		GetUICursor().SetUICursorPosition(pos);
+		// A zero move: the windows under the cursor get it (hover, focus) as after a real move
+		pInput->inject_mouse_move(0, 0);
+	}
+};
 
 class CCC_MemStats : public IConsole_Command
 {
@@ -1184,6 +1281,15 @@ public:
 	}
 }; //CCC_ALifeSave
 
+// Where the time of loading scripts went since the last report (they all run again on every level load)
+void script_load_stats_dump();
+class CCC_ScriptLoadStats : public IConsole_Command
+{
+public:
+	CCC_ScriptLoadStats(LPCSTR N) : IConsole_Command(N) { bEmptyArgsHandled = TRUE; }
+	virtual void Execute(LPCSTR args) { script_load_stats_dump(); }
+};
+
 class CCC_ALifeLoadFrom : public IConsole_Command
 {
 public:
@@ -1915,10 +2021,39 @@ public:
 	}
 };
 
+// Test sessions (-remote_console): an actor action as if its key went down (1) or up (0), straight to the inventory
+// past the input and the UI (rc_action wpn_zoom 1). A scripted key press can't hold a key the game polls
+class CCC_ActorAction : public IConsole_Command
+{
+public:
+	CCC_ActorAction(LPCSTR N) : IConsole_Command(N) { bEmptyArgsHandled = false; };
+
+	virtual void Execute(LPCSTR args)
+	{
+		string64 name = "";
+		int on = 1;
+		if (sscanf(args, "%63s %d", name, &on) < 1)
+			return;
+		const EGameActions action = action_name_to_id(name);
+		CActor* actor = Actor();
+		if (action == kNOTBINDED || !actor)
+		{
+			Msg("! rc_action: no action %s or no actor", name);
+			return;
+		}
+		const bool done = actor->inventory().Action(u16(action), on ? CMD_START : CMD_STOP);
+		Msg("* rc_action %s %d: %s", name, on, done ? "done" : "not taken");
+	}
+};
+
 class CCC_ScriptCommand : public IConsole_Command
 {
 public:
-	CCC_ScriptCommand(LPCSTR N) : IConsole_Command(N) { bEmptyArgsHandled = false; };
+	CCC_ScriptCommand(LPCSTR N) : IConsole_Command(N)
+	{
+		bEmptyArgsHandled = false;
+		bLowerCaseArgs = false; // Lua is case sensitive (getH, AddUniqueCall)
+	};
 
 	virtual void Execute(LPCSTR args)
 	{
@@ -2617,6 +2752,56 @@ public:
     }
 };
 
+// level_changers: this level's level changers, where they are and the level each leads to (tests: transition)
+class CCC_LevelChangers : public IConsole_Command
+{
+public:
+	CCC_LevelChangers(LPCSTR N) : IConsole_Command(N) { bEmptyArgsHandled = true; };
+	virtual void Execute(LPCSTR)
+	{
+		if (!g_pGameLevel)
+			return;
+		for (u32 i = 0; i < Level().Objects.o_count(); ++i)
+			if (CLevelChanger* lc = smart_cast<CLevelChanger*>(Level().Objects.o_get_by_iterator(i)))
+				Msg("* level changer %s at %.1f %.1f %.1f -> %s%s", lc->cName().c_str(), lc->Position().x, lc->Position().y,
+				    lc->Position().z, lc->target_level() ? lc->target_level() : "?", lc->IsLevelChangerEnabled() ? "" : " (off)");
+	}
+	virtual void Save(IWriter*) {}
+};
+
+// crash_test fatal|access: a crash on purpose, to try the crash report (crash_report.h)
+class CCC_CrashTest : public IConsole_Command
+{
+public:
+	CCC_CrashTest(LPCSTR N) : IConsole_Command(N) {};
+	virtual void Execute(LPCSTR args)
+	{
+		if (!xr_strcmp(args, "fatal"))
+			FATAL("crash_test: a test crash, not a bug");
+		else if (!xr_strcmp(args, "access"))
+		{
+			volatile int* pointer = nullptr;
+			*pointer = 0;
+		}
+		else if (!xr_strcmp(args, "null"))
+		{
+			// A call through a null function pointer
+			void (*volatile function)() = nullptr;
+			function();
+		}
+		else if (!xr_strcmp(args, "nested"))
+		{
+			// A fatal error, then a crash while it is reported (the crash handler runs during the report)
+			Debug.set_crashhandler([]() { volatile int* pointer = nullptr; *pointer = 0; });
+			FATAL("crash_test: a test crash, not a bug");
+		}
+		else
+			Msg("crash_test fatal|access|null|nested");
+	}
+	virtual void Info(TInfo& I) { xr_strcpy(I, "fatal|access|null|nested: crash on purpose (crash report test)"); }
+	virtual void Save(IWriter*) {}
+};
+
 // coop: the engine's cheats of the -dbg key. In a co-op session a player's machine refuses them (the
 // server's debug decides, coop_debug on), the world server's g_god / g_unlimitedammo point at the personal flags (coop_dbg god);
 // outside a session they run as the stock. A cheat is a switch of one run: cfg_save writes nothing of it into user.ltx, and the
@@ -2626,14 +2811,15 @@ class CCC_CoopCheat : public Base
 {
 public:
 	using Base::Base;
-	virtual void Execute(LPCSTR args)
+
+	void Execute(LPCSTR args) override
 	{
-		if (coop::debug::refuse_local_cheat(this->Name()))
-			return;
-		Base::Execute(args);
+		if (!coop::debug::refuse_local_cheat(this->Name()))
+			Base::Execute(args);
 	}
 	virtual void Save(IWriter*) {}
 };
+
 using CCC_CoopCheatMask = CCC_CoopCheat<CCC_Mask>;
 using CCC_CoopCheatFloat = CCC_CoopCheat<CCC_Float>;
 using CCC_CoopCheatJumpToLevel = CCC_CoopCheat<CCC_JumpToLevel>;
@@ -2647,6 +2833,9 @@ void CCC_RegisterCommands()
 	//g_OptConCom.Init();
 
 	CMD1(CCC_MemStats, "stat_memory");
+	CMD1(CCC_RcKey, "rc_key");
+	CMD1(CCC_RcClick, "rc_click");
+	CMD1(CCC_RcCursor, "rc_cursor");
 	CMD1(CCC_MemStatsAsync, "stat_memory_async");
 	CMD1(CCC_SharedStringDump, "stat_shared_string_dump");
 #ifdef DEBUG
@@ -2681,6 +2870,7 @@ void CCC_RegisterCommands()
 
 	CMD1(CCC_ALifeSave, "save"); // save game
 	CMD1(CCC_ALifeLoadFrom, "load"); // load game from ...
+	CMD1(CCC_ScriptLoadStats, "stat_script_load");
 	CMD1(CCC_LoadLastSave, "load_last_save"); // load last saved game from ...
 
 	CMD1(CCC_FlushLog, "flush"); // flush log
@@ -2717,6 +2907,8 @@ void CCC_RegisterCommands()
 	// Demo
 	//#ifndef MASTER_GOLD
 	CMD1(CCC_DemoPlay, "demo_play");
+	camera_flight::register_commands();
+	lua_sampler::register_commands();
 	CMD1(CCC_DemoRecord, "demo_record");
 	CMD1(CCC_DemoRecordBlockedInput, "demo_record_blocked_input");
 	CMD1(CCC_DemoRecordStop, "demo_record_stop");
@@ -2749,6 +2941,19 @@ void CCC_RegisterCommands()
 	CMD3(CCC_Mask, "ai_dbg_lua", &psAI_Flags, aiLua);
 #endif // MASTER_GOLD
 
+	CMD4(CCC_IntegerNotSaved, "rc_silent_level_changers", &g_rc_silent_level_changers, 0, 1);
+	// Frames rendered behind the loading screen after a level load, the camera turning around once (textures and
+	// shaders of the surroundings get loaded). Not saved while measuring
+	CMD4(CCC_IntegerNotSaved, "precache_frames", &g_precache_frames, 2, 120);
+	// Level changes behind a black screen, no "press any key" (CScreenFade)
+	CMD4(CCC_Integer, "fade_transitions", &g_fade_transitions, 0, 1);
+	// Ini section lookups by a hash index (1) or the binary search (0); 2 both, counting differences (stat_script_load)
+	CMD4(CCC_IntegerNotSaved, "ini_index", &g_ini_index, 0, 2);
+	// The scripts folder listed on a worker thread at a level change, ahead of axr_main's rescan
+	CMD4(CCC_IntegerNotSaved, "fs_prefetch_scripts", &g_fs_prefetch_scripts, 0, 1);
+	// Script files that didn't change since they last compiled load from their bytecode
+	CMD4(CCC_IntegerNotSaved, "script_chunk_cache", &g_script_chunk_cache, 0, 1);
+
     // Moved lua_gcstep outside of DEBUG to allow for easier experimentation.
 	CMD4(CCC_Integer, "lua_gcstep", &psLUA_GCSTEP, 1, 1000);
 
@@ -2757,6 +2962,10 @@ void CCC_RegisterCommands()
 	CMD4(CCC_Integer, "lua_parallel_gc_call_amount", &psLua_ParallelGC_CallAmount, 1, 50);
 	CMD4(CCC_Integer, "lua_parallel_gc_debug", &psLua_ParallelGC_debug, 0, 1);
 	CMD4(CCC_Integer, "lua_parallel_gc", &psLua_ParallelGC, 0, 1);
+	CMD4(CCC_Integer, "lua_parallel_gc_paced", &psLua_ParallelGC_Paced, 0, 2);
+	CMD4(CCC_Integer, "lua_gc_pause", &psLua_GCPause, 0, 1000);
+	CMD4(CCC_Integer, "lua_gc_finalize_us", &psLua_GCFinalizeUs, 100, 20000);
+	CMD4(CCC_Float, "alife_scheduled_budget_ms", &g_alife_scheduled_budget_ms, 0.f, 100.f);
 
 	CMD4(CCC_Integer, "lua_debug", &lua_debug, 0, 1);
 	CMD4(CCC_Integer, "lua_use_functor_cache", &lua_use_functor_cache, 0, 1);
@@ -2886,6 +3095,11 @@ void CCC_RegisterCommands()
 		CMD3(CCC_Mask, "log_missing_ini", &FS.m_Flags, FS.flPrintLTX);
 		CMD4(CCC_CoopCheatFloat, "g_end_modif", &g_end_modif, 0.f, 10.f);
 	}
+	// Test sessions driven through the remote console run scripts too (give an item, aim: scope checks)
+	else if (strstr(Core.Params, "-remote_console"))
+		CMD1(CCC_ScriptCommand, "run_string");
+	if (strstr(Core.Params, "-remote_console"))
+		CMD1(CCC_ActorAction, "rc_action");
 #endif // MASTER_GOLD
 	//#endif // MASTER_GOLD
 	/* AVO: end */
@@ -3204,6 +3418,10 @@ void CCC_RegisterCommands()
 #endif // MASTER_GOLD
 
 	CMD1(CCC_GSCheckForUpdates, "check_for_updates");
+	CMD1(CCC_CrashTest, "crash_test");
+	CMD1(CCC_LevelChangers, "level_changers");
+	CMD4(CCC_Integer, "level_preload", &level_preload::enabled, 0, 1);
+	CMD4(CCC_Integer, "level_preload_budget", &level_preload::budget_mb, 0, 4096);
 #ifdef DEBUG
 	CMD1(CCC_Crash, "crash");
 	CMD1(CCC_DumpObjects, "dump_all_objects");
@@ -3281,6 +3499,7 @@ void CCC_RegisterCommands()
     CMD4(CCC_Integer, "mt_schedulerRT", &mt_SchedulerRT, 0, 1);
 	CMD4(CCC_Integer, "mt_level_call", &mt_ph_commander, 0, 1);
     CMD4(CCC_Integer, "mt_calc_bones", &mt_calc_bones, 0, 1);
+    CMD4(CCC_Integer, "mt_calc_bones_parallel", &mt_calc_bones_parallel, 0, 1);
     CMD4(CCC_Integer, "mt_task_manager", &mt_TaskManager, 0, 1);
     CMD4(CCC_Integer, "mt_ui", &mt_ui, 0, 1);
 
@@ -3289,6 +3508,7 @@ void CCC_RegisterCommands()
 
 	CMD4(CCC_Integer, "spawn_antifreeze", &spawn_antifreeze, 0, 1);
 	CMD4(CCC_Integer, "spawn_antifreeze_debug", &spawn_antifreeze_debug, 0, 1);
+	CMD4(CCC_Float, "spawn_frame_budget_ms", &g_spawn_frame_budget_ms, 0.f, 100.f);
 
 	CMD4(CCC_Float, "ik_calc_dist", &IK_CALC_DIST, 50, 150);
 	CMD4(CCC_Float, "ik_calc_ssa", &IK_CALC_SSA, 0.001f, 0.02f);

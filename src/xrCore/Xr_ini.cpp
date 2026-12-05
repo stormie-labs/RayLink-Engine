@@ -9,6 +9,7 @@
 #include <unordered_set>
 #include <vector>
 #include <algorithm>
+#include <atomic>
 #include <sstream>
 #include "mezz_stringbuffer.h"
 
@@ -109,6 +110,7 @@ BOOL CInifile::Sect::line_exist(LPCSTR L, LPCSTR* val)
 // Initialize the static cache member
 BOOL dltx_use_cache = TRUE;
 xr_unordered_flat_map<xr_string, std::shared_ptr<const CInifile::Root>> CInifile::CachedData;
+xr_unordered_flat_map<xr_string, CInifile::Root> CInifile::CachedTexts;
 xrCriticalSection CInifile::CacheCS;
 void CInifile::InvalidateCache(LPCSTR path) {
 	if (path)
@@ -127,6 +129,8 @@ void CInifile::InvalidateCache(LPCSTR path) {
 		// the objects that share a root keep it; the cache lets go of its own reference
 		CachedData.clear();
 		CachedData.rehash(0);
+		CachedTexts.clear();
+		CachedTexts.rehash(0);
 	}
 };
 
@@ -223,6 +227,95 @@ void CInifile::InsertIntoDATA(xr_unordered_flat_map<shared_str, Items>& FinalDat
 	{
 		return xr_strcmp(a.Name, b.Name) < 0;
 	});
+	BuildSectIndex();
+}
+
+// ini_index: 0 binary search only, 1 hash index (default), 2 both, counting where they disagree (stat_script_load)
+XRCORE_API int g_ini_index = 1;
+static std::atomic<u32> s_ini_index_checked{ 0 }, s_ini_index_mismatch{ 0 };
+
+static IC u32 sect_hash(LPCSTR s)
+{
+	u32 h = 2166136261u; // FNV-1a
+	for (; *s; ++s)
+		h = (h ^ u8(*s)) * 16777619u;
+	return h;
+}
+
+void CInifile::BuildSectIndex()
+{
+	SectIndex& X = m_sect_index;
+	const Root& root = data();
+	X.slots.clear();
+	X.mask = 0;
+	X.data = nullptr;
+	X.size = 0;
+	// Small files: the binary search is quick enough, no memory for an index
+	if (root.size() < 32)
+	{
+		X.slots.shrink_to_fit();
+		return;
+	}
+	for (const Sect& sect : root)
+		if (!sect.Name.c_str())
+			return;
+	u32 cap = 64;
+	while (cap < root.size() * 2)
+		cap <<= 1;
+	X.slots.assign(cap, 0);
+	X.mask = cap - 1;
+	for (size_t p = 0; p < root.size(); p++)
+	{
+		LPCSTR name = *root[p].Name;
+		const u32 h = sect_hash(name);
+		u32 i = h & X.mask;
+		bool known = false;
+		for (; X.slots[i]; i = (i + 1) & X.mask)
+		{
+			const u64 v = X.slots[i];
+			// The same name twice: the binary search finds the first one
+			if (u32(v >> 32) == h && xr_strcmp(*root[u32(v) - 1].Name, name) == 0)
+			{
+				known = true;
+				break;
+			}
+		}
+		if (!known)
+			X.slots[i] = (u64(h) << 32) | u64(p + 1);
+	}
+	X.data = root.data();
+	X.size = root.size();
+}
+
+CInifile::RootCIt CInifile::FindSect(LPCSTR S) const
+{
+	const Root& root = data();
+	const SectIndex& X = m_sect_index;
+	if (g_ini_index && S && X.mask && X.data == root.data() && X.size == root.size())
+	{
+		const u32 h = sect_hash(S);
+		RootCIt found = root.end();
+		for (u32 i = h & X.mask; X.slots[i]; i = (i + 1) & X.mask)
+		{
+			const u64 v = X.slots[i];
+			if (u32(v >> 32) == h && xr_strcmp(*root[u32(v) - 1].Name, S) == 0)
+			{
+				found = root.begin() + (u32(v) - 1);
+				break;
+			}
+		}
+		if (g_ini_index != 2)
+			return found;
+		RootCIt I = std::lower_bound(root.begin(), root.end(), S, sect_pred);
+		if (!(I != root.end() && xr_strcmp(*(*I).Name, S) == 0))
+			I = root.end();
+		s_ini_index_checked++;
+		if (I != found)
+			s_ini_index_mismatch++;
+		return I;
+	}
+	RootCIt I = std::lower_bound(root.begin(), root.end(), S, sect_pred);
+	return (I != root.end() && xr_strcmp(*(*I).Name, S) == 0) ? I : root.end();
 }
 
 CInifile::CInifile(IReader* F, LPCSTR path
@@ -237,12 +330,87 @@ CInifile::CInifile(IReader* F, LPCSTR path
 	m_flags.set(eSaveAtEnd, FALSE);
 	m_flags.set(eReadOnly, TRUE);
 	m_flags.set(eOverrideNames, FALSE);
+	// Texts from memory (objects' custom data, spawn_ini: ~19.5k parses on every level load, mostly the same few
+	// texts) are parsed once per text and path, then copied: each CInifile keeps its own data (scripts change it)
+	const bool cacheable = dltx_use_cache && F->elapsed() <= 16 * 1024
+#ifndef _EDITOR
+		&& !allow_include_func
+#endif
+		;
+	xr_string key;
+	if (cacheable)
+	{
+		key = path ? path : "";
+		key += '\0';
+		key.append((const char*)F->pointer(), F->elapsed());
+		xrCriticalSectionGuard g(CacheCS);
+		auto it = CachedTexts.find(key);
+		if (it != CachedTexts.end())
+		{
+			DATA = it->second;
+			BuildSectIndex();
+			return;
+		}
+	}
 	Load(F, path
 #ifndef _EDITOR
 	     , allow_include_func
 #endif
 	);
-	LiveAdd();
+	if (cacheable)
+	{
+		xrCriticalSectionGuard g(CacheCS);
+		if (CachedTexts.size() >= 16384)
+			CachedTexts.clear();
+		CachedTexts.emplace(std::move(key), DATA);
+	}
+}
+
+// Ini loads by file name: time and whether they came from the DLTX cache (stat_script_load)
+namespace ini_load_stats
+{
+	struct entry { u64 ticks = 0; u32 loads = 0, cached = 0; };
+	xr_map<xr_string, entry> s_files;
+	xrCriticalSection s_cs;
+
+	void add(LPCSTR name, u64 ticks, bool cached)
+	{
+		xrCriticalSectionGuard g(s_cs);
+		entry& e = s_files[name ? name : ""];
+		e.ticks += ticks;
+		e.loads++;
+		if (cached)
+			e.cached++;
+	}
+}
+
+XRCORE_API void ini_load_stats_dump()
+{
+	using namespace ini_load_stats;
+	xrCriticalSectionGuard g(s_cs);
+	xr_vector<std::pair<xr_string, entry>> list;
+	u64 total = 0;
+	u32 loads = 0;
+	for (auto& it : s_files)
+	{
+		list.push_back(it);
+		total += it.second.ticks;
+		loads += it.second.loads;
+	}
+	std::sort(list.begin(), list.end(), [](const auto& a, const auto& b) { return a.second.ticks > b.second.ticks; });
+	const double ms = 1000.0 / double(CPU::qpc_freq);
+	Msg("* [Ini load] %u loads of %u files: %.0f ms", loads, u32(list.size()), double(total) * ms);
+	if (s_ini_index_checked)
+	{
+		Msg("* [Ini index] %u section lookups checked against the binary search, %u different", u32(s_ini_index_checked),
+			u32(s_ini_index_mismatch));
+		s_ini_index_checked = 0;
+		s_ini_index_mismatch = 0;
+	}
+	for (size_t i = 0; i < list.size() && i < 15; i++)
+		Msg("*   %-70s %7.1f ms, %u loads, %u from cache", list[i].first.c_str(), double(list[i].second.ticks) * ms,
+			list[i].second.loads, list[i].second.cached);
+	s_files.clear();
 }
 
 CInifile::CInifile(LPCSTR szFileName,
@@ -257,6 +425,13 @@ CInifile::CInifile(LPCSTR szFileName,
 
 {
 	PROF_EVENT("CInifile::CInifile FileName");
+	struct timed
+	{
+		LPCSTR name;
+		u64 t0 = CPU::QPC();
+		bool cached = false;
+		~timed() { ini_load_stats::add(name, CPU::QPC() - t0, cached); }
+	} timing{ szFileName };
 	if (szFileName && strstr(szFileName, "system"))
 		Msg("-----loading %s", szFileName);
 
@@ -282,10 +457,10 @@ CInifile::CInifile(LPCSTR szFileName,
 			{
 				if (print_dltx_warnings)
 					Msg("[DLTX] [%s] Found data in cache", m_file_name);
-				// the cache's own root, shared (see m_shared): no copy
 				m_shared = CachedDataIt->second;
 				m_view.store(m_shared.get(), std::memory_order_release);
-				LiveAdd();
+				BuildSectIndex();
+				timing.cached = true;
 				return;
 			}
 		}
@@ -1557,7 +1732,7 @@ void CInifile::DLTX_print(LPCSTR sec, LPCSTR line)
 	}
 	
 }
-LPCSTR CInifile::DLTX_getFilenameOfLine(LPCSTR sec, LPCSTR line)
+LPCSTR CInifile::DLTX_getFilenameOfLine(LPCSTR sec, LPCSTR line) const
 {
 	if (!sec) {
 		Msg("![DLTX_getFilenameOfLine] no section provided");
@@ -1660,16 +1835,32 @@ bool CInifile::save_as(LPCSTR new_fname)
 
 BOOL CInifile::section_exist(LPCSTR S) const
 {
-	const Root& root = data();
-	RootCIt I = std::lower_bound(root.begin(), root.end(), S, sect_pred);
-	return (I != root.end() && xr_strcmp(*(*I).Name, S) == 0);
+	return FindSect(S) != data().end();
+}
+
+const CInifile::Sect* CInifile::find_section(LPCSTR S) const
+{
+	RootCIt I = FindSect(S);
+	return I != data().end() ? &*I : nullptr;
+}
+
+// Names that r_section, which looks the name up in lower case, finds as they are
+static IC bool is_lower_name(LPCSTR S)
+{
+	size_t n = 0;
+	for (; S[n]; n++)
+		if (S[n] >= 'A' && S[n] <= 'Z')
+			return false;
+	return n < 256;
 }
 
 BOOL CInifile::line_exist(LPCSTR S, LPCSTR L) const
 {
-	if (!section_exist(S)) return FALSE;
+	RootCIt found = FindSect(S);
+	if (found == data().end()) return FALSE;
 
-	Sect& I = r_section(S);
+	// One lookup: r_section(S) is this section for a lower case name
+	const Sect& I = is_lower_name(S) ? *found : r_section(S);
 	auto A = std::lower_bound(I.Data.begin(), I.Data.end(), L, item_comparator());
 	return A != I.Data.end() && xr_strcmp(*A->first, L) == 0;
 }
@@ -1695,6 +1886,19 @@ BOOL CInifile::line_exist(const shared_str& S, const shared_str& L) const { retu
 u32 CInifile::line_count(const shared_str& S) const { return line_count(*S); }
 BOOL CInifile::section_exist(const shared_str& S) const { return section_exist(*S); }
 
+// pip read-only view of a section's direct inheritance parents (override declarations take priority over
+// base), or nullptr if the section has none / does not exist
+const RStringVec* CInifile::get_section_parents(const shared_str& S) const
+{
+	auto ito = OverrideParentDataMap.find(S);
+	if (ito != OverrideParentDataMap.end())
+		return &ito->second;
+	auto itb = BaseParentDataMap.find(S);
+	if (itb != BaseParentDataMap.end())
+		return &itb->second;
+	return nullptr;
+}
+
 //--------------------------------------------------------------------------------------
 // Read functions
 //--------------------------------------------------------------------------------------
@@ -1707,9 +1911,8 @@ CInifile::Sect& CInifile::r_section(LPCSTR S) const
 	char section[256];
 	xr_strcpy(section, sizeof(section), S);
 	strlwr(section);
-	const Root& root = data();
-	RootCIt I = std::lower_bound(root.begin(), root.end(), section, sect_pred);
-	if (!(I != root.end() && xr_strcmp(*(*I).Name, section) == 0))
+	RootCIt I = FindSect(section);
+	if (I == data().end())
 	{
 		Debug.fatal(DEBUG_INFO, "Can't open section '%s'. Please attach [*.ini_log] file to your bug report", S);
 	}
@@ -1912,14 +2115,12 @@ BOOL CInifile::r_line(LPCSTR S, int L, const char** N, const char** V) const
 {
 	Sect& SS = r_section(S);
 	if (L >= (int)SS.Data.size() || L < 0) return FALSE;
-	for (SectCIt I = SS.Data.begin(); I != SS.Data.end(); I++)
-		if (!(L--))
-		{
-			*N = *I->first;
-			*V = *I->second;
-			return TRUE;
-		}
-	return FALSE;
+	// Data is a vector: the line by index directly (scripts reading every line of a section walked it from the
+	// start for each one)
+	const Item& I = SS.Data[L];
+	*N = *I.first;
+	*V = *I.second;
+	return TRUE;
 }
 
 BOOL CInifile::r_line(const shared_str& S, int L, const char** N, const char** V) const
@@ -1945,6 +2146,11 @@ void CInifile::w_string(LPCSTR S, LPCSTR L, LPCSTR V, LPCSTR comment)
 		// create _new_ section
 		RootIt I = std::lower_bound(own.begin(), own.end(), sect, sect_pred);
 		own.insert(I, Sect{ sect });
+		// Positions moved: the binary search answers for this file from now on
+		m_sect_index.slots.clear();
+		m_sect_index.slots.shrink_to_fit();
+		m_sect_index.mask = 0;
+		m_sect_index.data = nullptr;
 	}
 
 	// parse line/value

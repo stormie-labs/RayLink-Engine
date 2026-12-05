@@ -13,10 +13,12 @@
 
 BOOL mt_Scheduler = TRUE;
 BOOL mt_SchedulerRT = FALSE;
+extern BOOL mt_calc_bones_parallel;
 
 void XRay::Engine::PreRenderThread()
 {
 	PROF_THREAD("Secondary Task 1");
+	mt_timed t(mt_t_rain_particles);
 
 	if (g_pGamePersistent && g_pGamePersistent->pEnvironment && g_pGamePersistent->pEnvironment->eff_Rain)
 	{
@@ -34,6 +36,7 @@ void XRay::Engine::PreRenderThread()
 void XRay::Engine::PreRenderPostTransformsThread()
 {
     PROF_THREAD("Secondary Task 1.1");
+    mt_timed t(mt_t_parallel_render);
     {
         PROF_EVENT("seqParallelRender");
         for (auto& it : Device.seqParallelRender)
@@ -54,6 +57,7 @@ void XRay::Engine::CalculateBonesThread()
 	PROF_THREAD("Secondary Task 3");
 
 	PROF_EVENT("CalculateBones");
+	mt_timed t(mt_t_bones);
 
 	if (!g_SpatialSpace) return;
 	if (Device.Paused()) return;
@@ -62,7 +66,7 @@ void XRay::Engine::CalculateBonesThread()
 	if (!g_pGameLevel->CurrentEntity()) return;
 
 	static CFrustum ViewBase;
-	ViewBase.CreateFromMatrix(Device.mFullTransform_saved, FRUSTUM_P_LRTB | FRUSTUM_P_FAR);
+	ViewBase.CreateFromMatrix(Device.mFullTransform_bones, FRUSTUM_P_LRTB | FRUSTUM_P_FAR);
 
 	static xr_vector<ISpatialShared> spatials = {};
     spatials.clear();
@@ -70,7 +74,7 @@ void XRay::Engine::CalculateBonesThread()
 		spatials,
 		ISpatial_DB::O_ORDERED,
 		STYPE_RENDERABLE + STYPE_RENDERABLESHADOW + STYPE_PARTICLE + STYPE_LIGHTSOURCE,
-		Device.vCameraPosition_saved,
+		Device.vCameraPosition_bones,
 		g_pGamePersistent->Environment().CurrentEnv->fog_distance
 	);
 
@@ -82,7 +86,7 @@ void XRay::Engine::CalculateBonesThread()
 			if (!spatial)
 				continue;
 
-            float distSq = Device.vCameraPosition_saved.distance_to_sqr(spatial->spatial.sphere.P);
+            float distSq = Device.vCameraPosition_bones.distance_to_sqr(spatial->spatial.sphere.P);
 			if (!ViewBase.testSphere_dirty(spatial->spatial.sphere.P, spatial->spatial.sphere.R))
 			{
 				if (distSq > 62500.f)//250 m
@@ -116,8 +120,33 @@ void XRay::Engine::CalculateBonesThread()
 	};
 	std::sort(spatialsSnapshot.begin(), spatialsSnapshot.end(), sortFunc);
 
-    for (const auto& snapshot : spatialsSnapshot)
-        snapshot.pKin->CalculateBones(TRUE);
+	if (!mt_calc_bones_parallel || spatialsSnapshot.size() < 4)
+	{
+		for (const auto& snapshot : spatialsSnapshot)
+			snapshot.pKin->CalculateBones(TRUE);
+		return;
+	}
+
+	// The animation tracks first, one model after another as before: their end callbacks run game code, some of it
+	// Lua (script-controlled creatures), which must not run on two threads at once
+	{
+		PROF_EVENT("CalculateBones: tracks");
+		for (const auto& snapshot : spatialsSnapshot)
+			snapshot.pKin->CalculateTracks();
+	}
+	// Then the bones of the models on all cores. A model's bones are its own state, calculated under its own lock;
+	// the bone callbacks (head and aim turning, ragdolls, attachments) read their own object only. The update
+	// callbacks are held back: foot IK ray-picks other models, which takes their locks (two models picking each other
+	// on two threads froze the game), so they run afterwards one model after another, as before
+	{
+		PROF_EVENT("CalculateBones: bones");
+		xr_parallel_for(0u, u32(spatialsSnapshot.size()), [](u32 i) { spatialsSnapshot[i].pKin->CalculateBones_HoldCallback(TRUE); });
+	}
+	{
+		PROF_EVENT("CalculateBones: callbacks");
+		for (const auto& snapshot : spatialsSnapshot)
+			snapshot.pKin->CalculateBones_RunCallback();
+	}
 }
 
 extern BOOL psLua_ParallelGC;
@@ -130,12 +159,14 @@ void XRay::Engine::GameThread()
 	if (g_hud)
 	{
 		PROF_EVENT("g_hud OnFrameMT");
+		mt_timed t(mt_t_hud);
 		g_hud->OnFrameMT();
 	}
 
 	if (g_pGameLevel && g_pGameLevel->bReady)
 	{
 		PROF_EVENT("SoundEvent_Dispatch");
+		mt_timed t(mt_t_sound);
 		g_pGameLevel->SoundEvent_Dispatch();
 	}
 
@@ -144,20 +175,15 @@ void XRay::Engine::GameThread()
 		if (mt_Scheduler)
 		{
 			PROF_EVENT("Sheduler Deferred");
-            if (mt_SchedulerRT)
-            {
-                ::Engine.Sheduler.Update();
-            }
-            else
-            {
-                ::Engine.Sheduler.UpdateDeferred();
-                ::Engine.Sheduler.UpdateFinalize();
-            }
+			mt_timed t(mt_t_scheduler);
+			::Engine.Sheduler.UpdateDeferred();
+			::Engine.Sheduler.UpdateFinalize();
 		}
 	}
 
 	{
 		PROF_EVENT("seqParallel");
+		mt_timed t(mt_t_parallel);
 		for (u32 pit = 0; pit < Device.seqParallel.size(); pit++)
 			Device.seqParallel[pit]();
 		Device.seqParallel.clear();
@@ -168,6 +194,7 @@ void XRay::Engine::GameThread()
     static auto LuaGC = []()
     {
         PROF_EVENT("seqLuaGC");
+        mt_timed t(mt_t_lua_gc);
         script_sound_deferred::ParallelGCScope gc_scope; // coop: only these GC steps may overlap the sound update
         // Do at least once
         do
@@ -186,6 +213,7 @@ void XRay::Engine::GameThread()
 
 	{
 		PROF_EVENT("seqFrameMT");
+		mt_timed t(mt_t_frame_mt);
 		Device.seqFrameMT.Process(rp_Frame);
 	}
 }

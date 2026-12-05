@@ -5,6 +5,8 @@
 #include "x_ray.h"
 #include "xr_ioconsole.h"
 #include "xr_ioc_cmd.h"
+#include "../xrCore/profiler.h"
+#include "svp_gameplay_cvars.h"
 //#include "fbasicvisual.h"
 #include "cameramanager.h"
 #include "environment.h"
@@ -84,6 +86,41 @@ public:
 		Engine.Event.Defer("KERNEL:quit");
 	}
 };
+
+#if XRCORE_PROFILER == PROFILER_NONE
+// CPU time per profiled scope (PROF_EVENT), averaged per frame over the given seconds, written to the log
+class CCC_CpuPassStats : public IConsole_Command
+{
+public:
+	CCC_CpuPassStats(LPCSTR N) : IConsole_Command(N) { bEmptyArgsHandled = TRUE; };
+
+	virtual void Execute(LPCSTR args)
+	{
+		float seconds = float(atof(args));
+		if (seconds <= 0.f)
+			seconds = 5.f;
+		xr_prof::start_capture(_min(seconds, 60.f));
+	}
+};
+
+// stat_next_load: the CPU passes of the next load, from its start to the end of its precache frames, as totals
+extern bool g_stat_next_load;
+class CCC_NextLoadStats : public IConsole_Command
+{
+public:
+	CCC_NextLoadStats(LPCSTR N) : IConsole_Command(N) { bEmptyArgsHandled = TRUE; };
+
+	virtual void Execute(LPCSTR args)
+	{
+		g_stat_next_load = true;
+		Msg("* [CPU passes] the next load will be measured");
+	}
+};
+#endif
+
+// The full memory report (stat_memory) at the end of every load: walking the heap and every shared string took
+// ~1.4 s of each level load on the Deck
+extern int ps_stat_memory_on_load;
 
 //-----------------------------------------------------------------------
 // RayLink: `version` prints which engine runs the game,
@@ -1088,6 +1125,11 @@ float g_AimLookFactor = 1.f;
 int g_free_cursor = 1; // Anomaly Coop: free cursor in windowed menus (owner, 2026-10-23): 1 = the cursor leaves a windowed game window while a menu is open, 0 = stock lock
 
 int ps_framelimiter = 0;
+#ifdef XR_RENDERER_DX12
+int ps_frame_time_smoothing = 1; // device.cpp: the game's time step from the last two frame intervals
+#else
+int ps_frame_time_smoothing = 0;
+#endif
 extern u32 g_crosshair_color;
 float g_freelook_z_offset;
 float g_ironsights_factor = 1.25f;
@@ -1115,6 +1157,13 @@ void CCC_Register()
 	CMD1(CCC_Help, "help");
 	CMD1(CCC_Version, "version");
 	CMD1(CCC_Quit, "quit");
+#if XRCORE_PROFILER == PROFILER_NONE
+	CMD1(CCC_CpuPassStats, "stat_cpu_passes");
+	CMD1(CCC_NextLoadStats, "stat_next_load");
+#endif
+	CMD4(CCC_Integer, "stat_memory_on_load", &ps_stat_memory_on_load, 0, 1);
+	extern int g_hang_watchdog;
+	CMD4(CCC_Integer, "hang_watchdog", &g_hang_watchdog, 0, 600);
 	CMD1(CCC_Start, "start");
 	CMD1(CCC_Disconnect, "disconnect");
 	CMD1(CCC_SaveCFG, "cfg_save");
@@ -1280,6 +1329,7 @@ void CCC_Register()
 	CMD3(CCC_Mask, "mouse_invert", &psMouseInvert, 1);
 	psMouseSens = 0.12f;
 	CMD4(CCC_Float, "mouse_sens", &psMouseSens, 0.001f, 0.6f);
+	CMD4(CCC_Integer, "mouse_filter", &psMouseFilter, 0, 1); // average of this and the last frame's movement
 
 	// demonized: vertical mouse sens
 	psMouseSensVerticalK = 1.0f;
@@ -1318,6 +1368,8 @@ void CCC_Register()
 	CMD1(CCC_HideConsole, "hide");
 
 	CMD4(CCC_Integer, "r__framelimit", &ps_framelimiter, 0, 500);
+	CMD4(CCC_Integer, "r__frame_time_smoothing", &ps_frame_time_smoothing, 0, 1);
+	CMD4(CCC_Integer, "dbg_freeze", &g_dbg_freeze, 0, 1); // time stands still, rendering goes on (screenshot comparisons)
 	CMD3(CCC_Mask, "rs_refresh_60hz", &psDeviceFlags, rsRefresh60hz);
 	CMD2(CCC_Color, "g_crosshair_color", &g_crosshair_color);
 	CMD4(CCC_Float, "mouse_sens_aim", &g_AimLookFactor, 0.01f, 5.0f);
@@ -1326,6 +1378,7 @@ void CCC_Register()
 		CMD4(CCC_Float, "g_freelook_z_offset_factor", &g_freelook_z_offset, -3.f, 3.f);
 
 	CMD4(CCC_Float, "g_ironsights_zoom_factor", &g_ironsights_factor, 1.f, 2.f);
+	svp_gameplay_cvars_init(); // pip gameplay cvars register in svp_gameplay_cvars.cpp
 	CMD4(CCC_Vector3, "ssfx_wetness_multiplier", &ssfx_wetness_multiplier, Fvector3().set(0.1f, 0.1f, 0.0f), Fvector3().set(20.0f, 20.0f, 0.0f));
 
 	// - CrookR

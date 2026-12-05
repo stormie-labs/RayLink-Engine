@@ -1,5 +1,6 @@
 #include "stdafx.h"
 #include "MainMenu.h"
+#include "gamepad.h"
 #include "coop/coop_manager.h"
 #include "xrCoop/coop_ui_rules.h"
 #include "UIGameCustom.h"
@@ -467,6 +468,7 @@ void CMainMenu::OnRender()
 	if (!OnRenderPPUI_query())
 	{
 		DoRenderDialogs();
+		gamepad_render_ui(true);
 		UI().RenderFont();
 		draw_wnds_rects();
 	}
@@ -487,6 +489,7 @@ void CMainMenu::OnRenderPPUI_main()
 	if (OnRenderPPUI_query())
 	{
 		DoRenderDialogs();
+		gamepad_render_ui(true);
 		UI().RenderFont();
 	}
 
@@ -640,7 +643,9 @@ void CMainMenu::CheckForErrorDlg()
 
 void CMainMenu::SwitchToMultiplayerMenu()
 {
-	m_startDialog->Dispatch(2, 1);
+	// Anomaly's start dialog has no multiplayer menu (CoP's): MCM's main menu takes Dispatch(2) for it and calls a
+	// method the engine doesn't have, a crash after a failed multiplayer start; the main menu stays as it is
+	Msg("* main menu: no multiplayer menu to switch to");
 };
 
 void CMainMenu::DestroyInternal(bool bForce)

@@ -243,7 +243,25 @@ end
 -- param 1 - name as type<string> (ie. intercepts[name])
 -- param 2 - function to execute as type<function> or userdata with name as function
 -----------------------------------------------------------
+-- Each callback's functions in call order, kept until a function is set or unset: make_callback sorted them
+-- on every call. callback_order_cache = false sorts on every call again (for comparing).
+callback_order_cache = true
+local callback_order = {}
+
+local function ordered_callbacks(name)
+	local list = callback_order_cache and callback_order[name]
+	if not list then
+		list = {}
+		for func_or_userdata in spairs(intercepts[name], sort_func_values_ascend) do
+			list[#list + 1] = func_or_userdata
+		end
+		callback_order[name] = list
+	end
+	return list
+end
+
 function callback_add(name)
+	callback_order[name] = nil
 	if (not intercepts[name]) then
 		intercepts[name] = {}
 		next_index[name] = 1
@@ -259,6 +277,7 @@ function callback_set(name,func_or_userdata)
 		callstack()
 		return
 	end
+	callback_order[name] = nil
 	if (intercepts[name]) then
 		intercepts[name][func_or_userdata] = next_index[name]
 		next_index[name] = next_index[name] + 1
@@ -269,6 +288,7 @@ function callback_set(name,func_or_userdata)
 end
 
 function callback_unset(name,func_or_userdata)
+	callback_order[name] = nil
 	if (intercepts[name]) then
 		intercepts[name][func_or_userdata] = nil
 	else
@@ -277,9 +297,336 @@ function callback_unset(name,func_or_userdata)
 	end
 end
 
+-----------------------------------------------------------
+-- Callback profiler: lua_profile_start(seconds), e.g. "run_string axr_main.lua_profile_start(5)" (needs -dbg).
+-- Times every function make_callback calls, per callback and per function (script file and line), and the
+-- dispatch around them, then writes the per frame averages to the log. Off, it costs one check per callback.
+-----------------------------------------------------------
+local prof = nil
+local sample_first_update = nil
+
+local function prof_timer(tbl, key)
+	local t = tbl[key]
+	if not t then
+		t = { timer = profile_timer(), calls = 0 }
+		tbl[key] = t
+	end
+	t.calls = t.calls + 1
+	return t.timer
+end
+
+local function prof_key(P, name, f)
+	local key = P.keys[f]
+	if not key then
+		local info = debug and debug.getinfo and debug.getinfo(f, "S")
+		key = name .. "  " .. (info and (tostring(info.short_src) .. ":" .. tostring(info.linedefined)) or tostring(f))
+		P.keys[f] = key
+	end
+	return key
+end
+
+local function prof_report()
+	local measured = math.max(1, device().frame - prof.start_frame)
+	-- A load (end_frame): totals, else averages per frame
+	local frames = prof.end_frame and 1 or measured
+	local function sorted(tbl)
+		local list = {}
+		for key, t in pairs(tbl) do
+			list[#list + 1] = { key = key, us = t.timer:time(), calls = t.calls }
+		end
+		table.sort(list, function(a, b) return a.us > b.us end)
+		return list
+	end
+	if prof.end_frame then
+		log(string.format("* [Lua callbacks] totals over the load and its first %d frames (ms incl. nested callbacks, calls)", measured))
+	else
+		log(string.format("* [Lua callbacks] average per frame over %d frames (ms incl. nested callbacks, calls)", frames))
+	end
+	-- Time in the callbacks' functions, per callback: the rest of a callback's time is its dispatch
+	local in_funcs = {}
+	for key, t in pairs(prof.funcs) do
+		local name = string.match(key, "^(%S+)")
+		in_funcs[name] = (in_funcs[name] or 0) + t.timer:time()
+	end
+	log(string.format("*   by callback: total, calls, of it dispatch (sorting, calls)"))
+	for i, e in ipairs(sorted(prof.totals)) do
+		if i > 25 then break end
+		log(string.format("*     %-60s %7.3f %7.1f %7.3f", e.key, e.us / 1000 / frames, e.calls / frames, (e.us - (in_funcs[e.key] or 0)) / 1000 / frames))
+	end
+	log(string.format("*   by function:"))
+	for i, e in ipairs(sorted(prof.funcs)) do
+		if i > 60 or e.us / 1000 / frames < 0.01 then break end
+		log(string.format("*     %-60s %7.3f %7.1f", e.key, e.us / 1000 / frames, e.calls / frames))
+	end
+	prof = nil
+	get_console():execute("flush")
+end
+
+function lua_profile_start(seconds)
+	prof = { totals = {}, funcs = {}, keys = {}, start_frame = device().frame, end_time = time_global() + (seconds or 5) * 1000 }
+	log(string.format("* [Lua callbacks] measuring for %d s...", seconds or 5))
+end
+
+-- From a level load on, for its first frames (the precache frames behind the loading screen and a few more): totals.
+-- Counted in frames, time_global() doesn't move while loading
+function lua_profile_load(frames)
+	prof = { totals = {}, funcs = {}, keys = {}, start_frame = device().frame, end_frame = device().frame + (frames or 120) }
+	log(string.format("* [Lua callbacks] measuring the load and its first %d frames...", frames or 120))
+end
+
+local function make_callback_profiled(name, ...)
+	-- This capture's tables, also when a nested callback ends it
+	local P = prof
+	local total = prof_timer(P.totals, name)
+	total:start()
+	local list = ordered_callbacks(name)
+	for i = 1, #list do
+		local func_or_userdata = list[i]
+		local f = func_or_userdata
+		if (type(func_or_userdata) ~= "function") then
+			f = func_or_userdata[name]
+		end
+		if f then
+			local t = prof_timer(P.funcs, prof_key(P, name, f))
+			t:start()
+			if (f == func_or_userdata) then
+				f(...)
+			else
+				f(func_or_userdata, ...)
+			end
+			t:stop()
+		end
+	end
+	total:stop()
+	if (prof and (prof.end_frame and device().frame >= prof.end_frame or not prof.end_frame and time_global() >= prof.end_time)) then
+		prof_report()
+	end
+end
+
+-- Where Lua code spends its time, by source line and function: sampled every 1000 Lua instructions, the time since
+-- the last sample counted for the current place (time in engine functions goes to the line that called them)
+function sampler_start()
+	local sampler = { lines = {}, funcs = {}, clock = profile_timer(), last = 0 }
+	sampler.clock:start()
+	debug.sethook(function()
+		sampler.clock:stop()
+		local now = sampler.clock:time()
+		sampler.clock:start()
+		local dt = now - sampler.last
+		sampler.last = now
+		local info = debug.getinfo(2, "Sln")
+		if info then
+			local line = info.short_src .. ":" .. tostring(info.currentline)
+			local func = info.short_src .. ":" .. tostring(info.linedefined) .. " " .. tostring(info.name)
+			sampler.lines[line] = (sampler.lines[line] or 0) + dt
+			sampler.funcs[func] = (sampler.funcs[func] or 0) + dt
+		end
+	end, "", 1000)
+	return sampler
+end
+
+function sampler_report(sampler, title)
+	debug.sethook()
+	local function top(tbl, what)
+		local list = {}
+		for k, v in pairs(tbl) do list[#list + 1] = { k = k, v = v } end
+		table.sort(list, function(a, b) return a.v > b.v end)
+		log(string.format("* [axr_main] %s, %s:", title, what))
+		for i = 1, math.min(30, #list) do
+			log(string.format("*   %8.1f ms  %s", list[i].v / 1000, list[i].k))
+		end
+	end
+	top(sampler.funcs, "by function")
+	top(sampler.lines, "by line")
+end
+
+-----------------------------------------------------------
+-- Mod cost overlay (perf_overlay_mods 1): while it is on, the time of every function the callbacks and the time events
+-- call, by the Mod Organizer 2 mod its script comes from (mod_of_script), sent to the overlay once a second: average
+-- per frame, the slowest frame, calls per frame. A nested callback's time counts for its own functions only; time
+-- events made while it is on are timed for the function they run (not the time event script's update)
+-----------------------------------------------------------
+local mc = nil
+local mc_mods = {} -- script -> the name shown
+local mc_wrapped = {} -- module -> its CreateTimeEvent before
+
+local function mc_script(f)
+	local s = mc.scripts[f]
+	if not s then
+		local info = debug and debug.getinfo and debug.getinfo(f, "S")
+		local src = info and tostring(info.short_src) or "?"
+		s = string.match(src, "([^\\/]+)%.script") or src
+		mc.scripts[f] = s
+	end
+	return s
+end
+
+-- The engine's microsecond clock, a plain C function (cheap: it runs twice per callback function)
+local mc_clock = profile_clock_us or function() return time_global_async() * 1000 end
+
+-- The clock goes to the script running (nil: the dispatch); returns the one before
+local function mc_switch(owner)
+	local t = mc_clock()
+	local prev = mc.owner
+	if prev then
+		mc.frame[prev] = (mc.frame[prev] or 0) + (t - mc.last)
+	end
+	mc.last = t
+	mc.owner = owner
+	return prev
+end
+
+local function mc_enter(f)
+	local s = mc_script(f)
+	mc.calls[s] = (mc.calls[s] or 0) + 1
+	return mc_switch(s)
+end
+
+local function mc_leave(prev, ...)
+	if mc then
+		mc_switch(prev)
+	end
+	return ...
+end
+
+local function mc_wrap_time_events(module)
+	if not (module and module.CreateTimeEvent) or mc_wrapped[module] then
+		return
+	end
+	local create = module.CreateTimeEvent
+	mc_wrapped[module] = create
+	module.CreateTimeEvent = function(ev_id, act_id, timer, f, ...)
+		if not (mc and type(f) == "function") then
+			return create(ev_id, act_id, timer, f, ...)
+		end
+		local function timed(...)
+			if not mc then
+				return f(...)
+			end
+			return mc_leave(mc_enter(f), f(...))
+		end
+		mc.scripts[timed] = mc_script(f)
+		return create(ev_id, act_id, timer, timed, ...)
+	end
+end
+
+local function mc_name(script)
+	local name = mc_mods[script]
+	if not name then
+		name = mod_of_script and mod_of_script(script) or ""
+		if name == "" then
+			name = script .. ".script"
+		end
+		mc_mods[script] = name
+	end
+	return name
+end
+
+local function mc_publish()
+	local frames = math.max(1, mc.frames)
+	local list, total = {}, 0
+	for name, us in pairs(mc.sum) do
+		list[#list + 1] = { name = name, us = us }
+		total = total + us
+	end
+	table.sort(list, function(a, b) return a.us > b.us end)
+	local lines = {}
+	for i = 1, math.min(#list, 12) do
+		local e = list[i]
+		lines[i] = string.format("%s\t%.3f\t%.3f\t%.1f", e.name, e.us / 1000 / frames, (mc.peak[e.name] or 0) / 1000,
+			(mc.mod_calls[e.name] or 0) / frames)
+	end
+	perf_mod_cost(table.concat(lines, "\n"), total / 1000 / frames, frames)
+	mc.sum, mc.peak, mc.mod_calls, mc.frames = {}, {}, {}, 0
+end
+
+-- Once a frame (actor_on_update): on or off as the overlay is, the frame's times added up by mod
+local function mc_frame()
+	local on = get_console():get_integer("perf_overlay_mods") ~= 0
+	if on and not mc then
+		mc = { last = mc_clock(), owner = nil, scripts = {}, calls = {}, frame = {}, sum = {}, peak = {},
+			mod_calls = {}, frames = 0, publish_at = time_global_async() + 1000 }
+		mc_wrap_time_events(_G)
+		mc_wrap_time_events(demonized_time_events)
+	elseif not on and mc then
+		perf_mod_cost("", 0, 0)
+		mc = nil
+	end
+	if not mc then
+		return
+	end
+	mc_switch(nil)
+	local by_mod = {}
+	for script, us in pairs(mc.frame) do
+		if us > 0 then
+			local name = mc_name(script)
+			by_mod[name] = (by_mod[name] or 0) + us
+			mc.frame[script] = 0
+		end
+	end
+	for script, n in pairs(mc.calls) do
+		local name = mc_name(script)
+		mc.mod_calls[name] = (mc.mod_calls[name] or 0) + n
+	end
+	mc.calls = {}
+	for name, us in pairs(by_mod) do
+		mc.sum[name] = (mc.sum[name] or 0) + us
+		if us > (mc.peak[name] or 0) then
+			mc.peak[name] = us
+		end
+	end
+	mc.frames = mc.frames + 1
+	local now = time_global_async()
+	if now >= mc.publish_at then
+		mc.publish_at = now + 1000
+		mc_publish()
+	end
+end
+
+local function make_callback_measured(name, ...)
+	local list = ordered_callbacks(name)
+	for i = 1, #list do
+		local func_or_userdata = list[i]
+		local f = func_or_userdata
+		if (type(func_or_userdata) ~= "function") then
+			f = func_or_userdata[name]
+		end
+		if f then
+			local prev = mc_enter(f)
+			if (f == func_or_userdata) then
+				f(...)
+			else
+				f(func_or_userdata, ...)
+			end
+			if mc then
+				mc_switch(prev)
+			end
+		end
+	end
+end
+
 function make_callback(name,...)
+	if (sample_first_update and name == "actor_on_first_update") then
+		sample_first_update = nil
+		local sampler = sampler_start()
+		make_callback(name, ...)
+		sampler_report(sampler, "actor_on_first_update profile")
+		return
+	end
+	if (name == "actor_on_update") then
+		mc_frame()
+	end
+	if (prof and intercepts[name]) then
+		return make_callback_profiled(name, ...)
+	end
+	if (mc and intercepts[name]) then
+		return make_callback_measured(name, ...)
+	end
 	if (intercepts[name]) then
-		for func_or_userdata, v in spairs(intercepts[name], sort_func_values_ascend) do 
+		-- The list, not the table: a function set or unset meanwhile doesn't change this call's list (as spairs)
+		local list = ordered_callbacks(name)
+		for i = 1, #list do
+			local func_or_userdata = list[i]
 			if (type(func_or_userdata) == "function") then 
 				func_or_userdata(...)
 			elseif (func_or_userdata[name]) then
@@ -316,22 +663,66 @@ function on_game_start()
 	local f	= getFS()
 	local flist = f:file_list_open_ex("$game_scripts$",bit_or(FS.FS_ListFiles,FS.FS_RootOnly),"*.script")
 	local f_cnt = flist:Size()
+	-- Load time on every level load (it runs all scripts again): loading them, then each one's on_game_start
+	local load_timer = profile_timer()
+	load_timer:start()
+	-- With the file appdata\lua_load_profile present: where loading the scripts spends its time, by source line
+	-- and function (sampled every 1000 Lua instructions, the time since the last sample counted for the current place)
+	local sampler = nil
+	-- Read from disk: the file list of getFS() is from the game's start
+	local marker = io.open(f:update_path("$app_data_root$", "lua_load_profile"), "r")
+	if marker then marker:close() end
+	-- appdata\lua_callback_profile: the callbacks of this load and its first frames (lua_profile_load)
+	local cb_marker = io.open(f:update_path("$app_data_root$", "lua_callback_profile"), "r")
+	if cb_marker then
+		cb_marker:close()
+		lua_profile_load(120)
+		-- and actor_on_first_update by source line
+		sample_first_update = debug and debug.sethook and true
+	end
+	if (marker and debug and debug.sethook) then
+		sampler = sampler_start()
+	end
 	for	it=0, f_cnt-1 do
 		local file = flist:GetAt(it)
 		local file_name = file:NameShort()
 		--printf("%s size=%s",file_name,file:Size())
 		if (file:Size() > 0 and ignore[file_name] ~= true) then
 			file_name = file_name:sub(0,file_name:len()-7)
-			if (_G[file_name] and _G[file_name].on_game_start) then
+			local script = _G[file_name]
+			-- That ran _g.script again (as the namespace _g): its ini readers through the engine from here (_g_patches)
+			if (file_name == "_g" and native_g_ini_readers) then
+				native_g_ini_readers()
+			end
+			if (script and script.on_game_start) then
 				size_t = size_t + 1 
 				t[size_t] = file_name -- load all scripts first
 			end
 		end
 	end
+	load_timer:stop()
+	if sampler then
+		sampler_report(sampler, "load profile")
+	end
+	local start_timers = {}
+	local start_total = profile_timer()
+	start_total:start()
 	for i=1,#t do
 		--printf("%s.on_game_start()",t[i])
+		local timer = profile_timer()
+		timer:start()
 		_G[ t[i] ].on_game_start()
+		timer:stop()
+		start_timers[#start_timers + 1] = { name = t[i], us = timer:time() }
 	end
+	start_total:stop()
+	table.sort(start_timers, function(a, b) return a.us > b.us end)
+	local top = {}
+	for i = 1, math.min(8, #start_timers) do
+		top[#top + 1] = string.format("%s %.0f", start_timers[i].name, start_timers[i].us / 1000)
+	end
+	log(string.format("* [axr_main] scripts loaded in %.0f ms, %d on_game_start in %.0f ms, slowest (ms): %s",
+		load_timer:time() / 1000, #t, start_total:time() / 1000, table.concat(top, ", ")))
 end
 
 ------------------

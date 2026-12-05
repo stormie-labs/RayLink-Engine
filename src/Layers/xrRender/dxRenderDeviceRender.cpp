@@ -2,10 +2,17 @@
 #include "dxRenderDeviceRender.h"
 
 #include "ResourceManager.h"
+#ifdef USE_DX11
+#include "../xrRenderPC_R4/r4_perf_overlay.h"
+#include "../xrRenderPC_R4/r4_frame_pacing.h"
+#ifdef USE_DX12
+#include "../xrRenderPC_R4/r4_framegen.h"
+#endif
+#endif
 #include "../../xrCore/gpu_device_lost.h" // RayLink: GetDeviceState logs the first lost-device answer
 
 dxRenderDeviceRender::dxRenderDeviceRender()
-	: Resources(0)
+	: Resources(0), m_device_state_poll_countdown(0), m_device_state_cached(dsOK)
 {
 	;
 }
@@ -61,6 +68,9 @@ void dxRenderDeviceRender::Reset(HWND hWnd, u32& dwWidth, u32& dwHeight, float& 
     _SHOW_REF("*ref -CRenderDevice::ResetTotal: DeviceREF:",HW.pDevice);
 #endif // DEBUG
 
+	// a reset or a resize invalidates the cached device state, poll for real next call
+	m_device_state_poll_countdown = 0;
+
 	Resources->reset_begin();
 	Memory.mem_compact();
 
@@ -88,6 +98,8 @@ void dxRenderDeviceRender::Reset(HWND hWnd, u32& dwWidth, u32& dwHeight, float& 
 
 	fWidth_2 = float(dwWidth / 2);
 	fHeight_2 = float(dwHeight / 2);
+	Device.dwRenderWidth = dwWidth;
+	Device.dwRenderHeight = dwHeight;
 	Resources->reset_end();
 
 #ifdef DEBUG
@@ -186,6 +198,8 @@ void dxRenderDeviceRender::Create(HWND hWnd, u32& dwWidth, u32& dwHeight, float&
 #endif	//	USE_DX10
 	fWidth_2 = float(dwWidth / 2);
 	fHeight_2 = float(dwHeight / 2);
+	Device.dwRenderWidth = dwWidth;
+	Device.dwRenderHeight = dwHeight;
 	Resources = xr_new<CResourceManager>();
 }
 
@@ -251,10 +265,10 @@ void dxRenderDeviceRender::overdrawEnd()
 		u32 c = D3DCOLOR_XRGB(_c, _c, _c);
 
 		FVF::TL pv[4];
-		pv[0].set(float(0), float(Device.dwHeight), c, 0, 0);
+		pv[0].set(float(0), float(Device.dwRenderHeight), c, 0, 0);
 		pv[1].set(float(0), float(0), c, 0, 0);
-		pv[2].set(float(Device.dwWidth), float(Device.dwHeight), c, 0, 0);
-		pv[3].set(float(Device.dwWidth), float(0), c, 0, 0);
+		pv[2].set(float(Device.dwRenderWidth), float(Device.dwRenderHeight), c, 0, 0);
+		pv[3].set(float(Device.dwRenderWidth), float(0), c, 0, 0);
 
 		CHK_DX(HW.pDevice->SetRenderState ( D3DRS_STENCILREF, I ));
 		CHK_DX(HW.pDevice->DrawPrimitiveUP ( D3DPT_TRIANGLESTRIP, 2, pv, sizeof(FVF::TL) ));
@@ -303,8 +317,28 @@ void dxRenderDeviceRender::ResourcesDumpMemoryUsage()
 
 dxRenderDeviceRender::DeviceState dxRenderDeviceRender::GetDeviceState()
 {
+	if (ps_r__device_state_interval > 1 && m_device_state_poll_countdown > 0)
+	{
+		--m_device_state_poll_countdown;
+		return m_device_state_cached;
+	}
+
+	m_device_state_cached = PollDeviceState();
+	m_device_state_poll_countdown = ps_r__device_state_interval > 1 ? ps_r__device_state_interval - 1 : 0;
+	return m_device_state_cached;
+}
+
+dxRenderDeviceRender::DeviceState dxRenderDeviceRender::PollDeviceState()
+{
 	HW.Validate();
-#if defined(USE_DX10) || defined(USE_DX11)
+#if defined(USE_DX12)
+	const HRESULT _hr = HW.pDevice->GetDeviceRemovedReason();
+	if (FAILED(_hr))
+	{
+		HW.pDevice->ReportRemoval("device state");
+		return dsLost;
+	}
+#elif defined(USE_DX10) || defined(USE_DX11)
     HRESULT _hr = HW.m_pSwapChain->Present(0, DXGI_PRESENT_TEST);
 
 	if (FAILED(_hr))
@@ -361,11 +395,42 @@ u32 dxRenderDeviceRender::GetCacheStatPolys()
 	return RCache.stat.polys;
 }
 
+void dxRenderDeviceRender::WaitFrame(bool game_frame)
+{
+#ifdef USE_DX11
+	float wait_ms;
+	{
+		PROF_EVENT("Frame latency wait");
+#ifdef USE_DX12
+		// XeSS frame generation: XeLL's sleep is the only latency control it supports
+		if (framegen::latency_managed())
+		{
+			CTimer timer;
+			timer.Start();
+			framegen::frame_begin();
+			wait_ms = timer.GetElapsed_sec() * 1000.f;
+		}
+		else
+#endif
+		wait_ms = HW.WaitFrameLatency();
+	}
+	frame_pacing::frame_begin(wait_ms, game_frame);
+#endif
+}
+
 void dxRenderDeviceRender::Begin()
 {
 #if !defined(USE_DX10) && !defined(USE_DX11)
 	CHK_DX(HW.pDevice->BeginScene());
 #endif	//	USE_DX10
+
+#ifdef USE_DX11
+	g_PerfOverlay.GpuFrameBegin();
+	frame_pacing::render_begin();
+#endif
+#ifdef USE_DX12
+	framegen::render_begin();
+#endif
 
 	RCache.OnFrameBegin();
 	RCache.set_CullMode(CULL_CW);
@@ -402,6 +467,10 @@ void dxRenderDeviceRender::End()
 
 	if (HW.Caps.SceneMode) overdrawEnd();
 
+#ifdef USE_DX11
+	g_PerfOverlay.GpuFrameEnd();
+#endif
+
 	RCache.OnFrameEnd();
 	Memory.dbg_check();
 
@@ -409,6 +478,18 @@ void dxRenderDeviceRender::End()
 		PROF_EVENT("Async Screenshot");
 		DoAsyncScreenshot();
 	}
+#ifdef USE_DX12
+	{
+		// Console screenshots of this frame: the back buffer is complete now
+		void dx12_take_pending_screenshots();
+		dx12_take_pending_screenshots();
+	}
+#elif defined(USE_DX11)
+	{
+		void dx11_take_pending_screenshots();
+		dx11_take_pending_screenshots();
+	}
+#endif
 
 #if defined(USE_DX10) || defined(USE_DX11)
     UINT present_flags = 0;
@@ -423,13 +504,37 @@ void dxRenderDeviceRender::End()
 	}
 # endif
 
-	if (!Device.m_SecondViewport.IsSVPFrame() && !Device.m_SecondViewport.isCamReady) {
+	if (Device.true_pip_on || (!Device.m_SecondViewport.IsSVPFrame() && !Device.m_SecondViewport.isCamReady)) {
+#ifdef USE_DX11
+		// A frame drawn outside the frame loop (the loading screen draws from the loading steps) takes its wait here
+		HW.WaitFrameLatency();
+		frame_pacing::present_begin();
+		g_PerfOverlay.PresentBegin();
+#endif
+#ifdef USE_DX12
+		// The frame's commands go to the queue, then the swap chain presents
+		framegen::skip_frame();
+		HW.pDevice->SetHdrParams(ps_r4_hdr_paper_white, ps_r4_hdr_peak, ps_r4_hdr_expand, ps_r4_hdr_debug_split,
+			ps_r4_hdr_highlights, ps_r4_hdr_knee, ps_r4_hdr_sky); // HDR output, read at Present
+		HW.pContext->Present(HW.m_pSwapChain, present_interval, present_flags);
+		framegen::after_present();
+#else
 		HW.m_pSwapChain->Present(present_interval, present_flags);
+#endif
+#ifdef USE_DX11
+		g_PerfOverlay.PresentEnd();
+		HW.m_FrameWaitOwed = true;
+		frame_pacing::present_end();
+#endif
 	}
+#ifdef USE_DX12
+	else
+		HW.pContext->EndFrame(); // a frame drawn without presenting (second viewport) still goes to the GPU
+#endif
 #else //!USE_DX10 || USE_DX11
 	CHK_DX(HW.pDevice->EndScene());
 
-	if (!Device.m_SecondViewport.IsSVPFrame() && !Device.m_SecondViewport.isCamReady)
+	if (Device.true_pip_on || (!Device.m_SecondViewport.IsSVPFrame() && !Device.m_SecondViewport.isCamReady))
 		HW.pDevice->Present(NULL, NULL, NULL, NULL);
 #endif //-USE_DX10
 	//HRESULT _hr		= HW.pDevice->Present( NULL, NULL, NULL, NULL );

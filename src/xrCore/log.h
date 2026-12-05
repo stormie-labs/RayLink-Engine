@@ -4,6 +4,7 @@
 #define VPUSH(a)	((a).x), ((a).y), ((a).z)
 
 void 	XRCORE_API		Msg	(const char* format, ...);
+#include "svp_log.h" // pip PipMsg, chain-included so every consumer keeps seeing it
 
 // Old shit
 void 	XRCORE_API		Log			(const char* msg);
@@ -51,6 +52,7 @@ private:
 
 	void InternalOpenLogFile();
 
+	bool InternalPrintRecord(); // false: nothing to print
 	void InternalPrintAllRecords();
 	// Anomaly Coop (TZ R38): a line after the close goes straight to the end of the file (coop::log_close::late_text)
 	void InternalWriteLate(LPCSTR text);

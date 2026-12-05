@@ -112,6 +112,7 @@ inline Need need_of(Msg type)
 	case Msg::PlayerEquip: // periodic refresh and a resend at every join
 	case Msg::PlayerAnim:
 	case Msg::PlayerShot:
+	case Msg::VoiceFrame: // voice from a world that has been replaced is stale
 	case Msg::PlayerGrenade:
 	case Msg::PlayerHit: // a hit of a world that is gone must not hurt the next one
 	case Msg::EntitySnapshot: // unreliable lane

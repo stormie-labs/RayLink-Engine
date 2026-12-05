@@ -8,8 +8,8 @@ void CRenderTarget::phase_gasmask_dudv()
 
 	float d_Z = EPS_S;
 	float d_W = 1.0f;
-	float w = float(Device.dwWidth);
-	float h = float(Device.dwHeight);
+	float w = float(Device.dwRenderWidth);
+	float h = float(Device.dwRenderHeight);
 
 	Fvector2 p0, p1;
 #if defined(USE_DX10) || defined(USE_DX11)	
@@ -23,7 +23,7 @@ void CRenderTarget::phase_gasmask_dudv()
 	//////////////////////////////////////////////////////////////////////////
 	//Set MSAA/NonMSAA rendertarget
 #if defined(USE_DX10) || defined(USE_DX11)
-	ref_rt& dest_rt = RImplementation.o.dx10_msaa ? rt_Generic : rt_Color;
+	ref_rt& dest_rt = overlay_target(); // after an upscaler: output resolution (phase_screen_overlays_upscaled)
 	u_setrt(dest_rt, nullptr, nullptr, nullptr);
 #else
 	u_setrt(rt_Generic_0, nullptr, nullptr, nullptr);
@@ -51,6 +51,10 @@ void CRenderTarget::phase_gasmask_dudv()
 	RCache.Render(D3DPT_TRIANGLELIST, Offset, 0, 4, 0, 2);
 	
 #if defined(USE_DX10) || defined(USE_DX11)
+#ifdef USE_DX11
+	post_result(dest_rt); // ping-pong in the post chain (r4_post_pingpong)
+#else
 	HW.pContext->CopyResource(rt_Generic_0->pTexture->surface_get(), dest_rt->pTexture->surface_get());
+#endif
 #endif
 };

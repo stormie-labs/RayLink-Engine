@@ -71,6 +71,13 @@ private:
 	void check_pathes();
 
 	files_set m_files;
+	// m_files: shared for lookups and listings, exclusive for changes. Worker threads look files up (textures, models
+	// and sounds of a level loading in the background) while the main thread rescans folders (mods list files during
+	// a level load: the scripts folder, configs), which erases and inserts entries: a lookup crashed meanwhile
+	// (CRender::texture_load). Never nested: check_pathes() (a rescan) runs before a lookup takes it
+	xrSRWLock m_files_lock;
+	// Files added to the index (registered or renamed into it): lets callers cache that a file doesn't exist
+	u32 m_files_added = 0;
 	BOOL bNoRecurse;
 
 	xrCriticalSection m_auth_lock;
@@ -82,6 +89,7 @@ private:
 	bool Recurse(LPCSTR path);
 
 	files_it file_find_it(LPCSTR n);
+	files_it file_find_it_locked(LPCSTR n); // m_files_lock held, no rescan
 public:
 	enum
 	{
@@ -99,6 +107,7 @@ public:
 	};
 
 	Flags32 m_Flags;
+	u32 files_added() const { return m_files_added; }
 	u32 dwAllocGranularity;
 	u32 dwOpenCounter;
 
@@ -188,6 +197,9 @@ public:
 	void rescan_path(LPCSTR full_path, BOOL bRecurse);
 	// editor functions
 	void rescan_pathes();
+	// Lists a path's folder on a worker thread now; its next rescan within 10 s takes that listing instead of reading
+	// the folder again (fs_prefetch_scripts: the scripts folder at a level change)
+	void prefetch_listing(LPCSTR path_alias);
 	void lock_rescan();
 	void unlock_rescan();
 };

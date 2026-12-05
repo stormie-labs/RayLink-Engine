@@ -3,6 +3,12 @@
 #include "dx10EventWrapper.h"
 #include "../xrRender/HW.h"
 #include "../../xrEngine/renderdoc_integration.h"
+#ifdef USE_DX11
+#include "../xrRenderPC_R4/r4_gpu_profiler.h"
+#endif
+#include "../xrRender/xrRender_console.h" // r__gpu_markers
+
+#include <stdarg.h>
 
 namespace
 {
@@ -18,7 +24,6 @@ namespace
 
         dx10_perf_markers() : begin(nullptr), end(nullptr), status(nullptr)
         {
-            // RenderDoc hooks d3d9 by module name so the system copy is the right one
             const HMODULE d3d9 = LoadLibraryExW(L"d3d9.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
             if (!d3d9)
                 return;
@@ -55,9 +60,7 @@ namespace
             cached_annotation = annotation;
             cached_frame = Device.dwFrame;
 
-            // RenderDoc leaves the annotation status clear until a capture starts
             const bool listening = renderdoc_api_live() || annotation->GetStatus() != FALSE;
-
             cached_sink = dx10_sink_none;
             if (listening)
                 cached_sink = dx10_perf().hooked() ? dx10_sink_perf : dx10_sink_annotation;
@@ -67,8 +70,15 @@ namespace
     }
 }
 
-dxPixEventWrapper::dxPixEventWrapper(LPCWSTR wszName, u32 color) : annotation(nullptr), perf_event(false)
+dxPixEventWrapper::dxPixEventWrapper(LPCWSTR wszName, u32 color)
+    : annotation(nullptr), perf_event(false), gpu_event(false)
 {
+#ifdef USE_DX11
+    gpu_profiler::event_begin(wszName);
+    gpu_event = true;
+#endif
+
+#if !defined(USE_DX12)
     ID3DUserDefinedAnnotation* const listener = HW.pAnnotation;
     if (!listener)
         return;
@@ -85,10 +95,15 @@ dxPixEventWrapper::dxPixEventWrapper(LPCWSTR wszName, u32 color) : annotation(nu
 
     if (listener->BeginEvent(wszName) >= 0)
         annotation = listener;
+#endif
 }
 
 dxPixEventWrapper::~dxPixEventWrapper()
 {
+#ifdef USE_DX11
+    if (gpu_event)
+        gpu_profiler::event_end();
+#endif
     if (perf_event)
         dx10_perf().end();
     else if (annotation)
@@ -109,8 +124,33 @@ void dx10_annotate_frame()
     if (!renderdoc_api_live())
         return;
 
-    const Fvector4 shader_params[] = {ps_dev_param_1, ps_dev_param_2, ps_dev_param_3, ps_dev_param_4,
-        ps_dev_param_5, ps_dev_param_6, ps_dev_param_7, ps_dev_param_8};
-
+    const Fvector4 shader_params[] = { ps_dev_param_1, ps_dev_param_2, ps_dev_param_3, ps_dev_param_4,
+        ps_dev_param_5, ps_dev_param_6, ps_dev_param_7, ps_dev_param_8 };
     renderdoc_annotate_frame(shader_params, u32(std::size(shader_params)));
 }
+
+// per-batch marker, skipped when r__gpu_markers is off
+dxPixEventScope::dxPixEventScope(const char* fmt, ...) : active(false)
+{
+    if (!r__gpu_markers || !HW.pAnnotation)
+        return;
+
+    char nbuf[256];
+    va_list ap;
+    va_start(ap, fmt);
+    _vsnprintf_s(nbuf, sizeof(nbuf), _TRUNCATE, fmt, ap);
+    va_end(ap);
+
+    wchar_t wbuf[256];
+    ::MultiByteToWideChar(CP_ACP, 0, nbuf, -1, wbuf, (int)(sizeof(wbuf) / sizeof(wbuf[0])));
+
+    HW.pAnnotation->BeginEvent(wbuf);
+    active = true;
+}
+
+dxPixEventScope::~dxPixEventScope()
+{
+    if (active)
+        HW.pAnnotation->EndEvent();
+}
+

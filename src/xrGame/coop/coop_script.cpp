@@ -10,6 +10,7 @@
 #include "coop_story.h"
 #include "coop_survival.h"
 #include "coop_players.h" // players::avatar_safemode (coop_equip.cpp)
+#include "coop_voice.h"
 #include "coop_instrument.h"
 #include "coop_dialog.h" // dialog::host_talk_holder
 #include "coop_requests.h" // requests::lua_explode_as, lua_lease_ids, lua_lease_waiting
@@ -650,6 +651,47 @@ int l_self_id()
 
 // A number 0 .. 0xffffffff, fractions kept (each caller checks its own range and wholeness).
 bool arg_id(lua_State* L, int idx, lua_Number& out) { return lua_api::arg_number_in(L, idx, 0.0, double(0xffffffffu), out); }
+
+int l_voice_speaking(lua_State* L)
+{
+	lua_Number id = 0;
+	if (!arg_id(L, 1, id) || id > 0xffff)
+	{
+		lua_pushboolean(L, false);
+		return 1;
+	}
+	lua_pushboolean(L, voice::is_speaking(u16(id)));
+	return 1;
+}
+
+int l_voice_self_speaking(lua_State* L)
+{
+	lua_pushboolean(L, voice::is_local_speaking());
+	return 1;
+}
+
+int l_voice_devices(lua_State* L)
+{
+	const bool input = lua_toboolean(L, 1) != 0;
+	const u32 count = input ? voice::input_device_count() : voice::output_device_count();
+	lua_createtable(L, int(count) + 1, 0);
+	lua_createtable(L, 0, 2);
+	lua_pushnumber(L, -1); lua_setfield(L, -2, "id");
+	lua_pushstring(L, "Windows default"); lua_setfield(L, -2, "name");
+	lua_rawseti(L, -2, 1);
+	int table_index = 1;
+	for (u32 i = 0; i < count; ++i)
+	{
+		char name[256]{};
+		const bool ok = input ? voice::input_device_name(i, name, sizeof(name)) : voice::output_device_name(i, name, sizeof(name));
+		if (!ok) continue;
+		lua_createtable(L, 0, 2);
+		lua_pushnumber(L, i); lua_setfield(L, -2, "id");
+		lua_pushstring(L, name); lua_setfield(L, -2, "name");
+		lua_rawseti(L, -2, ++table_index);
+	}
+	return 1;
+}
 
 // Whether the host's seat is a player (xrCoop/coop_roster.h). A host knows its own (a dedicated host's is not), a client from peer 0's
 // row (Welcome flags HostSeatPlays); a session with no row 0 (a map server's) counts as an ordinary host. The rule of
@@ -2020,6 +2062,9 @@ void register_raw(lua_State* L)
 {
 	g_mode_stamp.bump(); // a new Lua state: a level starts or is loaded
 	static const luaL_Reg fns[] = {
+		{"voice_speaking", &l_voice_speaking},
+		{"voice_self_speaking", &l_voice_self_speaking},
+		{"voice_devices", &l_voice_devices},
 		{"players", &l_players},
 		{"server_link", &l_server_link},
 		{"has_host_rights", &l_has_host_rights},

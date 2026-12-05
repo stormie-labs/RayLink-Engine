@@ -12,6 +12,10 @@
 #include "../xrEngine/feel_touch.h"
 #include "game_graph_space.h"
 
+// The travel request of a level changer (M_CHANGE_LEVEL); with fade_transitions after the screen faded to black
+void send_change_level(GameGraph::_GRAPH_ID game_vertex_id, u32 level_vertex_id, const Fvector& position,
+                       const Fvector& angles);
+
 class CLevelChanger : public CGameObject, public Feel::Touch
 {
 private:
@@ -43,6 +47,8 @@ public:
 	virtual bool IsVisibleForZones() { return false; }
 	void EnableLevelChanger(bool b) { m_b_enabled = b; }
 	bool IsLevelChangerEnabled() const { return m_b_enabled; }
+	// The level it leads to (its folder name), nullptr when the game graph doesn't know it
+	LPCSTR target_level() const;
 	void SetLEvelChangerInvitationStr(LPCSTR str) { m_invite_str = str; }
 	//serialization
 	virtual BOOL net_SaveRelevant();

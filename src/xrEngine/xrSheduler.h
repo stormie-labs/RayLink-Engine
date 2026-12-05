@@ -2,6 +2,9 @@
 
 #include "ISheduled.h"
 
+// Called around each scheduled object's update (its name, then nullptr): stat_lua_sample's "scheduled objects"
+ENGINE_API extern void (*g_sheduled_update_hook)(LPCSTR name);
+
 class ENGINE_API CSheduler
 {
 private:
@@ -51,6 +54,7 @@ private:
 	void internal_Register(ISheduled* A, BOOL RT = FALSE);
 	bool internal_Unregister(ISheduled* A, BOOL RT, bool warn_on_not_found = true);
 	void internal_Registration();
+	void internal_Registration_timed();
 public:
 	u64 cycles_start;
 	u64 cycles_limit;

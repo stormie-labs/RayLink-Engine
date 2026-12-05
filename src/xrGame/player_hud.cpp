@@ -13,6 +13,7 @@
 #include "../xrEngine/CameraBase.h"
 #include "coop/coop_hud_motion.h" // coop: an item model that does not fit its section keeps the item usable
 #include "xrCoop/coop_mode.h" // coop: a process whose actor is nobody shows no first-person item
+#include "../Layers/xrRender/svp_console.h"
 
 extern int g_nearwall;
 
@@ -637,6 +638,30 @@ player_hud_motion* attachable_hud_item::find_motion(const shared_str& anm_name)
 	return anm;
 }
 
+// The cycles of a motion playing on a model at another speed
+static void set_cycle_speed(IKinematicsAnimated* ka, const MotionID& mid, float speed)
+{
+	if (!ka || !mid.valid())
+		return;
+	for (u16 part = 0, parts = ka->partitions().count(); part < parts; ++part)
+		for (u32 i = 0, n = ka->LL_PartBlendsCount(part); i < n; ++i)
+		{
+			CBlend* B = ka->LL_PartBlend(part, i);
+			if (B && B->motionID == mid && B->blend_state() != CBlend::eFalloff)
+				B->speed = speed;
+		}
+}
+
+void attachable_hud_item::update_moving_speed(float rate)
+{
+	if (m_moving_speed <= 0.f)
+		return;
+	const float speed = m_moving_speed * rate;
+	set_cycle_speed(m_parent->m_model, m_moving_mid, speed);
+	set_cycle_speed(m_parent->m_model_2, m_moving_mid, speed);
+	set_cycle_speed(m_model ? m_model->dcast_PKinematicsAnimated() : nullptr, m_moving_mid2, speed);
+}
+
 u32 attachable_hud_item::anim_play(const shared_str& anm_name_b, BOOL bMixIn, const CMotionDef*& md, u8& rnd_idx,
 	float speed, bool bMixIn2)
 {
@@ -653,9 +678,17 @@ u32 attachable_hud_item::anim_play(const shared_str& anm_name_b, BOOL bMixIn, co
 		ret = g_player_hud->anim_play(m_attach_place_idx, M.mid, bMixIn, md, speed);
 	}
 
+	m_moving_speed = strstr(anm_name_b.c_str(), "idle_moving") ? speed : 0.f;
+	m_moving_mid = M.mid;
+	m_moving_mid2 = MotionID();
+
 	if (m_model->dcast_PKinematicsAnimated())
 	{
 		IKinematicsAnimated* ka = m_model->dcast_PKinematicsAnimated();
+
+		// a model whose motion bind failed stands down, the exit prompt owns the session
+		if (0 == ka->LL_MotionsSlotCount())
+			return ret;
 
 		shared_str item_anm_name;
 		if (anm->m_base_name != anm->m_additional_name)
@@ -684,6 +717,7 @@ u32 attachable_hud_item::anim_play(const shared_str& anm_name_b, BOOL bMixIn, co
 		u16 pc = ka->partitions().count();
 		for (u16 pid = 0; M2.valid() && pid < pc; ++pid) // coop: no item motion starts when none fits
 			CBlend* B = ka->PlayCycle(pid, M2, (!!bMixIn && bMixIn2), 0, 0, 0, speed);
+		m_moving_mid2 = M2;
 
 		m_model->CalculateBones_Invalidate();
 	}
@@ -983,25 +1017,38 @@ void player_hud::render_hud(IDSGraphManager* DM)
 
 	if (!b_r0 && !b_r1) return;
 
+	const auto previous_role = DM->get_HUD_Role();
+	DM->set_HUD_Role(IDSGraphManager::hud_hands);
 	DM->add_Dynamic(m_model->dcast_RenderVisual(), &m_transform);
 	DM->add_Dynamic(m_model_2->dcast_RenderVisual(), &m_transform_2);
 
 	if (m_attached_items[0])
+	{
+		DM->set_HUD_Role(IDSGraphManager::hud_primary_item);
 		m_attached_items[0]->render(DM);
+	}
 
 	if (m_attached_items[1])
+	{
+		DM->set_HUD_Role(IDSGraphManager::hud_offhand_item);
 		m_attached_items[1]->render(DM);
+	}
 
 	if (m_attached_items[SCOPE_ATTACH_IDX])
+	{
+		DM->set_HUD_Role(IDSGraphManager::hud_optic);
 		m_attached_items[SCOPE_ATTACH_IDX]->render(DM);
+	}
 
 	if (script_anim_item_model)
 	{
+		DM->set_HUD_Role(IDSGraphManager::hud_prop);
 		DM->add_Dynamic(script_anim_item_model->dcast_RenderVisual(), &m_item_pos);
 	}
 
 	if (g_actor->GetAttachments()->size())
 	{
+		DM->set_HUD_Role(IDSGraphManager::hud_prop);
 		for (auto& pair : *g_actor->GetAttachments())
 		{
 			script_attachment* att = pair.second;
@@ -1018,6 +1065,7 @@ void player_hud::render_hud(IDSGraphManager* DM)
 			}
 		}
 	}
+	DM->set_HUD_Role(previous_role);
 }
 
 #include "../xrEngine/motion.h"
@@ -1297,6 +1345,12 @@ void player_hud::update(const Fmatrix& cam_trans)
 	need_blend[0] = ((script_anim_part == 0 || script_anim_part == 2) || (m_attached_items[0] && m_attached_items[0]->m_parent_hud_item->NeedBlendAnm()));
 	need_blend[1] = ((script_anim_part == 1 || script_anim_part == 2) || (m_attached_items[1] && m_attached_items[1]->m_parent_hud_item->NeedBlendAnm()));
 
+	// Gamepad: the walk's and run's layers and animations at the pace of the stick's speed (1 with keys)
+	const float move_rate = Actor() ? Actor()->PadMoveAnimRate() : 1.f;
+	for (u8 i = 0; i < 2; ++i)
+		if (m_attached_items[i])
+			m_attached_items[i]->update_moving_speed(move_rate);
+
 	for (movement_layer* anm : m_movement_layers)
 	{
 		if (!anm || !anm->anm || (!anm->active && anm->blend_amount[0] == 0.f && anm->blend_amount[1] == 0.f))
@@ -1339,7 +1393,9 @@ void player_hud::update(const Fmatrix& cam_trans)
 			continue;
 		}
 
-		anm->anm->Update(Device.fTimeDelta);
+		const bool moving = anm != m_movement_layers[eIdle] && anm != m_movement_layers[eAimIdle] &&
+			anm != m_movement_layers[eSprint];
+		anm->anm->Update(Device.fTimeDelta * (moving ? move_rate : 1.f));
 
 		if (anm->blend_amount[0] == anm->blend_amount[1])
 		{
@@ -1365,6 +1421,85 @@ void player_hud::update(const Fmatrix& cam_trans)
 
 	if (m_attached_items[SCOPE_ATTACH_IDX])
 		m_attached_items[SCOPE_ATTACH_IDX]->update(true);
+
+	if (scope_svp_enabled >= 2 && ps_r__svp_cop_diag >= 2 && Device.true_pip_on
+		&& Device.m_SecondViewport.IsSVPActive()
+		&& m_attached_items[0] && m_attached_items[SCOPE_ATTACH_IDX])
+	{
+		auto* primary = m_attached_items[0];
+		auto* optic = m_attached_items[SCOPE_ATTACH_IDX];
+		Fmatrix primary_inverse;
+		primary_inverse.invert(primary->m_item_transform);
+		Fmatrix relative;
+		relative.mul_43(primary_inverse, optic->m_item_transform);
+		Fvector relative_i = relative.i;
+		Fvector relative_j = relative.j;
+		Fvector relative_k = relative.k;
+		relative_i.normalize_safe();
+		relative_j.normalize_safe();
+		relative_k.normalize_safe();
+
+		static const attachable_hud_item* s_primary = nullptr;
+		static const attachable_hud_item* s_optic = nullptr;
+		static u32 s_session = 0;
+		static u32 s_log_ms = 0;
+		static Fvector s_relative_c = {};
+		static Fvector s_relative_i = {};
+		static Fvector s_relative_j = {};
+		static Fvector s_relative_k = {};
+		static Fvector s_primary_c = {};
+		static Fvector s_optic_c = {};
+		static bool s_valid = false;
+
+		const u32 session = Device.m_SecondViewport.GetSVPSession();
+		const bool same = s_valid && s_primary == primary && s_optic == optic
+			&& s_session == session;
+		const bool linked = same && Device.dwTimeGlobal - s_log_ms <= 500;
+		if (!linked || Device.dwTimeGlobal - s_log_ms > 250)
+		{
+			Fvector relative_delta = {};
+			Fvector primary_delta = {};
+			Fvector optic_delta = {};
+			float angle_delta = 0.f;
+			if (linked)
+			{
+				relative_delta.sub(relative.c, s_relative_c);
+				primary_delta.sub(primary->m_item_transform.c, s_primary_c);
+				optic_delta.sub(optic->m_item_transform.c, s_optic_c);
+				const float trace = relative_i.dotproduct(s_relative_i)
+					+ relative_j.dotproduct(s_relative_j)
+					+ relative_k.dotproduct(s_relative_k);
+				angle_delta = rad2deg(acosf(std::clamp((trace - 1.f) * 0.5f, -1.f, 1.f)));
+			}
+			const LPCSTR weapon_section = wep ? wep->cNameSect().c_str() : "?";
+			const float nearwall_factor = wep ? wep->m_nearwall_factor : 0.f;
+			PipMsg("[SVP-ASSEMBLY] seed=%d dt_ms=%u relC=(%.5f,%.5f,%.5f) dRelC=(%.5f,%.5f,%.5f) relK=(%.5f,%.5f,%.5f) dAngleDeg=%.5f primaryC=(%.5f,%.5f,%.5f) dPrimary=(%.5f,%.5f,%.5f) opticC=(%.5f,%.5f,%.5f) dOptic=(%.5f,%.5f,%.5f) nearwall=%d factor=%.4f weapon=%s primaryHud=%s opticHud=%s primary=%p optic=%p session=%u frame=%u",
+				linked ? 0 : 1, linked ? Device.dwTimeGlobal - s_log_ms : 0,
+				relative.c.x, relative.c.y, relative.c.z,
+				relative_delta.x, relative_delta.y, relative_delta.z,
+				relative_k.x, relative_k.y, relative_k.z, angle_delta,
+				primary->m_item_transform.c.x, primary->m_item_transform.c.y,
+				primary->m_item_transform.c.z,
+				primary_delta.x, primary_delta.y, primary_delta.z,
+				optic->m_item_transform.c.x, optic->m_item_transform.c.y,
+				optic->m_item_transform.c.z,
+				optic_delta.x, optic_delta.y, optic_delta.z,
+				g_nearwall, nearwall_factor, weapon_section,
+				primary->m_sect_name.c_str(), optic->m_sect_name.c_str(),
+				(void*)primary, (void*)optic, session, Device.dwFrame);
+			s_primary = primary;
+			s_optic = optic;
+			s_session = session;
+			s_log_ms = Device.dwTimeGlobal;
+			s_relative_c = relative.c;
+			s_relative_i = relative_i;
+			s_relative_j = relative_j;
+			s_relative_k = relative_k;
+			s_primary_c = primary->m_item_transform.c;
+			s_optic_c = optic->m_item_transform.c;
+			s_valid = true;
+		}
+	}
 
 	if (script_anim_item_attached && script_anim_item_model)
 		update_script_item();
@@ -1673,7 +1808,8 @@ u32 player_hud::script_anim_play(u8 hand, LPCSTR section, LPCSTR anm_name, bool 
 
 	const motion_descr& M = phm->m_animations[Random.randI(phm->m_animations.size())];
 
-	if (script_anim_item_model)
+	// a bind failed item model has no slots and stands down
+	if (script_anim_item_model && 0 != script_anim_item_model->LL_MotionsSlotCount())
 	{
 		shared_str item_anm_name;
 		if (phm->m_base_name != phm->m_additional_name)

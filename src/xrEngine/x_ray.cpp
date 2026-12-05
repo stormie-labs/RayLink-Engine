@@ -7,6 +7,7 @@
 //-----------------------------------------------------------------------------
 #include "stdafx.h"
 #include "igame_level.h"
+#include "../xrCore/crash_report.h"
 #include "igame_persistent.h"
 
 #include "dedicated_server_only.h"
@@ -16,6 +17,7 @@
 #include "xr_input.h"
 #include "xr_ioconsole.h"
 #include "x_ray.h"
+#include "remote_console.h"
 #include "std_classes.h"
 #include "GameFont.h"
 #include "resource.h"
@@ -326,6 +328,9 @@ void execUserScript()
 {
 	Console->Execute("default_controls");
 	Console->ExecuteScript(Console->ConfigFile);
+	// re-apply -gpu_markers / -shader_debug after user.ltx so a saved cvar value can't override them
+	if (strstr(Core.Params, "-gpu_markers")) Console->Execute("r__gpu_markers 1");
+	if (strstr(Core.Params, "-shader_debug")) Console->Execute("r__shader_debug 1");
 	Console->Execute("dump_cvar");
 }
 
@@ -981,11 +986,54 @@ ENGINE_API bool g_coop_dedicated = false; // Anomaly Coop: IGame_Persistent.h
 
 #endif // DEDICATED_SERVER
 
+// appdata\stat_startup (a file next to bin): log lines timed from the start and the CPU passes from the file system's
+// start to the main menu as totals (xrCore.cpp)
+static bool g_stat_startup = false;
+extern BOOL logTimestampsStartup;
+
+static void stat_startup_begin()
+{
+	string_path path;
+	GetModuleFileName(NULL, path, sizeof(path));
+	if (char* slash = strrchr(path, '\\'))
+		*slash = 0;
+	xr_strcat(path, "\\..\\appdata\\stat_startup");
+	g_stat_startup = GetFileAttributes(path) != INVALID_FILE_ATTRIBUTES;
+	logTimestampsStartup = g_stat_startup;
+}
+
+static void stat_startup_core_ready()
+{
+	if (!g_stat_startup)
+		return;
+	FILETIME created, exited, kernel, user, now;
+	GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user);
+	GetSystemTimeAsFileTime(&now);
+	const u64 since = ((u64(now.dwHighDateTime) << 32 | now.dwLowDateTime) -
+		(u64(created.dwHighDateTime) << 32 | created.dwLowDateTime)) / 10000;
+	Msg("* [stat_startup] core ready %llu ms after the process started", since);
+}
+
+// Main thread, every frame until the main menu shows
+static void stat_startup_frame()
+{
+	if (!g_stat_startup || !g_pGamePersistent || !g_pGamePersistent->m_pMainMenu ||
+		!g_pGamePersistent->m_pMainMenu->IsActive())
+		return;
+	g_stat_startup = false;
+	Msg("* [stat_startup] main menu");
+#if XRCORE_PROFILER == PROFILER_NONE
+	if (xr_prof::total_capture_active())
+		xr_prof::stop_capture();
+#endif
+	logTimestampsStartup = FALSE;
+}
 int APIENTRY WinMain_impl(HINSTANCE hInstance,
                           HINSTANCE hPrevInstance,
                           char* lpCmdLine,
                           int nCmdShow)
 {
+	stat_startup_begin();
 #ifdef DEDICATED_SERVER
     Debug._initialize(true);
 #else // DEDICATED_SERVER
@@ -1096,12 +1144,14 @@ int APIENTRY WinMain_impl(HINSTANCE hInstance,
 #else
 			HWND_NOTOPMOST,
 #endif // NDEBUG
-			x,
-			y,
-			splashW,
-			splashH,
-			SWP_SHOWWINDOW
-		);
+		x,
+		y,
+		splashW,
+		splashH,
+		SWP_SHOWWINDOW
+	);
+	// Rounded corners (radius 12 px); the window owns the region afterwards
+	SetWindowRgn(logoWindow, CreateRoundRectRgn(0, 0, splashW + 1, splashH + 1, 24, 24), TRUE);
 
 		UpdateWindow(logoWindow);
 	}
@@ -1126,14 +1176,15 @@ int APIENTRY WinMain_impl(HINSTANCE hInstance,
 
 	compute_build_id();
 	Core._initialize("xray", coop_process_log_callback(), TRUE, fsgame[0] ? fsgame : NULL);
+	stat_startup_core_ready();
 	renderdoc_initialize();
 	coop_process_configure_sound(); // coop: a server's process plays nothing
 	if (!g_dedicated_server)
 		coop_steam_overlay_start(); // coop: before the first D3D device, so the overlay hooks it
 
 	InitSettings();
-	// RayLink: "RayLink Engine b28 - S.T.A.L.K.E.R. Anomaly 1.5.3 (based on X-Ray Monolith v1.5.3)"
-	Msg("%s - %s (based on %s)", RAYLINK_ENGINE_VERSION, RAYLINK_GAME_NAME, XRAY_MONOLITH_VERSION);
+	Msg(XRAY_MONOLITH_VERSION);
+	remote_console::start_watchdog();
 
 	{
 		FS_FileSet fset;
@@ -1303,6 +1354,19 @@ int APIENTRY WinMain(HINSTANCE hInstance,
 {
   // Initialize LuaJIT low-memory pool FIRST, before any DLLs load and fragment
 	// the lower 2GB address space.
+	// Build step: the function names for crash reports from the PDB, then out (crash_report.h)
+	if (LPCSTR dump = strstr(lpCmdLine, "-dump_symbols "))
+	{
+		string_path out;
+		xr_strcpy(out, dump + 14);
+		LPSTR path = out;
+		if (*path == '"')
+			++path;
+		if (LPSTR quote = strchr(path, '"'))
+			*quote = 0;
+		return crash_report::dump_symbols(path) ? 0 : 1;
+	}
+
 	XR_EARLY_INIT();
   
 	// Enable per-monitor DPI awareness so GetMonitorInfo returns real pixel sizes.
@@ -1382,8 +1446,109 @@ void _InitializeFont(CGameFont*& F, LPCSTR section, u32 flags)
 		F->SetInterval(pSettings->r_fvector2(section, "interval"));
 }
 
+// The thread that created the application (the main thread): the only one that draws the loading screen
+static DWORD s_app_thread = 0;
+
+ENGINE_API int g_fade_transitions = 1;
+ENGINE_API CScreenFade g_screen_fade;
+extern ENGINE_API BOOL g_appLoaded;
+
+float CScreenFade::elapsed_ms() const
+{
+	return float(CPU::QPC() - m_start) * 1000.f / float(CPU::qpc_freq);
+}
+
+void CScreenFade::fade_out(u32 ms, std::function<void()> on_black)
+{
+	m_state = sOut;
+	m_start = CPU::QPC();
+	m_ms = ms;
+	m_on_black = std::move(on_black);
+	m_black_reached = false;
+}
+
+void CScreenFade::hold_for_load()
+{
+	m_state = sLoad;
+	m_on_black = nullptr;
+	m_load_started = false;
+	m_precache_seen = false;
+}
+
+void CScreenFade::cancel()
+{
+	m_state = sNone;
+	m_on_black = nullptr;
+	m_black_reached = false;
+}
+
+void CScreenFade::OnFrame()
+{
+	if (!m_black_reached)
+		return;
+	m_black_reached = false;
+	// Moved out first: it may start the load (hold_for_load)
+	std::function<void()> f = std::move(m_on_black);
+	m_on_black = nullptr;
+	if (f)
+		f();
+}
+
+void CScreenFade::OnRender()
+{
+	float alpha = 0.f;
+	switch (m_state)
+	{
+	case sNone:
+		return;
+	case sOut:
+		alpha = elapsed_ms() / float(m_ms);
+		if (alpha >= 1.f)
+		{
+			alpha = 1.f;
+			m_state = sBlack;
+			m_start = CPU::QPC();
+			m_black_reached = true;
+		}
+		break;
+	case sBlack:
+		alpha = 1.f;
+		// The travel request didn't start a load (refused): back to the game
+		if (elapsed_ms() > 5000.f)
+		{
+			m_state = sIn;
+			m_start = CPU::QPC();
+			m_ms = 500;
+		}
+		break;
+	case sLoad:
+		alpha = 1.f;
+		if (m_load_started && Device.dwPrecacheFrame)
+			m_precache_seen = true;
+		// The new level's load and its precache frames are over (the loading screen, black, is gone with them): it
+		// fades in
+		if (m_precache_seen && g_appLoaded && !Device.dwPrecacheFrame && !load_screen_renderer.b_registered)
+		{
+			m_state = sIn;
+			m_start = CPU::QPC();
+			m_ms = 1200;
+		}
+		break;
+	case sIn:
+		alpha = 1.f - elapsed_ms() / float(m_ms);
+		if (alpha <= 0.f)
+		{
+			m_state = sNone;
+			return;
+		}
+		break;
+	}
+	pApp->m_pRender->draw_screen_fade(alpha);
+}
+
 CApplication::CApplication()
 {
+	s_app_thread = GetCurrentThreadId();
 	ll_dwReference = 0;
 
 	max_load_stage = 0;
@@ -1405,6 +1570,9 @@ CApplication::CApplication()
 
 	// Register us
 	Device.seqFrame.Add(this, REG_PRIORITY_HIGH + 1000);
+	// Over the game and its HUD, under the cursor (2) and the console (1)
+	Device.seqRender.Add(&g_screen_fade, 3);
+	Device.seqFrame.Add(&g_screen_fade, REG_PRIORITY_LOW);
 
 	if (psDeviceFlags.test(mtSound)) Device.seqFrameMT.Add(&SoundProcessor);
 	else Device.seqFrame.Add(&SoundProcessor);
@@ -1421,6 +1589,8 @@ CApplication::CApplication()
 CApplication::~CApplication()
 {
 	Console->Hide();
+	Device.seqRender.Remove(&g_screen_fade);
+	Device.seqFrame.Remove(&g_screen_fade);
 
 	// font
 	xr_delete(pFontSystem);
@@ -1553,6 +1723,8 @@ void CApplication::OnEvent(EVENT E, u64 P1, u64 P2)
 }
 
 static CTimer phase_timer;
+int ps_stat_memory_on_load = 0;
+bool g_stat_next_load = false;
 extern ENGINE_API BOOL g_appLoaded = FALSE;
 //AVO: used by SPAWN_ANTIFREEZE (by alpet)
 extern ENGINE_API BOOL g_bootComplete = FALSE;
@@ -1564,6 +1736,7 @@ void CApplication::LoadBegin()
 	if (1 == ll_dwReference)
 	{
 		g_appLoaded = FALSE;
+		g_screen_fade.on_load_begin();
 
 		//AVO:
 		g_bootComplete = FALSE;
@@ -1576,6 +1749,13 @@ void CApplication::LoadBegin()
 #endif
 		phase_timer.Start();
 		load_stage = 0;
+#if XRCORE_PROFILER == PROFILER_NONE
+		if (g_stat_next_load)
+		{
+			g_stat_next_load = false;
+			xr_prof::start_total_capture("load to the end of the precache frames");
+		}
+#endif
 	}
 }
 
@@ -1585,8 +1765,11 @@ void CApplication::LoadEnd()
 	if (0 == ll_dwReference)
 	{
 		Msg("* phase time: %d ms", phase_timer.GetElapsed_ms());
-		Msg("* phase cmem: %lld K", Memory.mem_usage() / 1024);
-		Console->Execute("stat_memory");
+		if (ps_stat_memory_on_load)
+		{
+			Msg("* phase cmem: %lld K", Memory.mem_usage() / 1024);
+			Console->Execute("stat_memory");
+		}
 		g_appLoaded = TRUE;
 		if (g_dedicated_server)
 			destroy_loading_shaders(); // Anomaly Coop: g_bootComplete, the load screen that does it is never up here
@@ -1614,6 +1797,10 @@ PROTECT_API void CApplication::LoadDraw()
 	PROF_EVENT();
 
 	if (g_appLoaded) return;
+	// The level loads on a worker thread while the main one loads A-Life (alife_graph_registry.cpp); its load stages
+	// only count. Drawing from both used the immediate context from two threads, and under D3DMetal (macOS) the
+	// loading screen's Present then waited forever
+	if (GetCurrentThreadId() != s_app_thread) return;
 	Device.dwFrame += 1;
 
 
@@ -1658,6 +1845,7 @@ void CApplication::LoadSwitch()
 void CApplication::OnFrame()
 {
 	PROF_EVENT();
+	stat_startup_frame();
 
 	Engine.Event.OnFrame();
 	g_SpatialSpace->update();

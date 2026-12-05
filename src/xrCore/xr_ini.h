@@ -109,6 +109,19 @@ private:
 	std::atomic<const Root*> m_view{ &DATA };
 	const Root& data() const { return *m_view.load(std::memory_order_acquire); }
 	Root& data_own();
+	// Hash index of DATA by section name (ini_index): the same answers as the binary search over the sorted names,
+	// without its string compares (system.ltx has tens of thousands of sections, mods look them up by the million
+	// while scripts load). Positions in DATA; valid while DATA's buffer and size are the ones it was built for
+	// (built after every change made here), otherwise the binary search answers
+	struct SectIndex
+	{
+		xr_vector<u64> slots; // hash << 32 | position + 1, 0 = empty
+		u32 mask = 0;
+		const Sect* data = nullptr;
+		size_t size = 0;
+	} m_sect_index;
+	void BuildSectIndex();
+	RootCIt FindSect(LPCSTR S) const;
 	void Load(IReader* F, LPCSTR path
 #ifndef _EDITOR
 	          , allow_include_func_t allow_include_func = NULL
@@ -140,11 +153,12 @@ public:
 
 	// DLTX
 	void DLTX_print(LPCSTR sec, LPCSTR line);
-	LPCSTR DLTX_getFilenameOfLine(LPCSTR sec, LPCSTR line);
+	LPCSTR DLTX_getFilenameOfLine(LPCSTR sec, LPCSTR line) const;
 	bool DLTX_isOverride(LPCSTR sec, LPCSTR line);
 	
 private:
 	static xr_unordered_flat_map<xr_string, std::shared_ptr<const Root>> CachedData;
+	static xr_unordered_flat_map<xr_string, Root> CachedTexts; // texts parsed from memory, by path and text
 	static xrCriticalSection CacheCS;
 
 public:
@@ -306,8 +320,13 @@ public:
 	u32 section_count() const;
 	BOOL section_exist(LPCSTR S) const;
 	BOOL section_exist(const shared_str& S) const;
-	Root& sections() { return data_own(); } // the caller may write: the object's own copy
+	// The section named exactly S (as section_exist finds it), or null
+	const Sect* find_section(LPCSTR S) const;
+	Root& sections() { return data_own(); }
 	Root const& sections() const { return data(); }
+	// pip direct inheritance parents of a section ([sect]:A, B), override map first then base, lets the
+	// game recover a scope's true config when X-Ray's first-parent-wins merge let a base override the value
+	const RStringVec* get_section_parents(const shared_str& S) const;
 
 	CLASS_ID r_clsid(LPCSTR S, LPCSTR L) const;
 	CLASS_ID r_clsid(const shared_str& S, LPCSTR L) const { return r_clsid(*S, L); }

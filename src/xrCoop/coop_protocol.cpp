@@ -190,6 +190,7 @@ const char* msg_name(Msg type)
 	case Msg::VehicleSeat: return "VehicleSeat";
 	case Msg::VehicleInput: return "VehicleInput";
 	case Msg::VehicleState: return "VehicleState";
+	case Msg::VoiceFrame: return "VoiceFrame";
 	}
 
 	// Unknown value: format into a small rotating buffer so several calls can live in one log line.
@@ -327,7 +328,8 @@ MsgSender msg_sender(Msg type)
 	case Msg::TradeOp:
 	case Msg::SyncSet: // a client's own data to the host (checked there), the host's changes to clients
 	case Msg::Tunnel: // both ways over the trunk; the host's process takes it from its bridge only
-	case Msg::ScriptEvent: return MsgSender::Either;
+	case Msg::ScriptEvent:
+	case Msg::VoiceFrame: return MsgSender::Either;
 
 	// What a map server's bridge sends to the host's process
 	case Msg::LevelSnapshot:

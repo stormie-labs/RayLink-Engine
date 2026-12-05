@@ -16,6 +16,10 @@ class CEffectorBobbing : public CEffectorCam
 	float fReminderFactor;
 	bool is_limping;
 	bool m_bZoomMode;
+	float m_fPadWalks; // the gamepad's speed in walks (CActor::m_pad_walks), 0 with keys
+	float m_fPadRunWalks;
+	float fPhase; // the swing's, advanced by the rate
+	float fCurAmplitude, fCurSpeed; // eased toward the state's
 
 	float m_fAmplitudeRun;
 	float m_fAmplitudeWalk;
@@ -29,7 +33,7 @@ public:
 	CEffectorBobbing();
 	virtual ~CEffectorBobbing();
 	virtual BOOL ProcessCam(SCamEffectorInfo& info);
-	void SetState(u32 st, bool limping, bool ZoomMode);
+	void SetState(u32 st, bool limping, bool ZoomMode, float pad_walks = 0.f, float pad_run_walks = 1.f);
 };
 
 #endif //_EFFECTOR_BOBBING_H
@@ -43,10 +47,18 @@ public:
 	Fmatrix m_Camera;
 	bool hudEnabled = false;
 	unsigned int m_customSmoothing; // 0 - use FPDeath smoothing params, no custom smoothing
+	float m_fov; // <=0 no override, mirrors CAnimatorCamEffector fov
+	bool m_exclusive; // true pushes the effector to the back of the list for exclusive positioning
+	bool m_releasing; // smoothed handoff to the base pose then self-remove
+	bool m_hud_pin; // freezes the viewmodel anchor at a captured base pose while true
+	bool m_hud_pin_captured; // set once the manager snapshots the base pose
+	SCamEffectorInfo m_hud_pin_pose; // held hud pose reapplied every pinned frame
 	virtual void ema(Fvector& current, Fvector& target, unsigned int steps);
 	
 public:
 	CFPCamEffector();
 	virtual BOOL ProcessCam(SCamEffectorInfo& info);
+	virtual bool AbsolutePositioning() { return m_exclusive; }
+	void SetFov(float val) { m_fov = val; }
 
 };

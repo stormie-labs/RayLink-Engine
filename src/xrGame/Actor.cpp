@@ -1,6 +1,9 @@
 #include "pch_script.h"
+#include "gamepad.h"
+#include "lua_sampler.h"
 #include "Actor_Flags.h"
 #include "hudmanager.h"
+#include "../xrCore/svp_log.h"
 #ifdef DEBUG
 
 #	include "PHDebug.h"
@@ -35,6 +38,7 @@
 
 // breakpoints
 #include "../xrEngine/xr_input.h"
+#include "../xrEngine/svp_gameplay_cvars.h" // pip the 75 base for the through-scope sens fov
 //
 #include "Actor.h"
 #include "ActorAnimation.h"
@@ -580,6 +584,12 @@ void CActor::Hit(SHit* pHDS)
 	bool bPlaySound = true;
 	if (!g_Alive()) bPlaySound = false;
 
+	if (g_Alive() && this == Level().CurrentControlEntity() && HDS.damage() > 0.f)
+	{
+		const float power = _min(1.f, HDS.damage());
+		gamepad_rumble(0.3f + 0.7f * power, 0.2f + 0.6f * power, 0.15f + 0.25f * power);
+	}
+
 	if (!IsGameTypeSingle() && !g_dedicated_server)
 	{
 		game_PlayerState* ps = Game().GetPlayerByGameID(ID());
@@ -1105,7 +1115,7 @@ void CActor::g_Physics(Fvector& _accel, float jump, float dt)
 float g_fov = 55.0f;
 extern float g_ironsights_factor;
 
-float CActor::currentFOV()
+float CActor::currentFOV(bool wantSVPFov)
 {
 	if (!psHUD_Flags.is(HUD_WEAPON | HUD_WEAPON_RT | HUD_WEAPON_RT2))
 		return g_fov;
@@ -1117,8 +1127,16 @@ float CActor::currentFOV()
 		(!pWeapon->ZoomTexture() || (!pWeapon->IsRotatingToZoom() && pWeapon->ZoomTexture()))
 	)
 	{
+		const bool svp_owns_main_view = Device.true_pip_on && pWeapon->OwnsSvpMainView();
 		if (pWeapon->GetZoomFactor() == 0)
 			return atan(tan(g_fov * (0.5 * PI / 180)) / g_ironsights_factor) / (0.5 * PI / 180);
+		// pip when the SVP renders the zoom, the main view stays wide (the zoom lives in the scope image),
+		// wantSVPFov asks for the real zoomed fov (svpCamera, mouse sensitivity)
+		else if (svp_owns_main_view && !wantSVPFov)
+			return g_fov;
+		else if (svp_owns_main_view && wantSVPFov)
+			// pip the true through-scope fov, config factors ride the 75 base and rescale to the live fov
+			return svp_factor_to_fov(pWeapon->GetZoomFactor(), pWeapon->IsScriptedZoom() ? 1.f : g_fov / SVP_ZOOM_BASE_FOV);
 		else
 			return pWeapon->GetZoomFactor() * (0.75f);
 	}
@@ -1133,18 +1151,14 @@ float CActor::currentFOV()
 void CActor::UpdateCL()
 {
 	PROF_EVENT("CActor UpdateCL");
+
 	if (g_Alive() && Level().CurrentViewEntity() == this)
 	{
 		if (CurrentGameUI() && (!CurrentGameUI()->TopInputReceiver() || (CurrentGameUI()->TopInputReceiver() && !CurrentGameUI()->TopInputReceiver()->StopAnyMove())) && !m_holder && !coop::vehicles::riding()) // coop: no pickup mode in a passenger's seat, as none in the driver's
 		{
 			const bool allowed = psActorFlags.test(AF_MULTI_ITEM_PICKUP);
 
-			auto dik = get_action_dik(kUSE, 0);
-			if (dik && pInput->iGetAsyncKeyState(dik) && allowed)
-				m_bPickupMode = true;
-
-			dik = get_action_dik(kUSE, 1);
-			if (dik && pInput->iGetAsyncKeyState(dik) && allowed)
+			if (allowed && is_action_key_held(kUSE))
 				m_bPickupMode = true;
 		}
 		else
@@ -1246,6 +1260,27 @@ void CActor::UpdateCL()
 
 			g_pGamePersistent->m_pGShaderConstants->hud_fov_params.x = pWeapon->CurrentZoomFactor();
 			g_pGamePersistent->m_pGShaderConstants->hud_fov_params.y = pWeapon->GetMinScopeZoomFactor();
+
+			// dial telemetry, the three inputs the scope zoom mapping divides, prints in any mode
+			{
+				extern int ps_r__svp_diag;
+				extern int scope_svp_enabled;
+				if (ps_r__svp_diag && pWeapon->IsZoomed())
+				{
+					static u32 s_dial_ms = 0;
+					if (Device.dwTimeGlobal - s_dial_ms > 1000)
+					{
+						s_dial_ms = Device.dwTimeGlobal;
+						const float F = pWeapon->GetZoomFactor();
+						const float Fmin = pWeapon->GetMinScopeZoomFactor();
+						const float Ftop = pWeapon->CurrentZoomFactor();
+						const float part = (_abs(Ftop - Fmin) > EPS) ? (F - Fmin) / (Ftop - Fmin) : 0.f;
+						PipMsg("[SVP-DIAL] %s scope=%s F=%.3f Fmin=%.3f Ftop=%.3f part=%.4f svp=%d",
+							pWeapon->cNameSect().c_str(), pWeapon->GetScopeName().c_str(),
+							F, Fmin, Ftop, part, scope_svp_enabled);
+					}
+				}
+			}
 		}
 	}
 #ifdef STATIONARYMGUN_NEW
@@ -1255,6 +1290,9 @@ void CActor::UpdateCL()
 		HUD().ShowCrosshair(true);
 		g_pGamePersistent->m_pGShaderConstants->hud_params.set(0.f, 0.f, 0.f, 0.f);
 		g_pGamePersistent->m_pGShaderConstants->m_blender_mode.set(0.f, 0.f, 0.f, 0.f);
+		// pip a mount right after ads left the svp rendering a dead second pass all mount long
+		if (Device.true_pip_on)
+			Device.m_SecondViewport.SetSVPActive(false);
 	}
 #endif
 	else
@@ -1270,7 +1308,8 @@ void CActor::UpdateCL()
 			g_pGamePersistent->m_pGShaderConstants->m_blender_mode.set(0.f, 0.f, 0.f, 0.f);
 
 			// Turn off SecondVP
-			Device.m_SecondViewport.SetSVPActive(false);
+			Device.m_SecondViewport.svp_eye_tracking_suspended.store(false, std::memory_order_release);
+			Device.m_SecondViewport.SetSVPActive(false);			
 		}
 	}
 
@@ -1782,6 +1821,7 @@ void CActor::set_state_box(u32 mstate)
 void CActor::shedule_Update(u32 DT)
 {
 	PROF_EVENT("CActor shedule_Update");
+	lua_sampler::scoped_update sampled(lua_sampler::actor, "actor");
 	setSVU(OnServer());
 	//.	UpdateInventoryOwner			(DT);
 
@@ -1842,7 +1882,7 @@ void CActor::shedule_Update(u32 DT)
 	if (Level().CurrentControlEntity() == this && !Level().IsDemoPlay())
 		//------------------------------------------------
 	{
-		g_cl_CheckControls(mstate_wishful, NET_SavedAccel, NET_Jump, dt);
+		g_cl_CheckControls(mstate_wishful | gamepad_stance(), NET_SavedAccel, NET_Jump, dt);
 		{
 			/*
 			if (mstate_real & mcJump)
@@ -1860,7 +1900,7 @@ void CActor::shedule_Update(u32 DT)
 
 		g_Physics(NET_SavedAccel, NET_Jump, dt);
 
-		g_cl_ValidateMState(dt, mstate_wishful);
+		g_cl_ValidateMState(dt, mstate_wishful | gamepad_stance());
 		g_SetAnimation(mstate_real);
 
 		// Check for game-contacts
@@ -1912,7 +1952,7 @@ void CActor::shedule_Update(u32 DT)
 				}
 				else
 				{
-					if (!CanUseFreelook() || !pInput->iGetAsyncKeyState(get_action_dik(kFREELOOK)))
+					if (!CanUseFreelook() || !is_action_key_held(kFREELOOK))
 						cam_UnsetFreelook();
 				}
 			}
@@ -1955,7 +1995,7 @@ void CActor::shedule_Update(u32 DT)
 		pCamBobbing = xr_new<CEffectorBobbing>();
 		Cameras().AddCamEffector(pCamBobbing);
 	}
-	pCamBobbing->SetState(mstate_real, conditions().IsLimping(), IsZoomAimingMode());
+	pCamBobbing->SetState(mstate_real, conditions().IsLimping(), IsZoomAimingMode(), m_pad_walks, m_pad_run_walks);
 
 	// Звук тяжелого дыхания при усталости и хромании (Heavy breathing sound when tired or limping)
 	if (coop::survival::camera_left_body()) // coop: he watches a teammate, his own body is quiet
@@ -2235,6 +2275,7 @@ void CActor::RenderCamAttached(IDSGraphManager* DM)
 }
 
 #include "../xrEngine/FDemoRecord.h"
+#include "camera_flight.h"
 extern xr_unordered_set<CDemoRecord*> pDemoRecords;
 extern Flags32 ps_actor_shadow_flags;
 BOOL r__actor_shadow_in_demo_record = TRUE;
@@ -2265,6 +2306,7 @@ bool canRenderLegs(CActor* actor, CHolderCustom* m_holder) noexcept
         && g_player_hud
         && !m_holder
         && (legs_in_demo_record || pDemoRecords.empty())
+        && !camera_flight::playing()
         && showActorBody == 0
         && !actor->m_FPCam
         && !coop::survival::camera_left_body() // coop: the legs hang on the camera, it may watch a teammate
@@ -3151,11 +3193,18 @@ void CActor::initFPCam()
 {
 	if (!m_FPCam) {
 		m_FPCam = xr_new<CFPCamEffector>();
+		m_FPCam->m_on_b_remove_callback = SBaseEffector::CB_ON_B_REMOVE(this, &CActor::OnFPCamReleased);
 		Cameras().AddCamEffector(m_FPCam);
 	}
 }
 
-void CActor::removeFPCam()
+// clears the dangling pointer when the effector self-removes during a smoothed release
+void CActor::OnFPCamReleased()
+{
+	m_FPCam = NULL;
+}
+
+void CActor::removeFPCam() 
 {
 	if (m_FPCam) {
 		Cameras().RemoveCamEffector(m_FPCam);

@@ -198,6 +198,8 @@ constexpr RateRule kClientRateRules[] = {
 	// client between the two is written by the trust check before the session drops anything; 24 in a row, twice the gate's burst
 	// (a lag spike of 0.8 s of the fastest stream arrives whole).
 	{Msg::VehicleInput, 24, 16},
+	// Voice cadence is 50 frames/s; allow a brief hitch, then refill one frame every 20 ms.
+	{Msg::VoiceFrame, 16, 20},
 };
 
 // The slot ids a client may hold, 1 .. kMaxClientSlots (= kMaxPlayers: a server's 16 clients). Every

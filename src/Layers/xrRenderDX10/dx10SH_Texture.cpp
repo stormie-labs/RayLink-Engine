@@ -12,20 +12,219 @@
 #include "../xrRender/gifPlayer.h"
 
 #include "../xrRender/dxRenderDeviceRender.h"
+#include "../../xrCoop/coop_guarded_call.h"
 
 #include "StateManager/dx10ShaderResourceStateCache.h"
-#include "../../xrCoop/coop_guarded_call.h"
+#ifdef USE_DX11
+#include "../xrRenderPC_R4/r4_gpu_memory.h"
+#endif
 
 #define		PRIORITY_HIGH	12
 #define		PRIORITY_NORMAL	8
 #define		PRIORITY_LOW	4
 
-// Background PPL task group used to (re)load textures off the calling thread.
-// Defined in dx10ResourceManager_Resources.cpp; CResourceManager::_CreateTexture
-// dispatches brand-new textures' initial Load() through it whenever the device is
-// ready. apply_load() below reuses the same queue for evicted textures instead of
-// calling Load() inline.
+#ifdef USE_DX11
+// Texture streaming (r4_tex_stream): world textures load small with the level (mips skipped until the largest is at
+// most 128 px) and whole on their first bind, in the background; until the whole one is in (swapped on the main
+// thread between frames) the small one is drawn, so nothing waits. One not bound for r4_tex_stream_keep seconds goes
+// back to its small version. Anything that asks for a streamed texture's surface or size gets it whole for good.
+// Measured on the Steam Deck: ~0.5 GB of GAMMA's ~2.4 GB of textures were bound in a minute of play
+int ps_r4_tex_stream = 1; // read when textures load
+int ps_r4_tex_stream_keep = 60;
 extern xr_task_group textures_load_tasks;
+extern thread_local int g_texture_load_skip;
+extern thread_local int g_texture_load_max_dim;
+extern thread_local int g_texture_load_lod_normal;
+
+namespace tex_streaming
+{
+	static xr_vector<ref_texture> s_loading; // whole versions loading
+	static xr_vector<ref_texture> s_whole; // whole versions in use
+	static u32 s_next_sweep = 0;
+	const int kSmallSize = 128;
+
+	// World textures: not UI, fonts, engine textures ($...), shader helper textures (noise, LUTs, sky), lights, or
+	// scope reticles (those always load whole, see get_texture_load_lod)
+	bool eligible(LPCSTR name)
+	{
+		string_path n;
+		xr_strcpy(n, name);
+		strlwr(n);
+		if (strchr(n, '$'))
+			return false;
+		static const char* prefixes[] = { "ui\\", "ui_", "fonts\\", "intro\\", "shaders\\", "fx\\", "pfx\\", "sky\\", "ed\\",
+			"lights\\", "lights_", "internal\\" };
+		for (const char* p : prefixes)
+			if (!strncmp(n, p, xr_strlen(p)))
+				return false;
+		static const char* parts[] = { "reticle", "crosshair", "bonus_sights", "\\sights\\", "/sights/", "lut", "noise" };
+		for (const char* p : parts)
+			if (strstr(n, p))
+				return false;
+		return true;
+	}
+
+	void queue(CTexture* T) { s_loading.push_back(ref_texture(T)); }
+
+	// Main thread, every frame: finished whole versions in, unused ones out
+	void update()
+	{
+		for (size_t i = 0; i < s_loading.size();)
+		{
+			CTexture* T = &*s_loading[i];
+			if (T->m_stream == 2 && !T->m_stream_done.load(std::memory_order_acquire))
+			{
+				i++;
+				continue;
+			}
+			if (T->m_stream == 2)
+			{
+				T->stream_swap_in();
+				if (T->m_stream == 3)
+					s_whole.push_back(s_loading[i]);
+			}
+			s_loading[i] = s_loading.back();
+			s_loading.pop_back();
+		}
+
+		const u32 now = Device.dwTimeContinual;
+		if (now < s_next_sweep)
+			return;
+		s_next_sweep = now + 1000;
+		const u32 keep = u32(_max(ps_r4_tex_stream_keep, 1)) * 1000;
+		for (size_t i = 0; i < s_whole.size();)
+		{
+			CTexture* T = &*s_whole[i];
+			if (T->m_stream == 3 && now - T->m_last_used <= keep)
+			{
+				i++;
+				continue;
+			}
+			if (T->m_stream == 3)
+				T->stream_evict();
+			s_whole[i] = s_whole.back();
+			s_whole.pop_back();
+		}
+	}
+
+	// Level unload, device destroy: loads finished, every streamed texture back to small
+	void clear()
+	{
+		textures_load_tasks.wait();
+		for (ref_texture& T : s_loading)
+		{
+			if (T->m_stream == 2)
+			{
+				T->stream_swap_in();
+				if (T->m_stream == 3)
+					T->stream_evict();
+			}
+		}
+		for (ref_texture& T : s_whole)
+		{
+			if (T->m_stream == 3)
+				T->stream_evict();
+		}
+		s_loading.clear();
+		s_whole.clear();
+	}
+}
+
+// Background load of the whole version (main thread, from Apply)
+void CTexture::stream_request()
+{
+	m_stream = 2;
+	m_stream_done.store(false, std::memory_order_relaxed);
+	tex_streaming::queue(this); // keeps it alive until the load is in
+	CTexture* T = this;
+	textures_load_tasks.run([T]()
+	{
+		u32 mem = 0;
+		g_texture_load_max_dim = 0;
+		ID3DBaseTexture* whole = ::RImplementation.texture_load(*T->cName, mem, false);
+		T->m_stream_pending_mem = mem;
+		T->m_stream_pending_skip = u8(g_texture_load_skip);
+		T->m_stream_pending = whole;
+		T->m_stream_done.store(true, std::memory_order_release);
+	});
+}
+
+// Main thread: the loaded whole version in, the small one kept
+void CTexture::stream_swap_in()
+{
+	ID3DBaseTexture* whole = m_stream_pending;
+	m_stream_pending = nullptr;
+	m_stream_done.store(false, std::memory_order_relaxed);
+	if (!whole)
+	{
+		m_stream = 0; // couldn't load it: stays small
+		return;
+	}
+	if (flags.bLoadedAsStaging)
+		ProcessStaging();
+	m_stream_small = pSurface;
+	if (m_stream_small)
+		m_stream_small->AddRef();
+	m_stream_small_skip = m_mip_skip;
+	m_stream_small_mem = flags.MemoryUsage;
+	surface_set(whole);
+	whole->Release();
+	m_mip_skip = m_stream_pending_skip;
+	flags.MemoryUsage = m_stream_pending_mem;
+	m_stream = 3;
+}
+
+// Main thread: back to the small version
+void CTexture::stream_evict()
+{
+	if (m_stream != 3 || !m_stream_small)
+		return;
+	surface_set(m_stream_small);
+	_RELEASE(m_stream_small);
+	m_mip_skip = m_stream_small_skip;
+	flags.MemoryUsage = m_stream_small_mem;
+	m_stream = 1;
+}
+
+// Whole for good (asked for its surface or size)
+void CTexture::stream_whole_now()
+{
+	wait_for_loading();
+	if (m_stream == 1)
+	{
+		if (flags.bLoadedAsStaging)
+			ProcessStaging();
+		u32 mem = 0;
+		g_texture_load_max_dim = 0;
+		m_stream_pending = ::RImplementation.texture_load(*cName, mem, false);
+		m_stream_pending_mem = mem;
+		m_stream_pending_skip = u8(g_texture_load_skip);
+		stream_swap_in();
+	}
+	else if (m_stream == 2)
+	{
+		while (!m_stream_done.load(std::memory_order_acquire))
+			SwitchToThread();
+		stream_swap_in();
+	}
+	_RELEASE(m_stream_small);
+	m_stream = 0;
+}
+
+// Unload: a background load finished first, both versions released
+void CTexture::stream_drop()
+{
+	if (m_stream == 2)
+	{
+		while (!m_stream_done.load(std::memory_order_acquire))
+			SwitchToThread();
+	}
+	_RELEASE(m_stream_pending);
+	m_stream_done.store(false, std::memory_order_relaxed);
+	_RELEASE(m_stream_small);
+	m_stream = 0;
+}
+#endif
 
 void resptrcode_texture::create(LPCSTR _name)
 {
@@ -66,9 +265,11 @@ CTexture::~CTexture()
 
 void CTexture::surface_set(ID3DBaseTexture* surf)
 {
-	while (flags.bLoading)
+	if (flags.bLoading)
 	{
-		SwitchToThread();
+		PROF_EVENT("CTexture: wait for its load");
+		while (flags.bLoading)
+			SwitchToThread();
 	}
 
 	if (cName.size() && strstr(cName.c_str(), "$user$"))
@@ -81,6 +282,9 @@ void CTexture::surface_set(ID3DBaseTexture* surf)
 
 	if (pSurface)
 	{
+#ifdef USE_DX11
+		gpu_memory::track(pSurface, *cName);
+#endif
 		desc_update();
 
 		D3D_RESOURCE_DIMENSION type;
@@ -137,9 +341,15 @@ void CTexture::surface_set(ID3DBaseTexture* surf)
 
 ID3DBaseTexture* CTexture::surface_get()
 {
-	while (flags.bLoading)
+#ifdef USE_DX11
+	if (m_stream)
+		stream_whole_now();
+#endif
+	if (flags.bLoading)
 	{
-		SwitchToThread();
+		PROF_EVENT("CTexture: wait for its load");
+		while (flags.bLoading)
+			SwitchToThread();
 	}
 	if (flags.bLoadedAsStaging)
 		ProcessStaging();
@@ -286,16 +496,30 @@ void CTexture::ProcessStaging()
 	_RELEASE(pTargetSurface);
 }
 
+#ifdef USE_DX11
+namespace tex_stream { void note_bound(CTexture* T); }
+#endif
+
 void CTexture::Apply(u32 dwStage)
 {
-	while (flags.bLoading)
+#ifdef USE_DX11
+	tex_stream::note_bound(this);
+	m_last_used = Device.dwTimeContinual;
+#endif
+	if (flags.bLoading)
 	{
-		SwitchToThread();
+		PROF_EVENT("CTexture: wait for its load");
+		while (flags.bLoading)
+			SwitchToThread();
 	}
 	dwLastUsedFrame = RDEVICE.dwFrame;
 
 	if (flags.bLoadedAsStaging)
 		ProcessStaging();
+#ifdef USE_DX11
+	if (m_stream == 1)
+		stream_request();
+#endif
 
 	//if( !RImplementation.o.dx10_msaa )
 	//   VERIFY( !((!pSurface)^(!m_pSRView)) );	//	Both present or both missing
@@ -340,9 +564,11 @@ void CTexture::Apply(u32 dwStage)
 
 void CTexture::apply_theora(u32 dwStage)
 {
-	while (flags.bLoading)
+	if (flags.bLoading)
 	{
-		SwitchToThread();
+		PROF_EVENT("CTexture: wait for its load");
+		while (flags.bLoading)
+			SwitchToThread();
 	}
 	if (pTheora->Update(m_play_time != 0xFFFFFFFF ? m_play_time : Device.dwTimeContinual))
 	{
@@ -383,9 +609,11 @@ void CTexture::apply_theora(u32 dwStage)
 
 void CTexture::apply_avi(u32 dwStage)
 {
-	while (flags.bLoading)
+	if (flags.bLoading)
 	{
-		SwitchToThread();
+		PROF_EVENT("CTexture: wait for its load");
+		while (flags.bLoading)
+			SwitchToThread();
 	}
 	if (pAVI->NeedUpdate())
 	{
@@ -419,9 +647,11 @@ void CTexture::apply_avi(u32 dwStage)
 
 void CTexture::apply_seq(u32 dwStage)
 {
-	while (flags.bLoading)
+	if (flags.bLoading)
 	{
-		SwitchToThread();
+		PROF_EVENT("CTexture: wait for its load");
+		while (flags.bLoading)
+			SwitchToThread();
 	}
 	// SEQ
 	u32 frame = Device.dwTimeContinual / seqMSPF; //Device.dwTimeGlobal
@@ -462,9 +692,11 @@ void CTexture::apply_gif(u32 dwStage)
 
 void CTexture::apply_normal(u32 dwStage)
 {
-	while (flags.bLoading)
+	if (flags.bLoading)
 	{
-		SwitchToThread();
+		PROF_EVENT("CTexture: wait for its load");
+		while (flags.bLoading)
+			SwitchToThread();
 	}
 	//CHK_DX(HW.pDevice->SetTexture(dwStage,pSurface));
 	Apply(dwStage);
@@ -653,6 +885,9 @@ void CTexture::Load()
 				pSurface = ::RImplementation.texture_load(buffer, mem);
 				if (pSurface)
 				{
+#ifdef USE_DX11
+					gpu_memory::track(pSurface, buffer);
+#endif
 					// pSurface->SetPriority	(PRIORITY_LOW);
 					seqDATA.push_back(pSurface);
 					m_seqSRView.push_back(0);
@@ -689,7 +924,17 @@ void CTexture::Load()
 		// Normal texture
 		u32 mem = 0;
 		//pSurface = ::RImplementation.texture_load	(*cName,mem);
+#ifdef USE_DX11
+		const bool stream = m_stream_eligible && ps_r4_tex_stream;
+		g_texture_load_max_dim = stream ? tex_streaming::kSmallSize : 0;
+#endif
 		pSurface = ::RImplementation.texture_load(*cName, mem, true);
+#ifdef USE_DX11
+		g_texture_load_max_dim = 0;
+		m_mip_skip = u8(g_texture_load_skip);
+		// Streamed when the small version is smaller than the texture would be (else it is small anyway)
+		m_stream = (stream && pSurface && g_texture_load_skip > g_texture_load_lod_normal) ? 1 : 0;
+#endif
 
 		if (GetUsage() == D3D_USAGE_STAGING)
 		{
@@ -702,6 +947,9 @@ void CTexture::Load()
 		{
 			// pSurface->SetPriority	(PRIORITY_NORMAL);
 			flags.MemoryUsage = mem;
+#ifdef USE_DX11
+			gpu_memory::track(pSurface, *cName);
+#endif
 		}
 		
 		if (pSurface && bCreateView)
@@ -725,10 +973,15 @@ void CTexture::LoadTask()
 
 void CTexture::Unload()
 {
-	while (flags.bLoading)
+	if (flags.bLoading)
 	{
-		SwitchToThread();
+		PROF_EVENT("CTexture: wait for its load");
+		while (flags.bLoading)
+			SwitchToThread();
 	}
+#ifdef USE_DX11
+	stream_drop();
+#endif
 
 	// Already unloaded or never loaded: nothing to do.
 	if (!flags.bLoaded)
@@ -776,9 +1029,11 @@ void CTexture::Unload()
 
 void CTexture::desc_update()
 {
-	while (flags.bLoading)
+	if (flags.bLoading)
 	{
-		SwitchToThread();
+		PROF_EVENT("CTexture: wait for its load");
+		while (flags.bLoading)
+			SwitchToThread();
 	}
 	desc_cache = pSurface;
 	if (pSurface)
@@ -840,36 +1095,44 @@ D3D_USAGE CTexture::GetUsage()
 
 void CTexture::video_Play(BOOL looped, u32 _time)
 {
-	while (flags.bLoading)
+	if (flags.bLoading)
 	{
-		SwitchToThread();
+		PROF_EVENT("CTexture: wait for its load");
+		while (flags.bLoading)
+			SwitchToThread();
 	}
 	if (pTheora) pTheora->Play(looped, (_time != 0xFFFFFFFF) ? (m_play_time = _time) : Device.dwTimeContinual);
 }
 
 void CTexture::video_Pause(BOOL state)
 {
-	while (flags.bLoading)
+	if (flags.bLoading)
 	{
-		SwitchToThread();
+		PROF_EVENT("CTexture: wait for its load");
+		while (flags.bLoading)
+			SwitchToThread();
 	}
 	if (pTheora) pTheora->Pause(state);
 }
 
 void CTexture::video_Stop()
 {
-	while (flags.bLoading)
+	if (flags.bLoading)
 	{
-		SwitchToThread();
+		PROF_EVENT("CTexture: wait for its load");
+		while (flags.bLoading)
+			SwitchToThread();
 	}
 	if (pTheora) pTheora->Stop();
 }
 
 BOOL CTexture::video_IsPlaying()
 {
-	while (flags.bLoading)
+	if (flags.bLoading)
 	{
-		SwitchToThread();
+		PROF_EVENT("CTexture: wait for its load");
+		while (flags.bLoading)
+			SwitchToThread();
 	}
 	return (pTheora) ? pTheora->IsPlaying() : FALSE;
 }

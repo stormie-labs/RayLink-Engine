@@ -178,6 +178,10 @@ typedef resptr_core<R_constant, resptr_base<R_constant>> ref_constant;
 class ECORE_API R_constant_setup
 {
 public:
+	// The value it writes holds for a whole render (environment, camera, console values): set once per render per
+	// constant instead of at every shader change (r4_constants_per_frame, CBackend::set_Constants)
+	bool per_frame = false;
+
 	virtual void setup(R_constant* C) = 0;
 
 	virtual ~R_constant_setup()
@@ -191,10 +195,19 @@ public:
 	typedef xr_vector<ref_constant> c_table;
 	c_table table;
 
+	// CBackend::set_Constants: the constants with a handler, built at the first bind (after parse, merge, copy);
+	// handlers_always holds the ones that register the constant for later writes (transforms, tree, hemi...), run at
+	// every bind; the per-frame ones (R_constant_setup::per_frame) only when a buffer of the table wasn't written
+	// in this render yet (dx10ConstantBuffer::frame_written)
+	xr_vector<R_constant*> handlers_all, handlers_always;
+	bool handlers_built = false;
+
 #if defined(USE_DX10) || defined(USE_DX11)
 	typedef std::pair<u32, ref_cbuffer> cb_table_record;
 	typedef xr_vector<cb_table_record> cb_table;
 	cb_table m_CBTable;
+	// element size the shader declares for the dt_instances structured buffer, 0 when absent
+	u16 dt_instance_size = 0;
 #endif	//	USE_DX10
 private:
 	void fatal(LPCSTR s);

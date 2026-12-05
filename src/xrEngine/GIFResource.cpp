@@ -3,7 +3,7 @@
 
 #include "GIFResource.h"
 
-#include "gif_lib.h"
+#include "../3rd party/giflib/gif_lib.h"
 
 
 

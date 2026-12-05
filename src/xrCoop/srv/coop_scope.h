@@ -136,6 +136,7 @@ inline bool scope_row(Msg type, Scope& out)
 	case Msg::PlayerEquip:
 	case Msg::PlayerAnim:
 	case Msg::PlayerShot:
+	case Msg::VoiceFrame: // local voice is handled by the authority of the sender's level
 	case Msg::PlayerGrenade:
 	case Msg::PlayerHit:
 	case Msg::EntitySpawn:

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "shader_patches.h"
+
 #ifdef USE_DX11
 
 #	include "ResourceManager.h"
@@ -11,7 +13,7 @@ template <>
 struct ShaderTypeTraits<SHS>
 {
 	typedef CResourceManager::map_HS MapType;
-	typedef ID3D11HullShader DXIface;
+	typedef ID3DHullShader DXIface;
 
 	static inline const char* GetShaderExt() { return ".hs"; }
 	static inline const char* GetCompilationTarget() { return "hs_5_0"; }
@@ -30,7 +32,7 @@ template <>
 struct ShaderTypeTraits<SDS>
 {
 	typedef CResourceManager::map_DS MapType;
-	typedef ID3D11DomainShader DXIface;
+	typedef ID3DDomainShader DXIface;
 
 	static inline const char* GetShaderExt() { return ".ds"; }
 	static inline const char* GetCompilationTarget() { return "ds_5_0"; }
@@ -49,7 +51,7 @@ template <>
 struct ShaderTypeTraits<SCS>
 {
 	typedef CResourceManager::map_CS MapType;
-	typedef ID3D11ComputeShader DXIface;
+	typedef ID3DComputeShader DXIface;
 
 	static inline const char* GetShaderExt() { return ".cs"; }
 	static inline const char* GetCompilationTarget() { return "cs_5_0"; }
@@ -76,6 +78,7 @@ inline CResourceManager::map_CS& CResourceManager::GetShaderMap() { return m_cs;
 template <typename T>
 inline T* CResourceManager::CreateShader(const char* name)
 {
+	PROF_EVENT("CreateShader (HS/DS/CS)");
 	xrCriticalSectionGuard guard(creationGuard);
 	ShaderTypeTraits<T>::MapType& sh_map = GetShaderMap<ShaderTypeTraits<T>::MapType>();
 	LPSTR N = LPSTR(name);
@@ -104,10 +107,9 @@ inline T* CResourceManager::CreateShader(const char* name)
 		// Open file
 		string_path cname;
 		strconcat(sizeof(cname), cname, ::Render->getShaderPath(),/*name*/shName, ShaderTypeTraits<T>::GetShaderExt());
-		FS.update_path(cname, "$game_shaders$", cname);
 
 		// duplicate and zero-terminate
-		IReader* file = FS.r_open(cname);
+		IReader* file = shader_patches::open(cname);
 		R_ASSERT2(file, cname);
 
 		// Select target

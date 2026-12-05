@@ -64,6 +64,7 @@
 #include "smart_cover_animation_planner.h"
 #include "smart_cover_planner_target_selector.h"
 #include "../../../xrEngine/CameraBase.h"
+#include "../../lua_sampler.h"
 
 #ifdef DEBUG
 #	include "../../alife_simulator.h"
@@ -964,6 +965,7 @@ void CAI_Stalker::net_Import(NET_Packet& P)
 void CAI_Stalker::update_object_handler()
 {
 	PROF_EVENT("AI: [Stalker] Update Handler");
+	mt_timed_sum t(mt_t_stalker_items);
 	if (!g_Alive())
 		return;
 
@@ -1119,6 +1121,7 @@ float NPCsLookAtActorMinDistance = 3.5f;
 void CAI_Stalker::shedule_Update(u32 DT)
 {
 	PROF_EVENT("CAI_Stalker::shedule_Update");
+	lua_sampler::scoped_update sampled(lua_sampler::npc, cNameSect().c_str());
 	// Optimization update
 //	if (Device.dwFrame % 2) return;
 
