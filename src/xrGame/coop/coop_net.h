@@ -23,7 +23,8 @@ namespace net
 // A world change to every player who sees it: in the world (live), queued for one that is loading. `except` skips one peer
 // (the originator of a relayed message). The co-op host: every player, the host player too over the LocalLink unless
 // `except` is 0 (the link passes only the messages moved onto it, link_enabled). The world server: the players a
-// broadcast of this type reaches (levels::passes_to) and the bridges of the map servers. A map server: the players of its map.
+// broadcast of this type reaches (passes_to in srv/coop_srv_mode.cpp) and the bridges of the map servers. A map server: the
+// players of its map.
 void host_broadcast(Msg type, const Writer& payload, Lane lane = Lane::Reliable, PeerId except = kInvalidPeer);
 // A state stream (unreliable, nothing queued) to the players of this process's map: the same audience rule.
 void host_stream(Msg type, const Writer& payload, PeerId except = kInvalidPeer);

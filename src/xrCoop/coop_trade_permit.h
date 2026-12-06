@@ -1,21 +1,21 @@
-// Anomaly Coop - remote trade through a concrete trading computer (Dev 57 G6-3, review m23:3; Gadgets for Hideout Furniture,
-// bind_trading_computer.script: it lists traders up to 150 m away and opens the stock trade with one of them).
+// Anomaly Coop - remote trade through a terminal: an object of the world that lists traders far away and opens the stock trade
+// with one of them.
 //
 // Without a permit nothing changes: a client's deal needs the stock talk and his character by the trader on the decider
 // (coop_trade.cpp host_apply: kTradeReach), and his window closes 3 m from the trader (CUIActorMenu::CheckDistance). Remote
 // trade with any NPC stays impossible.
 //
-// The permit: the decider of the player's level (co-op: the host; server: the map server of his level) issues it after its Lua
-// (coop_mods_trade_computer.script, request mods.tcomp_permit) checked a real trading computer, the player at it and the trader
-// it lists. The engine takes that grant as the player's trade window with that trader opens on the decider (ReqContainer),
-// keeps it per player (one each), and drops it when that window closes, the player leaves, the world changes or it expires.
-// A deal with that trader then needs, instead of the talk and the reach to the trader: the same player, the same trader, the
-// permit not expired and his character still at the computer (the reach of the permit, at most kMaxReach). A wounded trader,
-// the items, the prices and the money are checked as for every deal.
+// The permit: the decider of the player's level (co-op: the host; server: the map server of his level) issues it from the
+// grant of the script bound to the point trade_grant (coop_lua_hooks.h), which checked a real terminal, the player at it and
+// the trader it lists. The engine takes that grant as the player's trade window with that trader opens on the decider
+// (ReqContainer), keeps it per player (one each), and drops it when that window closes, the player leaves, the world changes
+// or it expires. A deal with that trader then needs, instead of the talk and the reach to the trader: the same player, the
+// same trader, the permit not expired and his character still at the terminal (the reach of the permit, at most kMaxReach).
+// A wounded trader, the items, the prices and the money are checked as for every deal.
 //
-// The player's own window: beyond the stock 3 m from the trader it stays open only for the granted trader, before the grant
-// runs out, while his actor stands within the stock 3 m of the computer (window_keeps). The engine asks it from the hook of
-// CUIActorMenu::CheckDistance (coop_trade.cpp keeps_trade_window).
+// The player's own window: beyond the stock 3 m from the trader it stays open only for the trader the script bound to the
+// point trade_window granted, before the grant runs out, while his actor stands within the stock 3 m of the terminal
+// (window_keeps). The engine asks it from the hook of CUIActorMenu::CheckDistance (coop_trade.cpp keeps_trade_window).
 //
 // Every number out of Lua goes through object_of / ttl_of / reach_of: whole ids 1..0xfffe, finite positive times and reaches,
 // clamped to kMaxTtlMs and kMaxReach.
@@ -26,15 +26,17 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "coop_ids.h"
+
 namespace coop
 {
 namespace trade_permit
 {
-constexpr uint16_t kNoObject = 0xffff;
+constexpr uint16_t kNoObject = kNoId;
 constexpr uint32_t kNoPlayer = 0xFFFFFFFFu;
 constexpr uint64_t kMaxTtlMs = 600000; // 10 min: a trade window after a talk lives as long (talks::kTradeAfterTalkMs)
-constexpr float kMaxReach = 6.f; // the player's character by the computer on the decider: the window's 3 m and the lag (kTradeReach)
-constexpr float kWindowReach = 3.f; // the player's own window: the stock 3 m of CUIActorMenu::CheckDistance, from the computer
+constexpr float kMaxReach = 6.f; // the player's character by the terminal on the decider: the window's 3 m and the lag (kTradeReach)
+constexpr float kWindowReach = 3.f; // the player's own window: the stock 3 m of CUIActorMenu::CheckDistance, from the terminal
 constexpr size_t kMaxPermits = 64; // one per player; more players than this never sit in one session
 
 // An object id as Lua gives it (a number): a whole number 1..0xfffe, else kNoObject. 0 is the decider's own actor.
@@ -70,20 +72,20 @@ inline uint64_t expiry(uint64_t now, uint64_t ttl)
 struct Permit
 {
 	uint32_t player = kNoPlayer;
-	uint16_t computer = kNoObject;
+	uint16_t terminal = kNoObject;
 	uint16_t trader = kNoObject;
 	uint64_t expires = 0; // the decider's clock, ms
-	float reach = 0.f; // the player's character to the computer, at most
+	float reach = 0.f; // the player's character to the terminal, at most
 };
 
-// What the decider sees at a deal. to_computer: the player's character to the permit's computer in metres; negative or NaN:
-// not measured (no computer here, no character).
+// What the decider sees at a deal. to_terminal: the player's character to the permit's terminal in metres; negative or NaN:
+// not measured (no terminal here, no character).
 struct Facts
 {
 	uint32_t player = kNoPlayer;
 	uint16_t trader = kNoObject;
 	uint64_t now = 0;
-	float to_computer = -1.f;
+	float to_terminal = -1.f;
 };
 
 enum class Verdict : uint8_t
@@ -93,8 +95,8 @@ enum class Verdict : uint8_t
 	OtherPlayer,
 	OtherTrader, // a permit for another trader: this one keeps the stock rules
 	Expired,
-	NoComputer,
-	FarFromComputer,
+	NoTerminal,
+	FarFromTerminal,
 };
 
 inline bool granted(Verdict v) { return v == Verdict::Granted; }
@@ -108,8 +110,8 @@ inline const char* verdict_name(Verdict v)
 	case Verdict::OtherPlayer: return "another player's";
 	case Verdict::OtherTrader: return "another trader";
 	case Verdict::Expired: return "expired";
-	case Verdict::NoComputer: return "no computer";
-	case Verdict::FarFromComputer: return "far from the computer";
+	case Verdict::NoTerminal: return "no terminal";
+	case Verdict::FarFromTerminal: return "far from the terminal";
 	default: return "?";
 	}
 }
@@ -124,10 +126,10 @@ inline Verdict judge(const Permit* p, const Facts& f)
 		return Verdict::OtherTrader;
 	if (f.now >= p->expires)
 		return Verdict::Expired;
-	if (!(f.to_computer >= 0.f)) // NaN too
-		return Verdict::NoComputer;
-	if (f.to_computer > p->reach)
-		return Verdict::FarFromComputer;
+	if (!(f.to_terminal >= 0.f)) // NaN too
+		return Verdict::NoTerminal;
+	if (f.to_terminal > p->reach)
+		return Verdict::FarFromTerminal;
 	return Verdict::Granted;
 }
 
@@ -135,17 +137,17 @@ inline Verdict judge(const Permit* p, const Facts& f)
 class Book
 {
 public:
-	// A bad field (seat 0 or no player, an id outside 1..0xfffe, the computer = the trader, no time, no reach) keeps nothing.
+	// A bad field (seat 0 or no player, an id outside 1..0xfffe, the terminal = the trader, no time, no reach) keeps nothing.
 	// A player's new permit replaces his old one. Expired permits make room; a book full of live ones refuses.
-	bool issue(uint32_t player, uint16_t computer, uint16_t trader, uint64_t now, uint64_t ttl_ms, float reach)
+	bool issue(uint32_t player, uint16_t terminal, uint16_t trader, uint64_t now, uint64_t ttl_ms, float reach)
 	{
 		const uint64_t ttl = ttl_ms > kMaxTtlMs ? kMaxTtlMs : ttl_ms;
-		if (player == 0 || player == kNoPlayer || computer == 0 || computer == kNoObject || trader == 0 ||
-		    trader == kNoObject || computer == trader || ttl == 0 || !(reach > 0.f) || std::isinf(reach))
+		if (player == 0 || player == kNoPlayer || terminal == 0 || terminal == kNoObject || trader == 0 ||
+		    trader == kNoObject || terminal == trader || ttl == 0 || !(reach > 0.f) || std::isinf(reach))
 			return false;
 		Permit p;
 		p.player = player;
-		p.computer = computer;
+		p.terminal = terminal;
 		p.trader = trader;
 		p.expires = expiry(now, ttl);
 		p.reach = reach > kMaxReach ? kMaxReach : reach;
@@ -212,31 +214,31 @@ private:
 // The player's machine: what its Lua was granted for one trade window (its own clock and numbering).
 struct Window
 {
-	uint16_t computer = kNoObject;
+	uint16_t terminal = kNoObject;
 	uint16_t trader = kNoObject;
 	uint64_t until = 0;
 };
 
-// The grant as Lua gives it (coop_mods_trade_computer.window_grant): the computer's id and the ms left. A bad value: no grant.
-inline Window window_of(uint16_t trader, double computer, double ms_left, uint64_t now)
+// The grant as Lua gives it (the trade_window point): the terminal's id and the ms left. A bad value: no grant.
+inline Window window_of(uint16_t trader, double terminal, double ms_left, uint64_t now)
 {
 	Window w;
-	const uint16_t c = object_of(computer);
+	const uint16_t c = object_of(terminal);
 	const uint64_t ttl = ttl_of(ms_left);
 	if (c == kNoObject || trader == kNoObject || trader == 0 || c == trader || !ttl)
 		return w;
-	w.computer = c;
+	w.terminal = c;
 	w.trader = trader;
 	w.until = expiry(now, ttl);
 	return w;
 }
 
 // The stock window closes 3 m from the trader. With the grant for this trader, before it runs out, it stays open while the
-// player's actor stands within the stock 3 m of the computer instead. to_computer negative or NaN: the computer is gone.
-inline bool window_keeps(const Window& w, uint16_t partner, uint64_t now, float to_computer)
+// player's actor stands within the stock 3 m of the terminal instead. to_terminal negative or NaN: the terminal is gone.
+inline bool window_keeps(const Window& w, uint16_t partner, uint64_t now, float to_terminal)
 {
-	return w.computer != kNoObject && w.trader != kNoObject && w.trader == partner && now < w.until && to_computer >= 0.f &&
-	    to_computer <= kWindowReach;
+	return w.terminal != kNoObject && w.trader != kNoObject && w.trader == partner && now < w.until && to_terminal >= 0.f &&
+	    to_terminal <= kWindowReach;
 }
 } // namespace trade_permit
 } // namespace coop

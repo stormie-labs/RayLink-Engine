@@ -11,6 +11,7 @@
 #include "Dosimeter.h"
 #include "ui\UIStatic.h"
 #include "Actor.h"
+#include "coop/coop_hud_motion.h" // Anomaly Coop: a screen bone the HUD model lacks
 
 #define MAX_RAD 5000.f
 
@@ -114,6 +115,7 @@ void CUIDosimeter::GetUILocatorMatrix(Fmatrix& _m)
 {
 	Fmatrix trans = m_parent->HudItemData()->m_item_transform;
 	u16 bid = m_parent->HudItemData()->m_model->LL_BoneID("cover");
+	bid = coop::hud_models::item_bone(m_parent->HudItemData()->m_model, bid, m_parent->HudItemData()->m_sect_name.c_str(), "cover"); // coop: a screen bone the model lacks is read from its root bone
 	Fmatrix cover_bone = m_parent->HudItemData()->m_model->LL_GetTransform(bid);
 	_m.mul(trans, cover_bone);
 	_m.mulB_43(m_map_attach_offset);

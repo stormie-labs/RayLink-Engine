@@ -9,7 +9,8 @@
 #include "stdafx.h"
 #include "alife_switch_manager.h"
 #include "coop/coop_entities.h"
-#include "xrCoop/coop_mode.h" // Anomaly Coop: the session's mode answers the hooks below (docs/MODES.md section 4)
+#include "coop/coop_spawn_commit.h" // coop: online switches wait for their local spawn result
+#include "xrCoop/coop_mode.h" // coop: the session's mode answers the hooks below (docs/MODES.md section 4)
 #include "xrServer_Objects_ALife.h"
 #include "alife_graph_registry.h"
 #include "alife_object_registry.h"
@@ -48,6 +49,7 @@ CALifeSwitchManager::~CALifeSwitchManager()
 
 void CALifeSwitchManager::add_online(CSE_ALifeDynamicObject* object, bool update_registries)
 {
+	coop::spawn_commit::SwitchScope spawn_commit(object, update_registries); // coop: seal the spawn after stock registry work
 	START_PROFILE("ALife/switch/add_online")
 		VERIFY((ai().game_graph().vertex(object->m_tGraphID)->level_id() == graph().level().level_id()));
 
@@ -75,6 +77,7 @@ void CALifeSwitchManager::add_online(CSE_ALifeDynamicObject* object, bool update
 
 void CALifeSwitchManager::remove_online(CSE_ALifeDynamicObject* object, bool update_registries)
 {
+	coop::spawn_commit::forget(object->ID); // coop: cancel the local spawn before the ID can be reused
 	START_PROFILE("ALife/switch/remove_online")
 		object->m_bOnline = false;
 
@@ -112,9 +115,9 @@ void CALifeSwitchManager::switch_online(CSE_ALifeDynamicObject* object)
 //	if (psAI_Flags.test(aiALife))
 		Msg						("[LSS][%d] Going online [%d][%s][%d] ([%f][%f][%f] : [%f][%f][%f]), on '%s'",Device.dwFrame,Device.dwTimeGlobal,object->name_replace(), object->ID,VPUSH(graph().actor()->o_Position),VPUSH(object->o_Position), "*SERVER*");
 #endif
-		if (coop::mode().online_elsewhere(object->ID)) return; // Anomaly Coop: a map server computes it, nothing of it is here
+		if (coop::mode().online_elsewhere(object->ID)) return; // coop: a map server computes it, nothing of it is here
 		object->switch_online();
-		coop::entities::host_on_switch(object, true); // Anomaly Coop
+		coop::spawn_commit::after_stock_online(object); // coop: publication of tracked switches belongs to spawn commit
 	STOP_PROFILE
 }
 
@@ -125,10 +128,11 @@ void CALifeSwitchManager::switch_offline(CSE_ALifeDynamicObject* object)
 //	if (psAI_Flags.test(aiALife))
 		Msg							("[LSS][%d] Going offline [%d][%s][%d] ([%f][%f][%f] : [%f][%f][%f]), on '%s'",Device.dwFrame,Device.dwTimeGlobal,object->name_replace(), object->ID,VPUSH(graph().actor()->o_Position),VPUSH(object->o_Position), "*SERVER*");
 #endif
-		if (coop::mode().online_elsewhere(object->ID)) return; // Anomaly Coop: a map server computes it, nothing of it is here
+		if (coop::mode().online_elsewhere(object->ID)) return; // coop: a map server computes it, nothing of it is here
+		const bool publish = coop::spawn_commit::needs_offline_publication(object); // coop: do not retract an unpublished switch
 		object->switch_offline();
-		coop::entities::host_on_switch(object, false); // Anomaly Coop
-		coop::mode().switched_offline(object->ID); // Anomaly Coop: a map server gives it back to the world server
+		coop::spawn_commit::stock_offline(object, publish); // coop: close the spawn attempt before publishing offline
+		coop::mode().switched_offline(object->ID); // coop: a map server gives it back to the world server
 	STOP_PROFILE
 }
 

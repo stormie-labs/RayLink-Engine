@@ -1,5 +1,5 @@
 // Кооп: только там, где хост играет сам (docs/MODES.md)
-// Anomaly Coop — Steam, the co-op's only (docs/MODES.md section 8; INTEG-C, rv_A-S6-E-net fix 1). The co-op layer
+// Anomaly Coop — Steam, the co-op's only (docs/MODES.md section 8). The co-op layer
 // (coop_hostplay_mode.cpp) asks these; nothing of the Core includes this file.
 #pragma once
 

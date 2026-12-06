@@ -11,7 +11,10 @@
 #include <bcrypt.h>
 
 #include "coop_session.h"
+#include "coop_bucket.h"
+#include "coop_hash.h" // fnv1a32: player_key_hash
 #include "coop_limits.h"
+#include "coop_lua_errors.h" // LogBudget
 #include "coop_transport.h"
 
 #include <algorithm>
@@ -22,7 +25,9 @@
 #include <deque>
 #include <iterator>
 #include <map>
+#include <optional>
 #include <set>
+#include <utility>
 
 #pragma comment(lib, "bcrypt.lib")
 
@@ -47,6 +52,10 @@ constexpr uint32_t kDefaultPeerTimeoutMs = 15000;
 // new connection with the same key. A live link is pinged every 500 ms (Transport::ms_since_receive), a game that
 // crashed or was closed is silent; restarting a game takes longer than this.
 constexpr uint32_t kReplaceSilentLinkMs = 3000;
+// A stretch in which this process did not pump its transport and its peers heard nothing for this long gets a line: twice ENet's
+// ping interval, the shortest silence a peer's own count can show.
+constexpr uint32_t kStallLineMs = 1000;
+constexpr uint64_t kStallLineBurst = 20; // such lines in a session before the budget thins them (lua_errors::LogBudget)
 
 uint64_t steady_ms()
 {
@@ -169,13 +178,11 @@ struct InBlob
 	std::vector<uint8_t> data;
 };
 
-// R2 I4: a token bucket of one message type from one client.
+// A client's token bucket of one message type (Session::limit_rate), and whether a drop of it was logged yet.
 struct RateBucket
 {
-	bool started = false;
+	TokenBucket bucket;
 	bool logged = false;
-	double tokens = 0.;
-	uint64_t at = 0;
 };
 
 // One transport connection (host: every remote peer; client: the host).
@@ -185,6 +192,8 @@ struct Conn
 	net::PeerHandle peer = nullptr;
 	PeerInfo info;
 	bool hello_seen = false;
+	std::unique_ptr<HelloMsg> pending_hello; // host waits for this connection's single rules echo
+	std::optional<ContentRules> compared_rules; // final rules sent by the host
 	uint64_t created_ms = 0;
 	std::deque<OutBlob> out_blobs;
 	std::map<uint32_t, InBlob> in_blobs;
@@ -195,6 +204,11 @@ struct Conn
 	uint64_t in_due[size_t(Lane::Count)] = {};
 	bool trunk = false; // host: a connection of another Hello role than a player's, admitted by the part (SessionPart::admit)
 	bool carried = false; // a carried host: its peer, no transport of his own (SessionPart::carry, Owner::carried_join)
+	// The lines this connection logs once: a send the transport refused; its messages dropped as made in an older world (once
+	// per epoch it is in); messages not sent to it while it is in an older world (once per its epoch and the host's).
+	bool send_fail_logged = false;
+	std::set<uint32_t> stale_in_logged;
+	std::set<std::pair<uint32_t, uint32_t>> stale_out_logged;
 };
 
 struct PeerListNotice
@@ -232,7 +246,14 @@ struct Session::Impl final : SessionPart::Owner
 	Conn* m_server = nullptr; // client: connection to the host
 
 	// host
-	uint64_t m_host_fp = 0;
+	// The host manifest is fixed for the session. A mismatch reports the same entries that produced the fingerprint.
+	struct ContentComparison
+	{
+		ContentRules rules;
+		ManifestView entries;
+		uint64_t fingerprint;
+	};
+	std::deque<ContentComparison> m_content_comparisons;
 	uint64_t m_session_token = 0;
 	uint32_t m_max_players = 0; // host(): its config's (F5-SEAT-1: the mode says it); Session::max_players
 	// host without a part: the console lines refused after the rate limit, for the life of this Session (the throttle of their log)
@@ -264,14 +285,39 @@ struct Session::Impl final : SessionPart::Owner
 	std::map<PeerId, PeerInfo> m_remote; // other players, from PeerList
 	bool m_self_host_rights = false; // protocol 31: the PeerList flag Operator on this client's own row
 	std::string m_server_text;
-	bool m_deadline_set = false;
-	uint64_t m_deadline = 0;
+	bool m_door_set = false;
+	uint64_t m_door_since = 0; // the first update of this connection attempt: the door's wait counts from here
+	bool m_busy_told = false; // the line "the host's game is busy" was written for this attempt
 	bool m_transport_up = false;
 	std::string m_end_code = kEndLost;
+	// What a lost link's words say (connect_stage::lost_text): the last message taken from the host and when, and this process's
+	// last stretch without service (its peers heard nothing) and the update that ended it.
+	bool m_heard_any = false;
+	uint16_t m_heard_type = 0;
+	uint64_t m_heard_at = 0;
+	uint64_t m_own_quiet_ms = 0;
+	uint64_t m_own_quiet_at = 0;
 
 	std::map<uint16_t, Handler> m_handlers;
-	std::set<uint16_t> m_logged_unknown;
-	std::set<std::string> m_logged_once;
+	// The lines the session logs once until it ends (hard_stop forgets them), by kind and by what they are about: a message
+	// type, a peer id, a pair of world epochs (made in << 32 | the host's). A connection keeps its own (Conn).
+	enum class Once : uint8_t
+	{
+		UnknownType, // a core message nobody knows, or a game message without a handler
+		NoPeerTunnel, // a Tunnel of a peer who is no player of a carried host's level
+		NoPeerSend, // send() to a peer who is not joined
+		ClientSendPeer, // a client's send() to another than the host
+		HeldEvict, // the world gate's queue is full
+		ServiceError, // ENet reported an error
+		LocalInRefused,
+		LocalOutRefused,
+		LocalInNoHandler,
+		LocalOutNoHandler,
+		LocalStale, // the LocalLink dropped messages of an older world
+	};
+	std::set<std::pair<Once, uint64_t>> m_logged;
+	std::set<std::string> m_logged_malformed; // a carried peer's malformed messages, by what was wrong
+	lua_errors::LogBudget m_stall_lines{kStallLineBurst}; // keep_owner_stall; a new session starts it again (hard_stop)
 	std::map<uint16_t, MsgStats> m_stats;
 	uint32_t m_next_blob_id = 1;
 
@@ -295,6 +341,8 @@ struct Session::Impl final : SessionPart::Owner
 
 	// Level-change review: game messages for a world that is not there (coop_world_gate.h)
 	std::function<wgate::World()> m_world_fn;
+	std::function<uint16_t()> m_world_level;
+	online_reconcile::MarkerFence m_online_set_fence;
 	wgate::HoldQueue m_held;
 	bool m_gap_open = false; // the world was missing when a game message was due, and is not back yet
 	uint64_t m_gaps = 0;
@@ -329,7 +377,7 @@ struct Session::Impl final : SessionPart::Owner
 		}
 	}
 
-	bool first_time(const std::string& key) { return m_logged_once.insert(key).second; }
+	bool first_time(Once kind, uint64_t about = 0) { return m_logged.insert({kind, about}).second; }
 
 	void emit(std::function<void()> fn) override { m_pending.push_back(std::move(fn)); }
 
@@ -379,7 +427,7 @@ struct Session::Impl final : SessionPart::Owner
 			const auto it = m_joined.find(from);
 			if (!m_carrier || it == m_joined.end() || size < 2)
 			{
-				if (first_time("virt-nopeer" + std::to_string(from)))
+				if (first_time(Once::NoPeerTunnel, from))
 					logf("a Tunnel of peer %u, who is no player of this level: dropped", unsigned(from));
 				return;
 			}
@@ -445,6 +493,7 @@ struct Session::Impl final : SessionPart::Owner
 	// ------------------------------------------------------------------ the world gate
 
 	wgate::World world_of() const { return m_world_fn ? m_world_fn() : wgate::World::Up; }
+	uint16_t world_level() const { return m_world_level ? m_world_level() : kNoLevel; }
 
 	// The handler of a game message, as game_message() always called it; F3a T4: one the session sent the host player
 	// (serial kToLocalPlayer) runs his handler on the LocalLink.
@@ -482,6 +531,9 @@ struct Session::Impl final : SessionPart::Owner
 			logf("no world here right now (a level is being built or torn down): game messages that need one wait for it, "
 				 "the first is %s",
 				msg_name(type));
+		else if (world == wgate::World::Joining)
+			logf("world joining: current lifecycle messages wait, other messages that need a world are dropped, first is %s",
+				msg_name(type));
 		else
 			logf("this machine is not in the host's world: game messages that need one are dropped, the first is %s",
 				msg_name(type));
@@ -508,7 +560,8 @@ struct Session::Impl final : SessionPart::Owner
 		if (m_held.empty())
 			return;
 		m_held.drain(
-			m_epoch, m_now, [this] { return m_role != Role::None && world_of() == wgate::World::Up; },
+			online_reconcile::Stamp{m_epoch, m_role == Role::Client ? world_level() : kNoLevel}, m_now,
+			[this] { return m_role != Role::None && world_of() == wgate::World::Up; },
 			[this](wgate::Held& h) {
 				if (h.conn == kFromLocalPlayer || h.conn == kToLocalPlayer) // F3a T4: the host player, both ways
 				{
@@ -536,7 +589,7 @@ struct Session::Impl final : SessionPart::Owner
 		});
 	}
 
-	void deliver_game(uint16_t type, PeerId from, uint64_t serial, uint32_t epoch,
+	void deliver_game(uint16_t type, PeerId from, uint64_t serial, online_reconcile::Stamp received,
 		const std::shared_ptr<std::vector<uint8_t>>& data)
 	{
 		wgate::World world = world_of();
@@ -546,15 +599,22 @@ struct Session::Impl final : SessionPart::Owner
 			close_gap();
 			world = world_of(); // a replayed handler may have started something
 		}
-		switch (wgate::decide(wgate::need_of(static_cast<Msg>(type)), world))
+		const Msg msg = static_cast<Msg>(type);
+		const bool joining_lifecycle = world == wgate::World::Joining && wgate::lifecycle(msg);
+		const online_reconcile::Stamp current{m_epoch,
+			joining_lifecycle || received.level != kNoLevel ? world_level() : kNoLevel};
+		switch (wgate::decide(msg, world, received, current))
 		{
 		case wgate::Act::Run:
 			run_handler(type, from, serial, data);
 			break;
 		case wgate::Act::Drop:
 			++m_stats[type].world_dropped;
-			++m_gap_dropped;
-			open_gap(type, world);
+			if (world != wgate::World::Up)
+			{
+				open_gap(type, world);
+				++m_gap_dropped;
+			}
 			break;
 		case wgate::Act::Hold:
 		{
@@ -562,11 +622,12 @@ struct Session::Impl final : SessionPart::Owner
 			wgate::Held h;
 			h.conn = serial;
 			h.type = type;
-			h.epoch = epoch;
+			h.epoch = received.epoch;
+			h.level = joining_lifecycle ? received.level : kNoLevel;
 			h.at_ms = m_now;
 			h.bytes = data;
 			open_gap(type, world);
-			if (m_held.push(std::move(h)) && first_time("held-evict"))
+			if (m_held.push(std::move(h)) && first_time(Once::HeldEvict))
 				logf("the queue of waiting game messages is full (%u entries, %u KiB): the oldest go first",
 					unsigned(m_held.limits().max_entries), unsigned(m_held.limits().max_bytes / 1024));
 			break;
@@ -599,12 +660,12 @@ struct Session::Impl final : SessionPart::Owner
 		c->peer = peer;
 		c->created_ms = m_now;
 		if (peer)
-			net::Transport::set_user(peer, c.get());
+			m_tp.set_user(peer, c.get());
 		m_conns.push_back(std::move(c));
 		return m_conns.back().get();
 	}
 
-	Conn* conn_of(net::PeerHandle peer) { return static_cast<Conn*>(net::Transport::user(peer)); }
+	Conn* conn_of(net::PeerHandle peer) { return static_cast<Conn*>(m_tp.user(peer)); }
 
 	Conn* find_serial(uint64_t serial)
 	{
@@ -617,7 +678,7 @@ struct Session::Impl final : SessionPart::Owner
 	void drop_conn(Conn* c)
 	{
 		if (c->peer)
-			net::Transport::set_user(c->peer, nullptr);
+			m_tp.set_user(c->peer, nullptr);
 		for (auto it = m_joined.begin(); it != m_joined.end();)
 			it = (it->second == c) ? m_joined.erase(it) : std::next(it);
 		for (auto it = m_trunks.begin(); it != m_trunks.end();)
@@ -690,9 +751,49 @@ struct Session::Impl final : SessionPart::Owner
 			m_out_q.emplace(due, OutItem{c.serial, lane, std::move(pkt)});
 			return;
 		}
-		if (!m_tp.send(c.peer, lane, std::move(pkt)) && first_time("sendfail" + std::to_string(c.serial)))
-			logf("send %s to connection %llu failed (peer not connected)", msg_name(type),
-				static_cast<unsigned long long>(c.serial));
+		if (!m_tp.send(c.peer, lane, std::move(pkt)))
+			send_failed(c, type);
+	}
+
+	void send_failed(Conn& c, uint16_t type)
+	{
+		if (c.send_fail_logged)
+			return;
+		c.send_fail_logged = true;
+		logf("send %s to connection %llu failed (peer not connected)", msg_name(type), static_cast<unsigned long long>(c.serial));
+	}
+
+	// A host's message to the connections of `conns` (but `except`) that may have it, in their order: each as send_packet
+	// sends it, the packet built once for all whom the transport takes it for at once (no NetSim, nothing waiting before it,
+	// and a lane that counts no bytes per connection; a carried peer is the carrier's).
+	void send_each(const std::map<PeerId, Conn*>& conns, PeerId except, Lane lane, uint16_t type, const Writer& w,
+		std::optional<net::Transport::Fanout>& fanout)
+	{
+		const bool shared = lane != Lane::Bulk && !m_sim.enabled() && m_out_q.empty() && m_tp.active();
+		for (const auto& kv : conns)
+		{
+			if (kv.first == except || !may_send(*kv.second, static_cast<Msg>(type)))
+				continue;
+			Conn& c = *kv.second;
+			if (!shared || c.carried || !c.peer)
+			{
+				send_packet(c, lane, type, w.ptr(), w.size(), nullptr, 0, false);
+				continue;
+			}
+			count_sent(type, 2 + w.size());
+			if (!fanout)
+			{
+				fanout.emplace(m_tp, lane, net::Transport::make_packet(lane, type, w.ptr(), w.size(), nullptr, 0, nullptr));
+				if (!*fanout)
+				{
+					fanout.reset();
+					logf("cannot allocate packet %s (%zu bytes)", msg_name(type), 2 + w.size());
+					continue;
+				}
+			}
+			if (!fanout->send(c.peer))
+				send_failed(c, type);
+		}
 	}
 
 	// A carried host: a game message to one of its peers goes through the carrier, as its part wraps it (SessionPart::carry). Core
@@ -766,6 +867,12 @@ struct Session::Impl final : SessionPart::Owner
 		}
 		const uint16_t type = uint16_t(bytes[0] | (uint16_t(bytes[1]) << 8));
 		count_recv(type, bytes.size());
+		if (&c == m_server) // a client: the last thing heard from the host, for the words of a lost link
+		{
+			m_heard_any = true;
+			m_heard_type = type;
+			m_heard_at = m_now;
+		}
 
 		if (type >= uint16_t(Msg::GameBase))
 		{
@@ -782,6 +889,26 @@ struct Session::Impl final : SessionPart::Owner
 				host_hello(c, r);
 			else
 				malformed(c, "unexpected Hello");
+			break;
+		case Msg::ContentRules:
+			if (!host)
+			{
+				client_content_rules(c, r);
+			}
+			else
+			{
+				malformed(c, "unexpected ContentRules");
+			}
+			break;
+		case Msg::ContentFp:
+			if (host)
+			{
+				host_content_fp(c, r);
+			}
+			else
+			{
+				malformed(c, "unexpected ContentFp");
+			}
 			break;
 		case Msg::Welcome:
 			if (!host)
@@ -829,7 +956,7 @@ struct Session::Impl final : SessionPart::Owner
 				malformed(c, "unexpected OperatorCommand");
 			break;
 		default:
-			if (m_logged_unknown.insert(type).second)
+			if (first_time(Once::UnknownType, type))
 				logf("unknown core message %s dropped", msg_name(type));
 			if (host)
 				malformed(c, "unknown core message type");
@@ -874,7 +1001,7 @@ struct Session::Impl final : SessionPart::Owner
 			// R2 I1: made in a world that is gone (the client has not rejoined yet): not for this one.
 			if (c.epoch != m_epoch)
 			{
-				if (first_time("stale-in" + std::to_string(c.serial) + ":" + std::to_string(c.epoch)))
+				if (c.stale_in_logged.insert(c.epoch).second)
 					logf("host: %s from peer %u dropped: made in world epoch %u, the host is in world epoch %u",
 						msg_name(type), unsigned(c.info.id), unsigned(c.epoch), unsigned(m_epoch));
 				return;
@@ -889,16 +1016,18 @@ struct Session::Impl final : SessionPart::Owner
 		}
 		if (m_handlers.find(type) == m_handlers.end())
 		{
-			if (m_logged_unknown.insert(type).second)
+			if (first_time(Once::UnknownType, type))
 				logf("no handler for message %s (0x%04X), dropping", msg_name(type), unsigned(type));
 			return;
 		}
 		const PeerId from = peer_id_of(c);
 		auto data = std::make_shared<std::vector<uint8_t>>(std::move(bytes));
 		const uint64_t serial = c.serial;
-		const uint32_t epoch = m_epoch; // host: c.epoch == m_epoch here (checked above)
+		// The client knows the target from its own join state, not from entity ids in the payload.
+		const online_reconcile::Stamp received{m_epoch,
+			!host && wgate::lifecycle(static_cast<Msg>(type)) && world_of() == wgate::World::Joining ? world_level() : kNoLevel};
 		// Level-change review: the handler runs when the world it needs is there (deliver_game, coop_world_gate.h)
-		emit([this, type, from, serial, epoch, data] { deliver_game(type, from, serial, epoch, data); });
+		emit([this, type, from, serial, received, data] { deliver_game(type, from, serial, received, data); });
 	}
 
 	// ------------------------------------------------------------------ F3a T4: the LocalLink of the host player
@@ -913,7 +1042,7 @@ struct Session::Impl final : SessionPart::Owner
 		const MsgSender sender = msg_sender(msg);
 		if (sender == MsgSender::TrunkOnly || sender == (to_server ? MsgSender::HostOnly : MsgSender::ClientOnly))
 		{
-			if (first_time(std::string(to_server ? "local-in-refused" : "local-out-refused") + std::to_string(type)))
+			if (first_time(to_server ? Once::LocalInRefused : Once::LocalOutRefused, type))
 				logf(to_server ? "host: %s from the host player over the local link refused: a client does not send it"
 							   : "host: %s to the host player over the local link refused: a client does not take it",
 					msg_name(type));
@@ -922,7 +1051,7 @@ struct Session::Impl final : SessionPart::Owner
 		const bool handled = to_server ? m_handlers.find(type) != m_handlers.end() : bool(m_local->handler(msg));
 		if (!handled)
 		{
-			if (first_time(std::string(to_server ? "local-in-nohandler" : "local-out-nohandler") + std::to_string(type)))
+			if (first_time(to_server ? Once::LocalInNoHandler : Once::LocalOutNoHandler, type))
 				logf(to_server ? "no handler for message %s (0x%04X) of the host player, dropping"
 							   : "the host player has no handler for message %s (0x%04X), dropping",
 					msg_name(type), unsigned(type));
@@ -936,7 +1065,7 @@ struct Session::Impl final : SessionPart::Owner
 		data->insert(data->end(), payload.begin(), payload.end());
 		const uint64_t serial = to_server ? kFromLocalPlayer : kToLocalPlayer;
 		const uint32_t epoch = m_epoch;
-		emit([this, type, serial, epoch, data] { deliver_game(type, kHostPeer, serial, epoch, data); });
+		emit([this, type, serial, epoch, data] { deliver_game(type, kHostPeer, serial, {epoch}, data); });
 	}
 
 	// Once per update while hosting: what each direction of the link had queued before this pump runs, the host player's
@@ -954,7 +1083,7 @@ struct Session::Impl final : SessionPart::Owner
 		m_local->drain_client(m_epoch, [this](LocalLink::Packet& p) { local_message(false, p.type, p.payload); });
 		const uint64_t stale = m_local->stats().stale - stale_before;
 		const uint32_t made_in = m_local->stats().stale_epoch;
-		if (stale && first_time("local-stale:" + std::to_string(made_in) + ":" + std::to_string(m_epoch)))
+		if (stale && first_time(Once::LocalStale, uint64_t(made_in) << 32 | m_epoch))
 			logf("host: %llu message(s) of the local link dropped: made in world epoch %u, the host is in world epoch %u",
 				static_cast<unsigned long long>(stale), unsigned(made_in), unsigned(m_epoch));
 		run_pending();
@@ -968,32 +1097,20 @@ struct Session::Impl final : SessionPart::Owner
 			m_local->set_epoch(epoch);
 	}
 
-	// R2 I4, host: true if the client may send one more `type` now (its token bucket); else counted, logged, false.
+	// Host: true if the client may send one more `type` now (its token bucket: one token a refill_ms, up to burst); else
+	// counted, logged, false.
 	bool within_rate(Conn& c, uint16_t type)
 	{
 		const auto rule = m_rates.find(type);
 		if (rule == m_rates.end())
 			return true;
 		RateBucket& b = c.rates[type];
-		const double burst = double(rule->second.burst);
-		if (!b.started)
-		{
-			b.started = true;
-			b.tokens = burst;
-			b.at = m_now;
-		}
-		else if (m_now > b.at)
-		{
-			b.tokens = std::min(burst, b.tokens + double(m_now - b.at) / double(rule->second.refill_ms));
-			b.at = m_now;
-		}
-		if (b.tokens >= 1.)
-		{
-			b.tokens -= 1.;
+		const double refill_ms = double(rule->second.refill_ms);
+		b.bucket.refill(m_now, double(rule->second.burst), [refill_ms](uint64_t elapsed) { return double(elapsed) / refill_ms; });
+		if (b.bucket.take())
 			return true;
-		}
-		const uint64_t drops = ++m_stats[type].rate_dropped; // T12 review (Ruling 18): every drop counts (coop_status)
-		// F2 T3b (Ruling F2-33): a drop is logged the first time per client and type, then at every 100th drop of the type
+		const uint64_t drops = ++m_stats[type].rate_dropped; // every drop counts (coop_status)
+		// a drop is logged the first time per client and type, then at every 100th drop of the type
 		if (!b.logged || drops % 100 == 0)
 		{
 			b.logged = true;
@@ -1005,14 +1122,13 @@ struct Session::Impl final : SessionPart::Owner
 		return false;
 	}
 
-	// R2 I1, host: a game message goes to a client only in the world epoch it is in; SessionReset tells it the new
-	// one. A client still in the old world must not apply the new world's changes to it.
-	bool may_send(const Conn& c, Msg type)
+	// Host: a game message goes to a client only in the world epoch it is in; SessionReset tells it the new one. A client
+	// still in the old world must not apply the new world's changes to it.
+	bool may_send(Conn& c, Msg type)
 	{
 		if (m_role != Role::Host || c.epoch == m_epoch || type == Msg::SessionReset)
 			return true;
-		if (first_time("stale-out" + std::to_string(c.serial) + ":" + std::to_string(c.epoch) + ":" +
-				std::to_string(m_epoch)))
+		if (c.stale_out_logged.insert({c.epoch, m_epoch}).second)
 			logf("host: game messages to peer %u are not sent until it rejoins: it is in world epoch %u, the host in "
 				 "world epoch %u (first: %s)",
 				unsigned(c.info.id), unsigned(c.epoch), unsigned(m_epoch), msg_name(type));
@@ -1078,7 +1194,7 @@ struct Session::Impl final : SessionPart::Owner
 		if (c.carried)
 		{
 			// a map server kicks nobody: the host's process checked him at receipt, this is a message of a bug
-			if (first_time(std::string("virt-malformed:") + what))
+			if (m_logged_malformed.insert(what).second)
 				logf("malformed message from virtual peer %u ignored: %s", unsigned(c.info.id), what);
 			return;
 		}
@@ -1104,7 +1220,7 @@ struct Session::Impl final : SessionPart::Owner
 			on_connect(ev.peer);
 			break;
 		case net::Event::Type::Disconnect:
-			on_disconnect(ev.peer);
+			on_disconnect(ev.peer, ev.goodbye);
 			break;
 		case net::Event::Type::Receive:
 		{
@@ -1124,8 +1240,8 @@ struct Session::Impl final : SessionPart::Owner
 		{
 			Conn* c = add_conn(peer);
 			c->info.state = PeerState::Connecting;
-			c->info.address = net::Transport::address_of(peer);
-			net::Transport::set_timeouts(peer, m_cfg.peer_timeout_ms);
+			c->info.address = m_tp.address_of(peer);
+			m_tp.set_timeouts(peer, m_cfg.peer_timeout_ms);
 			logf("host: transport connection %llu from %s", static_cast<unsigned long long>(c->serial),
 				c->info.address.c_str());
 			return;
@@ -1133,11 +1249,12 @@ struct Session::Impl final : SessionPart::Owner
 		if (m_role == Role::Client && m_server && m_server->peer == peer)
 		{
 			m_transport_up = true;
-			net::Transport::set_timeouts(peer, m_cfg.peer_timeout_ms);
+			m_tp.set_timeouts(peer, m_cfg.peer_timeout_ms);
 			HelloMsg h;
 			h.protocol = kProtocolVersion;
 			h.build_id = m_cfg.build_id;
-			h.content_fp = manifest_fingerprint(m_cfg.manifest);
+			h.rules = m_cfg.content_rules;
+			h.content_fp = content_fingerprint(m_cfg.manifest, h.rules);
 			h.key = m_cfg.key;
 			h.nick = m_cfg.nick;
 			h.role = m_cfg.hello_role;
@@ -1145,11 +1262,24 @@ struct Session::Impl final : SessionPart::Owner
 			Writer w;
 			h.write(w);
 			send_core(*m_server, Msg::Hello, w);
+			m_server->hello_seen = true;
 			logf("client: connected to %s, hello sent", m_server_text.c_str());
 		}
 	}
 
-	void on_disconnect(net::PeerHandle peer)
+	// How a transport connection that was up ended, for its line: the other side's goodbye, or ENet's silence timeout (on_connect gave
+	// every connection m_cfg.peer_timeout_ms). The line carries the steady clock, the one all processes of a machine share.
+	void log_link_end(const char* whose, bool goodbye)
+	{
+		const unsigned long long at = steady_ms();
+		if (goodbye)
+			logf("%s was closed by the other side (steady clock %llu ms)", whose, at);
+		else
+			logf("%s timed out: nothing acknowledged for %u ms or more (steady clock %llu ms)", whose,
+				unsigned(m_cfg.peer_timeout_ms), at);
+	}
+
+	void on_disconnect(net::PeerHandle peer, bool goodbye)
 	{
 		Conn* c = conn_of(peer);
 		if (!c)
@@ -1157,7 +1287,13 @@ struct Session::Impl final : SessionPart::Owner
 		if (m_role == Role::Host)
 		{
 			if (c->info.state == PeerState::Joined)
+			{
+				char whose[96];
+				std::snprintf(whose, sizeof(whose), "host: transport connection %llu of peer %u",
+					static_cast<unsigned long long>(c->serial), unsigned(c->info.id));
+				log_link_end(whose, goodbye);
 				remove_joined(*c, "connection lost");
+			}
 			else if (c->info.state == PeerState::Connecting)
 				logf("host: connection %llu closed before the handshake finished",
 					static_cast<unsigned long long>(c->serial));
@@ -1166,30 +1302,56 @@ struct Session::Impl final : SessionPart::Owner
 		}
 		if (m_role == Role::Client && c == m_server)
 		{
+			if (m_transport_up)
+				log_link_end(("client: the transport connection to " + m_server_text).c_str(), goodbye);
 			if (m_cstate == CState::Connecting)
-				fail_client(m_transport_up ? "connection to host lost before the handshake finished"
-										   : "cannot connect to " + m_server_text + ": no response from host");
-			else
-				fail_client("connection to host lost");
+			{
+				if (m_transport_up)
+					fail_client("connection to host lost before the handshake finished", kEndNoWelcome);
+				else
+					fail_client("cannot connect to " + m_server_text + ": no response from host", kEndNoResponse);
+			}
+			else // ENet's silence timeout handed out at least peer_timeout_ms without an acknowledgement
+				fail_client(connect_stage::lost_text(loss(goodbye, m_cfg.peer_timeout_ms)));
 		}
+	}
+
+	// A client's joined link to the host is lost now: what the player is told. `silent_ms`: how long the host acknowledged nothing.
+	// This process's own silent stretch counts when the host said nothing after it: the host may have let this client go for it.
+	connect_stage::Loss loss(bool closed, uint64_t silent_ms) const
+	{
+		connect_stage::Loss l;
+		l.closed = closed;
+		l.silent_ms = silent_ms;
+		if (m_heard_any)
+		{
+			l.last = msg_name(m_heard_type);
+			l.last_ago_ms = m_now >= m_heard_at ? m_now - m_heard_at : 0;
+		}
+		if (m_own_quiet_ms && (!m_heard_any || m_heard_at <= m_own_quiet_at))
+			l.own_quiet_ms = m_own_quiet_ms;
+		return l;
 	}
 
 	// ------------------------------------------------------------------ host: handshake
 
-	void reject_conn(Conn& c, RejectReason reason, const std::string& text, const Manifest* host_manifest)
+	void reject_conn(Conn& c, RejectReason reason, const std::string& text, const ContentComparison* compared)
 	{
 		RejectMsg rm;
 		rm.reason = reason;
 		rm.text = text;
-		if (host_manifest)
-			rm.host_manifest = *host_manifest;
+		if (compared)
+		{
+			rm.rules = compared->rules;
+			rm.host_manifest = copy_manifest_entries(compared->entries);
+		}
 		Writer w;
 		rm.write(w);
 		send_core(c, Msg::Reject, w);
 		logf("reject peer %llu: %s (%s)", static_cast<unsigned long long>(c.serial), reject_reason_name(reason),
 			text.c_str());
 		c.info.state = PeerState::Leaving;
-		net::Transport::disconnect_later(c.peer);
+		m_tp.disconnect_later(c.peer);
 	}
 
 	void host_hello(Conn& c, Reader& r)
@@ -1223,7 +1385,8 @@ struct Session::Impl final : SessionPart::Owner
 		}
 
 		HelloMsg h;
-		if (!h.read(r))
+		size_t peer_patterns = 0;
+		if (!h.read(r, &peer_patterns))
 		{
 			malformed(c, "Hello");
 			return;
@@ -1237,12 +1400,102 @@ struct Session::Impl final : SessionPart::Owner
 				nullptr);
 			return;
 		}
-		if (h.content_fp != m_host_fp)
+		if (peer_patterns > ContentRules::kMaxPeerPatterns)
+		{
+			reject_conn(c, RejectReason::ContentMismatch, "too many content patterns from this player (" +
+				std::to_string(peer_patterns) + ", at most " + std::to_string(ContentRules::kMaxPeerPatterns) + ")", nullptr);
+			return;
+		}
+		ContentRules combined = union_rules(m_cfg.content_rules, h.rules);
+		if (combined.local.size() > ContentRules::kMaxPatterns || combined.check.size() > ContentRules::kMaxPatterns)
+		{
+			reject_conn(c, RejectReason::ContentMismatch, "combined content declarations exceed " +
+				std::to_string(ContentRules::kMaxPatterns) + " patterns per list", nullptr);
+			return;
+		}
+		if (combined == h.rules)
+		{
+			compare_and_admit(c, h, combined, h.content_fp);
+			return;
+		}
+		Writer offer;
+		ContentRulesMsg{combined}.write(offer);
+		c.compared_rules = std::move(combined);
+		c.pending_hello = std::make_unique<HelloMsg>(std::move(h));
+		send_core(c, Msg::ContentRules, offer);
+		logf("host: asking peer %llu to compare content with %zu local / %zu check patterns",
+			static_cast<unsigned long long>(c.serial), c.compared_rules->local.size(), c.compared_rules->check.size());
+	}
+
+	void host_content_fp(Conn& c, Reader& r)
+	{
+		if (c.info.state != PeerState::Connecting || !c.pending_hello)
+		{
+			malformed(c, "ContentFp without pending content rules");
+			return;
+		}
+		if (!within_rate(c, uint16_t(Msg::ContentFp)))
+		{
+			return;
+		}
+		ContentFpMsg answer;
+		if (!answer.read(r) || r.remaining())
+		{
+			malformed(c, "ContentFp");
+			return;
+		}
+		if (answer.rules != *c.compared_rules)
+		{
+			malformed(c, "content rules echo");
+			return;
+		}
+		auto hello = std::move(c.pending_hello);
+		c.compared_rules.reset();
+		compare_and_admit(c, *hello, answer.rules, answer.content_fp);
+	}
+
+	bool set_config(const SessionConfig& cfg, std::string* err)
+	{
+		if (!cfg.content_rules.fits_wire())
+		{
+			const char* why = "invalid content declarations (maximum 1024 patterns per list and 200 bytes per pattern)";
+			logf("%s", why);
+			if (err)
+			{
+				*err = why;
+			}
+			return false;
+		}
+		m_cfg = cfg;
+		return true;
+	}
+
+	const ContentComparison& host_comparison(const ContentRules& rules)
+	{
+		for (const auto& cached : m_content_comparisons)
+		{
+			if (cached.rules == rules)
+			{
+				return cached;
+			}
+		}
+		auto entries = content_compared_entries(m_cfg.manifest, rules);
+		const uint64_t fp = manifest_entries_fingerprint(entries);
+		if (m_content_comparisons.size() == 4)
+		{
+			m_content_comparisons.pop_front();
+		}
+		m_content_comparisons.push_back({rules, std::move(entries), fp});
+		return m_content_comparisons.back();
+	}
+
+	void compare_and_admit(Conn& c, const HelloMsg& h, const ContentRules& rules, uint64_t fp)
+	{
+		const auto& compared = host_comparison(rules);
+		if (fp != compared.fingerprint)
 		{
 			reject_conn(c, RejectReason::ContentMismatch,
-				"Your game files differ from the host's (" + std::to_string(m_cfg.manifest.size()) +
-					" files in the host's list). Install exactly the same mods and gamedata as the host.",
-				&m_cfg.manifest);
+				"Your game files differ from the host's. Match the files in the comparison list.", &compared);
 			return;
 		}
 		if (h.role != kHelloRolePlayer)
@@ -1250,7 +1503,7 @@ struct Session::Impl final : SessionPart::Owner
 			host_trunk_hello(c, h);
 			return;
 		}
-		// R1 I2: DuplicateKey = the host's own key (a game folder copied from the host) or a joined player's key whose
+		// DuplicateKey = the host's own key (a game folder copied from the host) or a joined player's key whose
 		// link is alive (below). No advice to delete the key: a player who follows it on the wrong PC loses his
 		// character.
 		if (h.key == m_cfg.key)
@@ -1271,7 +1524,7 @@ struct Session::Impl final : SessionPart::Owner
 				previous = kv.second;
 		if (previous)
 		{
-			const uint32_t silent_ms = net::Transport::ms_since_receive(previous->peer);
+			const uint32_t silent_ms = m_tp.ms_since_receive(previous->peer);
 			if (silent_ms < kReplaceSilentLinkMs)
 			{
 				reject_conn(c, RejectReason::DuplicateKey,
@@ -1287,7 +1540,7 @@ struct Session::Impl final : SessionPart::Owner
 		}
 		// protocol 31: max_players counts the seats that play; a world server's own seat is not one (limits::client_capacity).
 		// The part may keep the last place for a holder of the host's rights who is not in: a session filled by other players
-		// would have nobody who may kick or restore (security review 2026-11-12; SessionPart::holds_place).
+		// would have nobody who may kick or restore (SessionPart::holds_place).
 		const bool place_held = m_part && m_part->holds_place(c.info.address, h, rights_joined());
 		if (m_joined.size() + (place_held ? 1 : 0) >= limits::client_capacity(m_max_players, m_cfg.host_plays))
 		{
@@ -1388,7 +1641,7 @@ struct Session::Impl final : SessionPart::Owner
 		return false;
 	}
 
-	// Protocol 31, host: one console line of a player (plan §2.3). The rate first (a token of the row OperatorCommand), then the
+	// Host: one console line of a player. The rate first (a token of the row OperatorCommand), then the
 	// part judges the sender, the length and the list (SessionPart::console_line). Without a part nobody holds the host's rights:
 	// every line is refused as a line of a player without them, counted, the first and every 100th logged; the sender is not kicked
 	// and gets no answer.
@@ -1480,7 +1733,7 @@ struct Session::Impl final : SessionPart::Owner
 		send_core(c, Msg::Reject, w);
 		logf("host: kick peer %u: %s (%s)", unsigned(c.info.id), reject_reason_name(reason), text.c_str());
 		remove_joined(c, text.empty() ? std::string(reject_reason_name(reason)) : text);
-		net::Transport::disconnect_later(c.peer);
+		m_tp.disconnect_later(c.peer);
 	}
 
 	void handle_bye(Conn& c, Reader& r)
@@ -1498,7 +1751,7 @@ struct Session::Impl final : SessionPart::Owner
 		{
 			// The sender is leaving: forget it now, silently reset the transport peer.
 			remove_joined(c, reason);
-			net::Transport::reset(c.peer);
+			m_tp.reset(c.peer);
 			drop_conn(&c);
 			return;
 		}
@@ -1515,7 +1768,7 @@ struct Session::Impl final : SessionPart::Owner
 		WelcomeMsg w;
 		if (!w.read(r) || w.slot == kInvalidPeer || w.slot == kHostPeer)
 		{
-			fail_client("protocol error: malformed Welcome from host");
+			fail_client("protocol error: malformed Welcome from host", kEndNoWelcome);
 			return;
 		}
 		m_cstate = CState::Joined;
@@ -1539,6 +1792,28 @@ struct Session::Impl final : SessionPart::Owner
 		});
 	}
 
+	void client_content_rules(Conn& c, Reader& r)
+	{
+		if (&c != m_server || m_cstate != CState::Connecting || !c.hello_seen || c.compared_rules)
+		{
+			logf("client: ignored ContentRules outside the pending handshake");
+			return;
+		}
+		ContentRulesMsg offer;
+		if (!offer.read(r) || r.remaining() || union_rules(m_cfg.content_rules, offer.rules) != offer.rules)
+		{
+			malformed(c, "ContentRules");
+			return;
+		}
+		c.compared_rules = std::move(offer.rules);
+		const ContentRules& rules = *c.compared_rules;
+		Writer w;
+		ContentFpMsg{rules, content_fingerprint(m_cfg.manifest, rules)}.write(w);
+		send_core(c, Msg::ContentFp, w);
+		logf("client: the host compares content with %zu local / %zu check patterns (its declarations add some)",
+			rules.local.size(), rules.check.size());
+	}
+
 	void client_reject(Conn& c, Reader& r)
 	{
 		if (&c != m_server)
@@ -1546,14 +1821,16 @@ struct Session::Impl final : SessionPart::Owner
 		RejectMsg rm;
 		if (!rm.read(r))
 		{
-			fail_client("protocol error: malformed Reject from host");
+			fail_client("protocol error: malformed Reject from host", m_cstate == CState::Connecting ? kEndNoWelcome : kEndLost);
 			return;
 		}
 		if (m_cstate == CState::Connecting)
 		{
 			ManifestDiff diff;
 			if (rm.reason == RejectReason::ContentMismatch)
-				diff = diff_manifests(m_cfg.manifest, rm.host_manifest);
+			{
+				diff = diff_manifests(content_filtered(m_cfg.manifest, rm.rules), rm.host_manifest);
+			}
 			logf("client: rejected by host: %s (%s)", reject_reason_name(rm.reason), rm.text.c_str());
 			hard_stop(true);
 			emit([this, rm, diff] {
@@ -1896,8 +2173,8 @@ struct Session::Impl final : SessionPart::Owner
 				Conn& c = *cp;
 				if (c.info.state == PeerState::Joined)
 				{
-					c.info.rtt_ms = net::Transport::rtt_ms(c.peer);
-					c.info.packet_loss = net::Transport::packet_loss(c.peer);
+					c.info.rtt_ms = m_tp.rtt_ms(c.peer);
+					c.info.packet_loss = m_tp.packet_loss(c.peer);
 				}
 				else if (c.info.state == PeerState::Connecting && m_now >= c.created_ms &&
 					m_now - c.created_ms >= m_cfg.connect_timeout_ms)
@@ -1905,9 +2182,9 @@ struct Session::Impl final : SessionPart::Owner
 			}
 			for (Conn* c : expired)
 			{
-				logf("host: connection %llu dropped: no Hello within %u ms", static_cast<unsigned long long>(c->serial),
-					unsigned(m_cfg.connect_timeout_ms));
-				net::Transport::disconnect_now(c->peer);
+				logf("host: connection %llu dropped: no %s within %u ms", static_cast<unsigned long long>(c->serial),
+					c->pending_hello ? "content fingerprint" : "Hello", unsigned(m_cfg.connect_timeout_ms));
+				m_tp.disconnect_now(c->peer);
 				drop_conn(c);
 			}
 			return;
@@ -1916,14 +2193,62 @@ struct Session::Impl final : SessionPart::Owner
 		{
 			if (m_server && m_cstate == CState::Joined)
 			{
-				m_host_info.rtt_ms = net::Transport::rtt_ms(m_server->peer);
-				m_host_info.packet_loss = net::Transport::packet_loss(m_server->peer);
+				m_host_info.rtt_ms = m_tp.rtt_ms(m_server->peer);
+				m_host_info.packet_loss = m_tp.packet_loss(m_server->peer);
 			}
-			if (m_cstate == CState::Connecting && m_deadline_set && m_now >= m_deadline)
-				fail_client(std::string("timeout: ") +
-					(m_transport_up ? "no Welcome from host " : "no response from host ") + m_server_text +
-					" within " + std::to_string(m_cfg.connect_timeout_ms) + " ms");
+			if (m_cstate == CState::Connecting && m_door_set && m_now >= m_door_since)
+				check_door(m_now - m_door_since);
 		}
+	}
+
+	// A client at the door `waited_ms` after its first update. A host whose transport keeps answering is busy (a load, a save: its
+	// link hold answers for it), and its Welcome is waited for up to busy_host_wait_ms; one that answers nothing is given up at the
+	// connect timeout. A failure says its stage (kEndNoResponse, kEndNoWelcome).
+	void check_door(uint64_t waited_ms)
+	{
+		const uint32_t heard = m_transport_up && m_server ? m_tp.ms_since_receive(m_server->peer) : UINT32_MAX;
+		const connect_stage::Door door =
+			connect_stage::at_door(waited_ms, m_cfg.connect_timeout_ms, m_cfg.busy_host_wait_ms, m_transport_up, heard);
+		if (door == connect_stage::Door::Wait)
+		{
+			if (waited_ms >= m_cfg.connect_timeout_ms && !m_busy_told)
+			{
+				m_busy_told = true;
+				logf("client: no Welcome from host %s within %u ms, but its transport answers (last %u ms ago): its game is busy "
+					 "(a load or a save), this client waits for it up to %u ms in all",
+					m_server_text.c_str(), unsigned(m_cfg.connect_timeout_ms), unsigned(heard), unsigned(m_cfg.busy_host_wait_ms));
+			}
+			return;
+		}
+		fail_client(connect_stage::door_text(door, m_server_text, waited_ms, heard),
+			door == connect_stage::Door::NoResponse ? kEndNoResponse : kEndNoWelcome);
+	}
+
+	// The pump just ended a stretch in which this process did not pump its transport (a frame or a window message that blocked the
+	// game's thread), and nobody serviced the link for its last kStallLineMs or more: no hold kept it, its peers heard nothing (their
+	// silence timeout counts from there). The stretch is kept for the words of a link lost after it (loss), and gets one line with the
+	// steady clock, so that a link lost then can be laid beside what this machine did, and, on a client, whether the host has
+	// answered since.
+	void keep_owner_stall()
+	{
+		const net::Transport::OwnerStall st = m_tp.take_owner_stall();
+		if (st.quiet_ms < kStallLineMs)
+			return;
+		m_own_quiet_ms = st.quiet_ms;
+		m_own_quiet_at = m_now;
+		if (!m_stall_lines.allow())
+			return;
+		char heard[64] = "";
+		if (m_role == Role::Client && m_server && m_server->peer)
+		{
+			const uint32_t ms = m_tp.ms_since_receive(m_server->peer);
+			if (ms != UINT32_MAX)
+				std::snprintf(heard, sizeof(heard), "; the host was last heard %u ms ago", unsigned(ms));
+		}
+		logf("this process did not pump the network for %u ms (steady clock %llu to %llu ms): its peers heard nothing from it for "
+			 "the last %u ms%s (%llu such stretches in this session)",
+			unsigned(st.ms), static_cast<unsigned long long>(st.from_ms), static_cast<unsigned long long>(st.from_ms + st.ms),
+			unsigned(st.quiet_ms), heard, static_cast<unsigned long long>(m_stall_lines.count()));
 	}
 
 	void pump()
@@ -1934,7 +2259,7 @@ struct Session::Impl final : SessionPart::Owner
 			const int rc = m_tp.service(ev);
 			if (rc < 0)
 			{
-				if (first_time("service-error"))
+				if (first_time(Once::ServiceError))
 					logf("transport error reported by ENet");
 				break;
 			}
@@ -1954,13 +2279,14 @@ struct Session::Impl final : SessionPart::Owner
 			run_pending();
 			return;
 		}
-		if (m_role == Role::Client && !m_deadline_set)
+		if (m_role == Role::Client && !m_door_set)
 		{
-			m_deadline_set = true;
-			m_deadline = m_now + m_cfg.connect_timeout_ms;
+			m_door_set = true;
+			m_door_since = m_now;
 		}
 		flush_out_q();
 		pump();
+		keep_owner_stall();
 		pop_in_q();
 		if (!m_tp.active())
 		{
@@ -1988,17 +2314,23 @@ struct Session::Impl final : SessionPart::Owner
 		if (notify)
 			for (auto& c : m_conns)
 				if (c->peer)
-					net::Transport::disconnect_now(c->peer);
+					m_tp.disconnect_now(c->peer);
 		m_out_q.clear();
 		m_in_q.clear();
 		m_held.clear(); // the world they waited for belongs to a session that is over
+		m_held.reset_stats();
+		m_online_set_fence.reset();
+		m_logged.clear(); // the next session logs its own first lines
+		m_logged_malformed.clear();
+		m_stall_lines = lua_errors::LogBudget(kStallLineBurst);
 		if (m_local)
-			m_local->clear_queues(); // F3a T4: the same for the host player's messages, both ways
+			m_local->clear_queues(); // discard the host player's queued messages in both directions
 		m_gap_open = false;
 		for (auto& c : m_conns)
 			if (c->peer)
-				net::Transport::set_user(c->peer, nullptr);
+				m_tp.set_user(c->peer, nullptr);
 		m_conns.clear();
+		m_content_comparisons.clear();
 		m_joined.clear();
 		m_trunks.clear();
 		m_carrier = nullptr;
@@ -2014,8 +2346,21 @@ struct Session::Impl final : SessionPart::Owner
 		m_host_mode = SessionMode::None; // protocol 33: the next session says its own
 		m_host_max_players = 0; // F5-SEAT-1: so do its seats
 		m_self_host_rights = false;
-		m_deadline_set = false;
+		forget_attempt();
+	}
+
+	// A client's next attempt starts at a new door and has heard nothing yet.
+	void forget_attempt()
+	{
+		m_door_set = false;
+		m_door_since = 0;
+		m_busy_told = false;
 		m_transport_up = false;
+		m_heard_any = false;
+		m_heard_type = 0;
+		m_heard_at = 0;
+		m_own_quiet_ms = 0;
+		m_own_quiet_at = 0;
 	}
 
 	void graceful_close(const std::string& reason)
@@ -2034,16 +2379,16 @@ struct Session::Impl final : SessionPart::Owner
 				waiting.push_back(c.peer);
 			}
 			else if (c.peer)
-				net::Transport::disconnect_now(c.peer);
+				m_tp.disconnect_now(c.peer);
 		}
 		if (waiting.empty())
 			return;
 		m_tp.flush();
 
 		net::Event ev;
-		auto all = [&waiting](bool (*pred)(net::PeerHandle)) {
+		auto all = [this, &waiting](bool (net::Transport::*pred)(net::PeerHandle) const) {
 			for (net::PeerHandle p : waiting)
-				if (!pred(p))
+				if (!(m_tp.*pred)(p))
 					return false;
 			return true;
 		};
@@ -2054,7 +2399,7 @@ struct Session::Impl final : SessionPart::Owner
 		// Phase 2: give the Bye a chance to be acknowledged (and retransmitted once) on a real network.
 		uint32_t max_rtt = 0;
 		for (net::PeerHandle p : waiting)
-			max_rtt = std::max(max_rtt, net::Transport::rtt_ms(p));
+			max_rtt = std::max(max_rtt, m_tp.rtt_ms(p));
 		const uint64_t ack_deadline = std::min<uint64_t>(start + kShutdownMaxMs, steady_ms() + 4ull * max_rtt + 20);
 		while (!all(&net::Transport::all_acked) && steady_ms() < ack_deadline)
 			m_tp.service(ev, 1);
@@ -2115,7 +2460,10 @@ bool Session::host(const SessionConfig& cfg, std::string* err)
 				*err = e;
 			return false;
 		}
-		s.m_cfg = cfg;
+		if (!s.set_config(cfg, err))
+		{
+			return false;
+		}
 		s.m_cfg.nick = sanitize_nick(cfg.nick, "Host");
 		if (!s.m_cfg.connect_timeout_ms)
 			s.m_cfg.connect_timeout_ms = kDefaultConnectTimeoutMs;
@@ -2136,7 +2484,7 @@ bool Session::host(const SessionConfig& cfg, std::string* err)
 			return false;
 		}
 		s.m_role = Role::Host;
-		s.m_host_fp = manifest_fingerprint(s.m_cfg.manifest);
+		s.m_content_comparisons.clear();
 		s.m_session_token = random_u64();
 		s.set_epoch(0);
 		s.logf("host: listening on 0.0.0.0:%u", unsigned(cfg.port));
@@ -2163,7 +2511,10 @@ bool Session::connect(const SessionConfig& cfg, const std::string& address, uint
 				*err = "session is already active";
 			return false;
 		}
-		s.m_cfg = cfg;
+		if (!s.set_config(cfg, err))
+		{
+			return false;
+		}
 		s.m_cfg.nick = sanitize_nick(cfg.nick, ""); // empty is fine: the host names the player after the slot
 		if (!s.m_cfg.connect_timeout_ms)
 			s.m_cfg.connect_timeout_ms = kDefaultConnectTimeoutMs;
@@ -2183,8 +2534,7 @@ bool Session::connect(const SessionConfig& cfg, const std::string& address, uint
 		s.m_role = Role::Client;
 		s.m_cstate = Impl::CState::Connecting;
 		s.set_epoch(0);
-		s.m_deadline_set = false;
-		s.m_transport_up = false;
+		s.forget_attempt();
 		s.m_end_code = kEndLost;
 		s.m_server_text = address + ":" + std::to_string(unsigned(port));
 		Conn* c = s.add_conn(peer);
@@ -2329,6 +2679,30 @@ std::vector<PeerInfo> Session::peers() const
 	return out;
 }
 
+void Session::visit_joined(void (*visit)(void* fn, const PeerInfo& p), void* fn) const
+{
+	if (m->m_role == Role::Host)
+	{
+		for (const auto& kv : m->m_joined)
+			visit(fn, kv.second->info);
+	}
+	else if (m->m_role == Role::Client && m->m_cstate == Impl::CState::Joined)
+	{
+		visit(fn, m->m_host_info);
+		for (const auto& kv : m->m_remote)
+			visit(fn, kv.second);
+	}
+}
+
+size_t Session::joined_count() const
+{
+	if (m->m_role == Role::Host)
+		return m->m_joined.size();
+	if (m->m_role == Role::Client && m->m_cstate == Impl::CState::Joined)
+		return 1 + m->m_remote.size();
+	return 0;
+}
+
 const PeerInfo* Session::peer(PeerId id) const
 {
 	if (m->m_role == Role::Host)
@@ -2392,8 +2766,7 @@ std::vector<PeerInfo> Session::players() const
 		me.plays = m->m_cfg.host_plays; // protocol 31
 		out.push_back(std::move(me));
 	}
-	std::vector<PeerInfo> remote = peers();
-	out.insert(out.end(), std::make_move_iterator(remote.begin()), std::make_move_iterator(remote.end()));
+	for_each_joined([&out](const PeerInfo& p) { out.push_back(p); });
 	return out;
 }
 
@@ -2408,7 +2781,7 @@ void Session::send(PeerId to, Lane lane, Msg type, const Writer& payload)
 			return;
 		if (s.m_role == Role::Client && to != kHostPeer)
 		{
-			if (s.first_time("client-send-peer"))
+			if (s.first_time(Impl::Once::ClientSendPeer))
 				s.logf("send(%s): clients can only send to the host (peer 0), ignored", msg_name(type));
 			return;
 		}
@@ -2419,7 +2792,7 @@ void Session::send(PeerId to, Lane lane, Msg type, const Writer& payload)
 		}
 		if (s.m_role == Role::Host && to == kHostPeer && s.m_local)
 		{
-			// F3a T4: the host player, over the link (it takes only what its gate admits), delivered at the next update
+			// the host player, over the link (it takes only what its gate admits), delivered at the next update
 			if (payload.size() > kMaxPacketBytes)
 			{
 				s.logf("send(%s): payload of %zu bytes is too large, dropped", msg_name(type), payload.size());
@@ -2431,7 +2804,7 @@ void Session::send(PeerId to, Lane lane, Msg type, const Writer& payload)
 		Conn* c = s.joined_conn(to);
 		if (!c)
 		{
-			if (s.first_time("send-nopeer" + std::to_string(to)))
+			if (s.first_time(Impl::Once::NoPeerSend, to))
 				s.logf("send(%s): peer %u is not joined, ignored", msg_name(type), unsigned(to));
 			return;
 		}
@@ -2468,15 +2841,14 @@ void Session::broadcast(Lane lane, Msg type, const Writer& payload, PeerId excep
 			s.logf("broadcast(%s): payload of %zu bytes is too large, dropped", msg_name(type), payload.size());
 			return;
 		}
-		for (const auto& kv : s.m_joined)
-			if (kv.first != except && s.may_send(*kv.second, type))
-				s.send_packet(*kv.second, lane, uint16_t(type), payload.ptr(), payload.size(), nullptr, 0, false);
-		if (s.m_part && !s.m_trunks.empty() && s.m_part->trunk_takes(type)) // F3a: a map server is a client of the world
-			for (const auto& kv : s.m_trunks)
-				if (kv.first != except && s.may_send(*kv.second, type))
-					s.send_packet(*kv.second, lane, uint16_t(type), payload.ptr(), payload.size(), nullptr, 0, false);
+		{
+			std::optional<net::Transport::Fanout> fanout;
+			s.send_each(s.m_joined, except, lane, uint16_t(type), payload, fanout);
+			if (s.m_part && !s.m_trunks.empty() && s.m_part->trunk_takes(type)) // a map server is a client of the world
+				s.send_each(s.m_trunks, except, lane, uint16_t(type), payload, fanout);
+		}
 		if (s.m_local && except != kHostPeer)
-			s.m_local->push_to_client(type, lane, payload); // F3a T4: the host player (the link's gate decides)
+			s.m_local->push_to_client(type, lane, payload); // the host player (the link's gate decides)
 	}
 	catch (...)
 	{
@@ -2616,6 +2988,27 @@ void Session::set_world_gate(std::function<wgate::World()> gate)
 	m->m_world_fn = std::move(gate);
 }
 
+void Session::set_world_gate_level(std::function<uint16_t()> level)
+{
+	m->m_world_level = std::move(level);
+}
+
+void Session::begin_world_join()
+{
+	m->m_online_set_fence.reset();
+	m->m_held.void_client_holds();
+}
+
+bool Session::accept_online_set(uint32_t epoch, uint16_t level)
+{
+	return m->m_online_set_fence.accept(m->world_of() == wgate::World::Up, {epoch, level}, {m->m_epoch, m->world_level()});
+}
+
+wgate::HoldLosses Session::world_gate_losses(Msg type) const
+{
+	return m->m_held.losses(type);
+}
+
 Session::WorldGateStats Session::world_gate_stats() const
 {
 	WorldGateStats out;
@@ -2707,7 +3100,7 @@ uint32_t Session::ms_since_host_heard() const
 		return m->m_carrier->ms_since_host_heard();
 	if (m->m_role != Role::Client || !m->m_server)
 		return 0;
-	const uint32_t ms = net::Transport::ms_since_receive(m->m_server->peer);
+	const uint32_t ms = m->m_tp.ms_since_receive(m->m_server->peer);
 	return ms == UINT32_MAX ? 0 : ms;
 }
 
@@ -2723,7 +3116,11 @@ void Session::drop_silent_host()
 		}
 		if (s.m_role != Role::Client)
 			return;
-		s.fail_client("connection to host lost");
+		// The game's own limit, not the transport's: the line says so, with how long the host has been silent.
+		const uint32_t silent_ms = ms_since_host_heard();
+		s.logf("client: the host has acknowledged nothing for %u ms: this game stops waiting for it (steady clock %llu ms)",
+			unsigned(silent_ms), static_cast<unsigned long long>(steady_ms()));
+		s.fail_client(connect_stage::lost_text(s.loss(false, silent_ms)));
 		s.run_pending();
 	}
 	catch (...)
@@ -2819,16 +3216,7 @@ PlayerKey generate_player_key()
 	return key;
 }
 
-uint32_t player_key_hash(const PlayerKey& key)
-{
-	uint32_t h = 2166136261u;
-	for (uint8_t b : key)
-	{
-		h ^= b;
-		h *= 16777619u;
-	}
-	return h;
-}
+uint32_t player_key_hash(const PlayerKey& key) { return fnv1a32(key.data(), key.size()); }
 
 bool sha256(const void* data, size_t size, Sha256& out)
 {

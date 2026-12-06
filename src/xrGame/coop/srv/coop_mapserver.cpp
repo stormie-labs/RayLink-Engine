@@ -1,12 +1,17 @@
 #include "stdafx.h"
 #include "coop_mapserver.h"
+#include "coop_srv_settings.h"
+#include "xrCoop/coop_log_keep.h" // the log of the first death of a series
+#include "xrCoop/coop_mode_stamp.h"
 #include "../coop_autosave.h"
 #include "../coop_join.h"
 #include "../coop_levels.h"
 #include "../coop_manager.h"
 #include "../coop_net.h"
 #include "../coop_sync.h"
-#include "xrCoop/srv/coop_levels_memory.h" // O6: the commit guard (report #938)
+#include "coop_levels_alife.h"
+#include "xrCoop/srv/coop_handback_rules.h"
+#include "xrCoop/srv/coop_levels_memory.h" // the commit guard
 #include "xrCoop/srv/coop_operator.h" // op::redact
 #include "xrCoop/srv/coop_session_srv.h"
 
@@ -19,29 +24,31 @@
 #include "Level.h"
 #include "PHMovementControl.h"
 
+#include <atomic>
+#include <bitset>
 #include <cstdio>
 #include <map>
+#include <memory>
 #include <psapi.h>
 #include <string>
 
 #pragma comment(lib, "psapi.lib")
 
-// F3a split levels: the map-server processes (T9): see coop_mapserver.h.
+// See coop_mapserver.h.
 
 namespace coop
 {
 namespace levels
 {
-// O6 (§8a A22 open item a), srv/coop_levels_xfer.cpp: the done-records the replay raised reached this map server's Lua (or there were
-// none). Declared here until coop_levels.h, not O6's file, takes it.
-bool xfer_replay_heard();
-} // namespace levels
+bool xfer_offline_pending(); // the transfer's offline queue has not passed through the entity flush yet
+}
 
 namespace mapserver
 {
 namespace
 {
 namespace wire = levels::wire;
+namespace handback = levels::handback;
 
 // The server's part of the world server's session (xrCoop/srv/coop_session_srv.h): the bridges of its map servers are issued,
 // revoked, asked and told through it, never through the Session class itself (critique H10).
@@ -51,6 +58,38 @@ constexpr u32 kStateEveryMs = 5000; // a map server's report of itself
 constexpr u32 kDrainGraceMs = 1000; // it says Stopped this long before the world server gives up on it
 
 // ---------------------------------------------------------------- the host's process
+
+// The copy of the log of a first death (keep_first_crash_log), made on a thread of its own: it waits until the dead process is gone,
+// so the log has its last lines, and the world server's frame never waits for the disk. The frame says how it went (tell_copy).
+struct LogCopy
+{
+	enum : int
+	{
+		kCopying,
+		kKept,
+		kNotKept,
+	};
+	u16 level = 0;
+	u32 k = 0; // the number of the map server whose log it is
+	std::string from, to, folder, stem; // the log, its copy, the copy's folder (logs\old), the log's stem (the older copies pruned)
+	HANDLE process = nullptr; // the copy's own handle of the dead process (nullptr: it had ended), closed by the copy
+	DWORD error = 0; // why it was not kept
+	bool before_exit = false; // the process was still there after the wait: copied all the same
+	std::atomic<int> state{kCopying}; // set last, by the copy: from then on the fields above are the frame's to read
+};
+
+// A process the world server has ended (TerminateProcess only starts the end), or one whose first death's log is being copied. The
+// next start of its number moves that number's log away and needs the memory, so it waits for both (start_held).
+struct Gone
+{
+	u32 k = 0;
+	HANDLE process = nullptr; // until it has ended, at most log_keep::kExitWaitMs (sweep_gone)
+	u64 since = 0; // when it was ended or died (the session clock)
+	std::shared_ptr<LogCopy> copy; // the copy of its log, until the frame has said how it went
+	HANDLE thread = nullptr; // the copy's thread (nullptr: the frame made the copy itself)
+};
+
+constexpr DWORD kCopyAtEndMs = 2000; // a session's end waits this long at most for the copies still running
 
 struct Server
 {
@@ -62,18 +101,21 @@ struct Server
 	wire::ServerState said = wire::ServerState::Loading;
 	wire::MapServerStateMsg last; // its last report
 	bool gave_up_told = false;
-	levels::StartWait start_wait; // O6: the clock of its start's wait for the commit (levels::start_room)
-	levels::StartRoom start_told = levels::StartRoom::Go; // O6: why its start waits, as last said (once per reason)
+	log_keep::SeriesLog log; // the log of the first death of its series: the give-up line names it for that series only
+	std::shared_ptr<LogCopy> copy; // the copy of that log
+	levels::StartWait start_wait; // the clock of its start's wait for the commit (levels::start_room)
+	levels::StartRoom start_told = levels::StartRoom::Go; // why its start waits, as last said (once per reason)
 };
 
 struct Host
 {
 	std::map<u16, Server> servers; // by level
 	std::vector<PeerId> bridges; // Server::k of those that run (host_bridges)
+	std::vector<Gone> gone; // the processes on their way out (end_process) and the copies of first deaths' logs
 	HANDLE job = nullptr; // the processes end with this one, however it ends
 	u32 started = 0, crashed = 0;
-	// the memory guard (build 50): short of free physical memory, no empty map server lingers (levels::memory_low); O6 (report #938):
-	// short of commit, no map server starts either (xrCoop/srv/coop_levels_memory.h)
+	// The memory guard stops empty map servers when physical memory runs low (levels::memory_low).
+	// It also prevents map servers from starting when commit is low (xrCoop/srv/coop_levels_memory.h).
 	levels::MemoryLook memory; // the last look, each border with its band
 	bool low_memory = false; // levels::short_of_memory(memory)
 	u64 memory_at = 0; // the next look
@@ -105,6 +147,7 @@ struct Me
 	// player may stand in one table as gone and as new
 	std::vector<Visitor> came;
 	std::vector<PeerId> in_world;
+	std::bitset<kMaxPeerSlots> overflow_reported;
 } me;
 
 std::string read_text(const std::string& path)
@@ -175,6 +218,21 @@ u32 free_number()
 // to make room): the start waits for it instead of failing, a failed start would count towards giving the level up.
 bool has_number(const Server& s) { return s.k != 0 || free_number() != 0; }
 
+// May a new process of this server's number start now? Not while the last process of that number is still on its way out (its
+// memory, its open log), nor while the log of its first death is being copied (a new process moves that log away at its start),
+// each for a bounded time (sweep_gone, log_keep::copy_holds_start). No failure: the start waits, its players with it.
+bool start_held(const Server& s, u64 now)
+{
+	const u32 k = s.k ? s.k : free_number();
+	for (const Gone& d : g.gone)
+	{
+		const bool copying = d.copy && d.copy->state.load(std::memory_order_acquire) == LogCopy::kCopying;
+		if (d.k == k && (d.process || log_keep::copy_holds_start(copying, d.since, now)))
+			return true;
+	}
+	return false;
+}
+
 const char* life_name(levels::ServerState state)
 {
 	switch (state)
@@ -196,7 +254,7 @@ const char* name_of(u16 level)
 	return name ? name : "?";
 }
 
-// The memory guard: a look every kMemoryEveryMs at the physical memory and (O6, report #938) the commit left, one line when either turns
+// The memory guard: a look every kMemoryEveryMs at the physical memory and the commit left, one line when either turns
 // low and one when it is over. The operator's notices, no fault: no '!' after the tag.
 void check_memory(u64 now)
 {
@@ -231,7 +289,7 @@ void check_memory(u64 now)
 	g.low_memory = levels::short_of_memory(g.memory);
 }
 
-// O6 fix round: the map servers launched and still loading. Their commit comes over their load, so the look does not have it yet
+// The map servers launched and still loading. Their commit comes over their load, so the look does not have it yet
 // (levels::start_room counts each as if it had it). Counted when a start asks, so one started earlier in the same pass counts.
 u32 starting_now()
 {
@@ -241,7 +299,7 @@ u32 starting_now()
 	return n;
 }
 
-// O6: why a start waits, said once per reason. The operator's notice, no fault: no '!' after the tag.
+// Log each reason a map server waits to start once. These are operator notices and use the [coop] tag without '!'.
 void tell_wait(u16 level, Server& s, levels::StartRoom room)
 {
 	if (s.start_told == room)
@@ -270,14 +328,6 @@ void tell_wait(u16 level, Server& s, levels::StartRoom room)
 		break;
 	default: break;
 	}
-}
-
-std::vector<levels::MapSlot> slots_now()
-{
-	std::vector<levels::MapSlot> out;
-	for (const auto& it : g.servers)
-		out.push_back(levels::slot_of(it.first, it.second.life, levels::host_map_players(it.first)));
-	return out;
 }
 
 void list_bridges()
@@ -325,13 +375,18 @@ bool prepare_files(u32 k, std::string& fsltx)
 	return true;
 }
 
-// Ends it, and with it whatever it had open: a process that hangs is of no use to anybody.
+// Ends it, and with it whatever it had open: a process that hangs is of no use to anybody. TerminateProcess only starts the end: the
+// process stays in g.gone until it is gone (sweep_gone), and the next start of its number waits for that (start_held).
 void end_process(Server& s)
 {
 	if (!s.process)
 		return;
 	TerminateProcess(s.process, 1);
-	CloseHandle(s.process);
+	Gone d;
+	d.k = s.k;
+	d.process = s.process;
+	d.since = mgr().now_ms();
+	g.gone.push_back(std::move(d));
 	s.process = nullptr;
 }
 
@@ -361,7 +416,7 @@ bool launch(u16 level, Server& s, u32 epoch)
 	si.cb = sizeof(si);
 	PROCESS_INFORMATION pi;
 	ZeroMemory(&pi, sizeof(pi));
-	// MO2's virtual files reach a child by themselves (USVFS hooks CreateProcess): plan §1.8, a live check
+	// MO2's virtual files reach a child by themselves (USVFS hooks CreateProcess)
 	if (!CreateProcessA(exe, &line[0], nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi))
 	{
 		::Msg("! [coop] map server: cannot start it for level %u: error %lu", u32(level), GetLastError());
@@ -401,26 +456,275 @@ void cut_bridge(Server& s)
 	sync::host_end_join(bridge);
 }
 
-// Its process is gone, and the world server did not ask for it: everything of its comes home at its last state, its players load
-// anew (coop_levels_xfer.cpp, join::host_rejoin_level) and a new process starts for them unless it has failed too often.
-void on_lost(u16 level, Server& s)
+// Only players who stood in this world on this level can retain its old online set. Loading arrivals already wait for Ready.
+void reset_live_seats(u16 level, const Server& s, handback::Retirement retirement)
 {
-	if (s.life.state() == levels::ServerState::Off || s.life.state() == levels::ServerState::Lost)
-		return;
-	const bool asked = s.life.state() == levels::ServerState::Stopping;
-	cut_bridge(s);
-	if (asked)
+	const bool same_world = s.epoch == join::host_world_epoch();
+	for (const PeerId peer : levels::host_players_on(level))
 	{
-		s.life.stopped();
+		const PeerInfo* p = mgr().session().peer(peer);
+		const bool live = p && p->state == PeerState::Joined && join::host_player_in_world(join::proxy_of_peer(peer));
+		if (handback::reset_seat(retirement, same_world, live) && join::host_rejoin_peer(peer, "st_coop_levels_server_restart"))
+			levels::host_player_moves(peer, level); // keep the level reserved, but do not advertise the old seat as live
+	}
+}
+
+// What the give-up line says of the log of the first death of series `series`: the log kept for that series only.
+std::string first_crash_text(const Server& s, u32 series)
+{
+	if (!s.log.kept_for(series))
+		return "none (this series began with a start that failed)";
+	const std::string path = s.log.of(series);
+	const int copy = s.copy ? s.copy->state.load(std::memory_order_acquire) : int(LogCopy::kKept);
+	if (path.empty() || copy == LogCopy::kNotKept)
+		return "not kept";
+	return copy == LogCopy::kCopying ? path + " (still being copied)" : path;
+}
+
+void give_up_on_level(u16 level, Server& s, u32 failures, u32 series)
+{
+	if (s.gave_up_told)
+		return;
+	s.gave_up_told = true;
+	::Msg("! [coop] level %u [%s] has no map server: its process died %u times in a row, each before %u s of life; no new start, "
+	      "its players go to the host's level (a player who goes there later starts a new try); the log of the first death: %s",
+	    u32(level), name_of(level), failures, levels::kHealthyRunMs / 1000, first_crash_text(s, series).c_str());
+	join::host_rejoin_level(level, "st_coop_levels_server_failed"); // loading arrivals must fall back too
+}
+
+// The .log files in `folder`, by name.
+std::vector<std::string> log_names(const std::string& folder)
+{
+	std::vector<std::string> names;
+	WIN32_FIND_DATAA fd{};
+	const HANDLE h = FindFirstFileA((folder + "\\*.log").c_str(), &fd);
+	if (h == INVALID_HANDLE_VALUE)
+		return names;
+	do
+	{
+		if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+			names.push_back(fd.cFileName);
+	} while (FindNextFileA(h, &fd));
+	FindClose(h);
+	return names;
+}
+
+// The copy itself (copy_thread, or the frame when no thread could be made): it waits up to `wait_ms` for the dead process to be
+// gone, copies, and keeps the newest log_keep::kKeepFirstCrashes copies of that log. It writes nothing to the game's log: the frame
+// says how it went (tell_copy).
+void run_copy(LogCopy& c, DWORD wait_ms)
+{
+	if (c.process)
+	{
+		c.before_exit = WaitForSingleObject(c.process, wait_ms) != WAIT_OBJECT_0;
+		CloseHandle(c.process);
+		c.process = nullptr;
+	}
+	if (!CopyFileA(c.from.c_str(), c.to.c_str(), TRUE))
+	{
+		c.error = GetLastError();
+		c.state.store(LogCopy::kNotKept, std::memory_order_release);
 		return;
 	}
-	end_process(s); // a link that broke with the process alive: it has no place in the world any more
-	s.life.lost();
-	++g.crashed;
-	::Msg("! [coop] map server of level %u is gone: its objects are at their last confirmed state, %u failure(s) in a row", u32(level),
-	    s.life.failures());
-	if (!s.life.gave_up())
-		join::host_rejoin_level(level, "st_coop_levels_server_restart");
+	for (const std::string& n : log_keep::first_crashes_to_prune(log_names(c.folder), c.stem))
+		DeleteFileA((c.folder + "\\" + n).c_str());
+	c.state.store(LogCopy::kKept, std::memory_order_release);
+}
+
+// What the copy's thread is given: the copy, and this module, held while the thread runs (the game may let it go at its end).
+struct CopyStart
+{
+	std::shared_ptr<LogCopy> job;
+	HMODULE module = nullptr;
+};
+
+DWORD WINAPI copy_thread(LPVOID arg)
+{
+	HMODULE module = nullptr;
+	{
+		const std::unique_ptr<CopyStart> start(static_cast<CopyStart*>(arg));
+		module = start->module;
+		run_copy(*start->job, log_keep::kExitWaitMs);
+	}
+	FreeLibraryAndExitThread(module, 0);
+}
+
+// Starts the copy on a thread of its own and returns the thread's handle. With no thread the frame copies itself, with a short wait
+// for the process (one hitch, as the copy always was), and returns nullptr.
+HANDLE start_copy(const std::shared_ptr<LogCopy>& job)
+{
+	HMODULE module = nullptr;
+	if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCSTR>(&copy_thread), &module))
+	{
+		CopyStart* start = new CopyStart{job, module}; // the game's allocator answers null instead of throwing
+		const HANDLE thread =
+		    start ? CreateThread(nullptr, 64 * 1024, &copy_thread, start, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr) : nullptr;
+		if (thread)
+			return thread;
+		delete start;
+		FreeLibrary(module);
+	}
+	run_copy(*job, log_keep::kExitWaitHereMs);
+	return nullptr;
+}
+
+// One line for a copy that is done.
+void tell_copy(const LogCopy& c)
+{
+	if (c.state.load(std::memory_order_acquire) == LogCopy::kKept)
+		::Msg("[coop] map server %u of level %u [%s]: the log of its first death in a row is kept as %s%s", c.k, u32(c.level),
+		    name_of(c.level), c.to.c_str(), c.before_exit ? " (copied before its process had ended: the last lines may be missing)" : "");
+	else
+		::Msg("[coop] map server %u of level %u [%s]: the log of its first death could not be kept in '%s' (error %lu)", c.k,
+		    u32(c.level), name_of(c.level), c.folder.c_str(), c.error);
+}
+
+// The processes on their way out and the copies of their logs, each frame of the world server before any start (start_held): a
+// process that has ended, or has not within log_keep::kExitWaitMs, is let go; a copy that is done says how it went.
+void sweep_gone(u64 now)
+{
+	for (auto it = g.gone.begin(); it != g.gone.end();)
+	{
+		Gone& d = *it;
+		if (d.process)
+		{
+			const bool ended = WaitForSingleObject(d.process, 0) == WAIT_OBJECT_0;
+			if (ended || now - _min(now, d.since) >= log_keep::kExitWaitMs)
+			{
+				if (!ended)
+					::Msg("[coop] map server %u: its process has not ended %u s after it was ended; the next start of its number goes on",
+					    d.k, log_keep::kExitWaitMs / 1000);
+				CloseHandle(d.process);
+				d.process = nullptr;
+			}
+		}
+		if (d.copy && d.copy->state.load(std::memory_order_acquire) != LogCopy::kCopying)
+		{
+			tell_copy(*d.copy);
+			d.copy.reset();
+			if (d.thread)
+				CloseHandle(d.thread);
+			d.thread = nullptr;
+		}
+		if (!d.process && !d.copy)
+			it = g.gone.erase(it);
+		else
+			++it;
+	}
+}
+
+// The death that begins a series: the next start of this number archives the log of the dead process with the others and keeps
+// only the newest of them, so a loop of restarts would rotate the evidence of the first death away. Its log is copied aside
+// (xrCoop/coop_log_keep.h first_crash_name; a copy, the launcher's report still reads the log where it is) once the process is gone,
+// on a thread of its own (run_copy); `dying` is the process being ended, nullptr for one that ended by itself. The name is chosen
+// here, so the give-up line of the series can name it. A log that cannot be kept stops nothing: one line says so.
+void keep_first_crash_log(u16 level, Server& s, u32 series, HANDLE dying)
+{
+	s.copy.reset();
+	s.log.keep(series, std::string());
+	string_path root;
+	FS.update_path(root, "$app_data_root$", "");
+	// the map server's log: this process's log name under the map server's folder (prepare_files)
+	const std::string log = log_keep::rebased(xrLogger::GetLogPath(), root, sibling_dir(root, appdata_name(s.k)));
+	const std::string stem = log_keep::stem_of(log);
+	WIN32_FILE_ATTRIBUTE_DATA a{};
+	if (stem.empty() || !GetFileAttributesExA(log.c_str(), GetFileExInfoStandard, &a) || (a.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+	{
+		::Msg("[coop] map server %u of level %u [%s]: no log of its first death to keep ('%s')", s.k, u32(level), name_of(level), log.c_str());
+		return;
+	}
+	const std::string folder = log_keep::folder_of(log) + log_keep::kFolder;
+	CreateDirectoryA(folder.c_str(), nullptr);
+	FILETIME local{};
+	SYSTEMTIME st{};
+	if (!FileTimeToLocalFileTime(&a.ftLastWriteTime, &local) || !FileTimeToSystemTime(&local, &st))
+		GetLocalTime(&st);
+	const log_keep::Stamp when{st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond};
+	const std::string name = log_keep::free_name(
+	    stem, when, [&folder](const std::string& n) { return GetFileAttributesA((folder + "\\" + n).c_str()) != INVALID_FILE_ATTRIBUTES; },
+	    log_keep::kFirstCrashTag);
+	if (name.empty())
+	{
+		::Msg("[coop] map server %u of level %u [%s]: the log of its first death could not be kept in '%s' (error %lu)", s.k, u32(level),
+		    name_of(level), folder.c_str(), DWORD(ERROR_FILE_EXISTS));
+		return;
+	}
+	const std::shared_ptr<LogCopy> job = std::make_shared<LogCopy>();
+	job->level = level;
+	job->k = s.k;
+	job->from = log;
+	job->to = folder + "\\" + name;
+	job->folder = folder;
+	job->stem = stem;
+	// the copy's own handle of the process: the frame lets its own go once the process has ended (sweep_gone)
+	if (dying && !DuplicateHandle(GetCurrentProcess(), dying, GetCurrentProcess(), &job->process, SYNCHRONIZE, FALSE, 0))
+		job->process = nullptr; // nothing to wait on: copied at once
+	s.log.keep(series, job->to);
+	s.copy = job;
+	// the next start of this number waits for the copy: the entry end_process made for this process, or one for a process that
+	// ended by itself
+	Gone* d = nullptr;
+	for (Gone& e : g.gone)
+		if (dying && e.process == dying)
+			d = &e;
+	if (!d)
+	{
+		g.gone.emplace_back();
+		d = &g.gone.back();
+		d->k = s.k;
+		d->since = mgr().now_ms();
+	}
+	d->copy = job;
+	d->thread = start_copy(job);
+}
+
+// Resolve seats before cutting the bridge or changing its life to Off/Lost. A lost bridge may still have a process.
+void retire_bridge(u16 level, Server& s, bool forced = false)
+{
+	const handback::Retirement retirement = handback::retirement_of(s.life.state(), forced);
+	if (retirement == handback::Retirement::None)
+		return;
+	const bool stopped = retirement == handback::Retirement::Stopped;
+	levels::ServerLife next = s.life;
+	if (stopped)
+		next.stopped();
+	else
+		next.lost();
+	// a death of a series (a stop, or a kill on the way out, is none): the first one keeps its log, each one delays the next start.
+	// A process of a world the host has replaced ends by that order: it says nothing of the map in this world.
+	const bool own_world = s.epoch == join::host_world_epoch();
+	const bool began = own_world && next.series() != s.life.series();
+	const bool death = began || (own_world && next.failures() > s.life.failures());
+	if (!own_world)
+		next.retry_allowed();
+	if (next.gave_up() && own_world)
+		give_up_on_level(level, s, next.failures(), next.series());
+	else
+		reset_live_seats(level, s, retirement);
+	cut_bridge(s);
+	const HANDLE dying = s.process; // the process being ended (nullptr: it ended by itself)
+	end_process(s);
+	if (began)
+		keep_first_crash_log(level, s, next.series(), dying);
+	s.life = next;
+	levels::host_map_changed();
+	if (!stopped && !forced)
+	{
+		++g.crashed;
+		::Msg("! [coop] map server of level %u is gone: its objects are at their last confirmed state, %u failure(s) in a row", u32(level),
+		    s.life.failures());
+	}
+	if (death && !s.life.gave_up() && s.life.count() > 0)
+	{
+		// the first death of a series is replaced at once, a further one after levels::restart_backoff_ms
+		const u32 pause_s = u32(levels::restart_backoff_ms(s.life.failures()) / 1000);
+		string32 next_start = "at once";
+		if (pause_s)
+			xr_sprintf(next_start, "in %u s", pause_s);
+		::Msg("[coop] map server of level %u [%s]: death %u in a row of at most %u (a death before %u s of life counts), its next start "
+		      "%s",
+		    u32(level), name_of(level), s.life.failures(), levels::kMaxStartFailures, levels::kHealthyRunMs / 1000, next_start);
+	}
 }
 
 void watch_process(u16 level, Server& s)
@@ -428,8 +732,8 @@ void watch_process(u16 level, Server& s)
 	if (!s.process || WaitForSingleObject(s.process, 0) != WAIT_OBJECT_0)
 		return;
 	// What it ended with tells a fault from an order: 1 is the engine's own end after a fatal error, 3 its watchdog after one, and
-	// 0xC0000005 and the like a fault nobody caught. Live 2026-11-13: the first map server of a world vanished in its load, its log
-	// cut in the middle of a line, no dump and nothing in Windows' own log - and the world server did not say how it had ended.
+	// 0xC0000005 and the like a fault nobody caught: a map server that vanishes in its load can leave a log cut in the middle of a line,
+	// no dump and nothing in Windows' own log, so the world server says how it ended.
 	DWORD code = 0;
 	if (GetExitCodeProcess(s.process, &code))
 		::Msg("[coop] map server %u: its process ended with code %lu (0x%08lX)", s.k, code, code);
@@ -437,7 +741,7 @@ void watch_process(u16 level, Server& s)
 		::Msg("[coop] map server %u: its process ended, the code is not known (error %lu)", s.k, GetLastError());
 	CloseHandle(s.process);
 	s.process = nullptr;
-	on_lost(level, s);
+	retire_bridge(level, s);
 }
 
 void send_order(const Server& s, u16 level, wire::MapServerOrderMsg::Order order)
@@ -448,6 +752,15 @@ void send_order(const Server& s, u16 level, wire::MapServerOrderMsg::Order order
 	Writer w(4);
 	m.write(w);
 	mgr().session().send(bridge_peer(s.k), Lane::Reliable, Msg::MapServerOrder, w);
+}
+
+void order_stop(u16 level, Server& s, u64 now)
+{
+	s.life.stopping(now); // hold new arrivals for a replacement, not for the bridge being stopped
+	// The map server cannot wait for players to acknowledge switches. Reset any live seats before letting the map server exit.
+	reset_live_seats(level, s, handback::Retirement::Stopped);
+	send_order(s, level, wire::MapServerOrderMsg::Stop);
+	levels::host_map_changed();
 }
 
 Server* server_of_bridge(PeerId bridge, u16* level = nullptr)
@@ -466,6 +779,7 @@ void host_on_bridge_joined(PeerId bridge)
 {
 	if (Server* s = server_of_bridge(bridge))
 		s->link.joined();
+	g_mode_stamp.bump(); // a map-server link appeared
 	sync::host_begin_join(bridge);
 	list_bridges();
 	levels::host_map_changed(); // it learns its level's players and the rules from the table
@@ -476,8 +790,9 @@ void host_on_bridge_left(PeerId bridge, const std::string& reason)
 	u16 level = wire::kNoLevel;
 	Server* s = server_of_bridge(bridge, &level);
 	::Msg("[coop] map server %u left: %s", bridge_index(bridge), reason.c_str());
+	g_mode_stamp.bump(); // a map-server link is gone
 	if (s && s->link.left())
-		on_lost(level, *s);
+		retire_bridge(level, *s);
 	list_bridges();
 }
 
@@ -529,9 +844,9 @@ void say_state(wire::ServerState state)
 	me.frame_max = 0;
 }
 
-// Plan §1.6: nobody plays the actor of a map server. It has to exist (a level has one, the stock code asks for it), and that is all: no
-// AI sees or hears it (npc_ai::ghost), nothing hurts it, nothing bumps into it, no player sees it (it sends no stream at all,
-// net::client_send), it watches nothing and keeps nothing online (observer_distance, viewers), and it is nobody's seat.
+// A map server has an unplayed actor because stock code requires one per level. AI cannot see or hear it
+// (npc_ai::ghost). The actor takes no damage, collides with nothing and sends no stream to players (net::client_send).
+// It watches nothing, keeps nothing online (observer_distance, viewers) and occupies no seat.
 void server_on_order(PeerId from, Reader& r)
 {
 	wire::MapServerOrderMsg m;
@@ -548,6 +863,7 @@ void server_on_order(PeerId from, Reader& r)
 
 void ghost_frame()
 {
+	PROF_EVENT("coop/coop_mapserver/ghost_frame");
 	if (!g_actor)
 		return;
 	psActorFlags.set(AF_GODMODE, TRUE);
@@ -567,7 +883,7 @@ bool parsed_key()
 	{
 		me.parsed = true;
 		me.is = parse_args(Core.Params, me.args);
-		if (Core.Params && strstr(Core.Params, kKey) && !me.is)
+		if (ascii::find_key(Core.Params, kKey) && !me.is)
 			::Msg("! [coop] map server: the key -coop_mapserver cannot be read: '%s'", op::redact(Core.Params).c_str());
 	}
 	return me.is;
@@ -589,19 +905,21 @@ void install_client(Endpoint& e)
 	e.on(Msg::MapServerOrder, &server_on_order);
 }
 
-// levels::frame of the world server's mode (S4, A-S4H: it asks no mode itself)
+// levels::frame of the world server's mode (it asks no mode itself)
 void host_frame()
 {
+	PROF_EVENT("coop/coop_mapserver/host_frame");
 	const u64 now = mgr().now_ms();
 	for (const u16 level : levels::host_map_levels())
 		g.servers[level];
 	check_memory(now);
+	sweep_gone(now); // the processes on their way out and their logs' copies, before any start asks (start_held)
 	// Every count first: which map was emptied last (the warm one) is a question about all of them (levels::linger_of). players() is
 	// the same again in the loop below, a repeat changes nothing.
 	for (auto& it : g.servers)
 		it.second.life.players(levels::host_map_players(it.first), now);
-	const std::vector<levels::MapSlot> slots = slots_now();
-	const u32 linger = u32(_max(0, levels::g_coop_mapserver_linger)) * 1000;
+	const std::vector<levels::MapSlot> slots = host_slots();
+	const u32 linger = u32(_max(0, srv::settings::g_coop_mapserver_linger)) * 1000;
 	for (auto it = g.servers.begin(); it != g.servers.end();)
 	{
 		const u16 level = it->first;
@@ -610,20 +928,14 @@ void host_frame()
 		s.life.players(levels::host_map_players(level), now);
 		watch_process(level, s);
 		if (s.life.gave_up())
-		{
-			if (!s.gave_up_told)
-			{
-				s.gave_up_told = true;
-				::Msg("! [coop] level %u has no map server, %u starts failed: its players go to the host's level", u32(level), s.life.failures());
-				join::host_rejoin_level(level, "st_coop_levels_server_failed");
-			}
-		}
+			give_up_on_level(level, s, s.life.failures(), s.life.series());
 		else if (s.life.want_start())
 		{
 			s.gave_up_told = false;
-			if (!s.process && world_up() && has_number(s))
+			// the last process of its number must be gone and its first death's log kept first (start_held: bounded, no failure)
+			if (!s.process && world_up() && has_number(s) && !start_held(s, now))
 			{
-				// O6 (report #938): out of commit a process dies, the world server first. The start waits (no failure: it does not count
+				// Out of commit a process dies, the world server first. The start waits (no failure: it does not count
 				// towards giving its level up, as a start that waits for a number) while the servers still loading would take the room, or
 				// the commit is low; an empty server, which stops at once while the commit is short, may give it back. A wait for the commit
 				// alone ends after levels::kCommitWaitMs unless the start would leave this PC under 0.5 GB (xrCoop/srv/coop_levels_memory.h).
@@ -653,16 +965,13 @@ void host_frame()
 			case levels::ServerState::Starting:
 			case levels::ServerState::Stopping:
 				::Msg("! [coop] map server %u of level %u does not answer: it is ended", s.k, u32(level));
-				end_process(s);
-				cut_bridge(s);
-				s.life.lost();
+				retire_bridge(level, s, true);
 				break;
 			default:
 			{
 				const u32 empty_s = u32((now - _min(now, s.life.idle_since())) / 1000);
 				const u32 pause_s = s.life.linger_ms / 1000;
-				send_order(s, level, wire::MapServerOrderMsg::Stop);
-				s.life.stopping(now);
+				order_stop(level, s, now);
 				::Msg("[coop] map server %u of level %u [%s]: nobody came back, it goes (empty %u s, its pause %u s%s)", s.k, u32(level),
 				    name_of(level), empty_s, pause_s,
 				    g.low_memory ? ": low memory" : (s.life.linger_ms < linger ? ": not the map emptied last" : ""));
@@ -698,10 +1007,7 @@ levels::ServerState host_life_of(u16 level)
 bool host_ready(u16 level)
 {
 	const auto it = g.servers.find(level);
-	if (it == g.servers.end())
-		return false;
-	const levels::ServerState s = it->second.life.state();
-	return s == levels::ServerState::Ready || s == levels::ServerState::Serving || s == levels::ServerState::Draining;
+	return it != g.servers.end() && handback::ready_for_arrivals(it->second.life.state());
 }
 
 bool host_can_serve(u16 level, u32 cap, PeerId for_peer)
@@ -712,13 +1018,19 @@ bool host_can_serve(u16 level, u32 cap, PeerId for_peer)
 	if (host_serves(level))
 		return true;
 	std::vector<u16> stop;
-	if (!levels::room_for_one(slots_now(), cap, stop))
+	if (!levels::room_for_one(host_slots(), cap, stop))
 		return false;
 	host_stop_for_room(stop, level, for_peer);
 	return true;
 }
 
-std::vector<levels::MapSlot> host_slots() { return slots_now(); }
+std::vector<levels::MapSlot> host_slots()
+{
+	std::vector<levels::MapSlot> out;
+	for (const auto& it : g.servers)
+		out.push_back(levels::slot_of(it.first, it.second.life, levels::host_map_players(it.first)));
+	return out;
+}
 
 void host_stop_for_room(const std::vector<u16>& stop, u16 for_level, PeerId for_peer)
 {
@@ -732,8 +1044,7 @@ void host_stop_for_room(const std::vector<u16>& stop, u16 for_level, PeerId for_
 		if (!s.life.idle() || levels::host_map_players(level) != 0)
 			continue; // the rules chose an empty one: a server that is not (any more) is not stopped here
 		const u32 empty_s = u32((now - _min(now, s.life.idle_since())) / 1000);
-		send_order(s, level, wire::MapServerOrderMsg::Stop);
-		s.life.stopping(now);
+		order_stop(level, s, now);
 		++g.made_room;
 		::Msg("[coop] map server %u of level %u [%s], empty for %u s, stops to make room for level %u [%s], wanted by player #%u", s.k,
 		    u32(level), name_of(level), empty_s, u32(for_level), name_of(for_level), for_peer);
@@ -795,11 +1106,7 @@ void host_world_replaced(u32 epoch)
 			continue;
 		// its world is gone: it has nothing to hand over. Nothing but a SessionReset reaches a process of another epoch.
 		if (s.life.state() == levels::ServerState::Starting)
-		{
-			end_process(s);
-			cut_bridge(s);
-			s.life.lost();
-		}
+			retire_bridge(it.first, s, true);
 		else
 		{
 			Writer w(32);
@@ -811,11 +1118,30 @@ void host_world_replaced(u32 epoch)
 	}
 }
 
-// levels::frame of a map server's mode (S4, A-S4H: it asks no mode itself)
+namespace
+{
+void report_join_overflows()
+{
+	std::bitset<kMaxPeerSlots> present;
+	for (const auto& visitor : me.peers.on())
+	{
+		const PeerId peer = visitor.first;
+		if (peer >= kMaxPeerSlots)
+			continue;
+		present.set(peer);
+		if (!me.overflow_reported.test(peer) && net::host_queue_overflow(peer) && levels::journal_fresh_join(peer, me.args.level))
+			me.overflow_reported.set(peer); // retain the incomplete queue until the world drops this seat
+	}
+	me.overflow_reported &= present;
+}
+} // namespace
+
+// levels::frame of a map server's mode (it asks no mode itself)
 void server_frame()
 {
 	if (!levels::split())
 		return; // its world's Welcome has not said the session's mode yet: nothing of its level runs, its frame times count from there
+	PROF_EVENT("coop/coop_mapserver/server_frame");
 	const u64 now = mgr().now_ms();
 	if (me.frame_at)
 	{
@@ -826,14 +1152,21 @@ void server_frame()
 	}
 	me.frame_at = now;
 	for (const Visitor& v : me.came)
+	{
+		if (v.peer < kMaxPeerSlots)
+			me.overflow_reported.reset(v.peer);
 		join::server_player_came(v.peer, v.proxy);
+	}
 	me.came.clear();
 	for (const PeerId peer : me.in_world)
 		join::server_player_in_world(peer);
 	me.in_world.clear();
 	if (world_up())
+	{
 		ghost_frame();
-	// O6 (§8a A22 open item a): and once the done-records its replay raised reached its Lua (levels::xfer_replay_heard), so a player
+		report_join_overflows();
+	}
+	// and once the done-records its replay raised reached its Lua (levels::xfer_replay_heard), so a player
 	// that Ready lets in retries an op only after the ledger knows it
 	if (!me.ready_said && mgr().is_live_client() && world_up() && !Device.dwPrecacheFrame && levels::xfer_replay_heard())
 	{
@@ -850,10 +1183,11 @@ void server_frame()
 		me.state_at = now;
 		say_state(me.draining ? wire::ServerState::Draining : wire::ServerState::Ready);
 	}
-	if (!me.draining)
+	if (!me.draining || !world_up())
 		return;
 	levels::xfer_hand_back(now);
-	if (levels::xfer_held() == 0 || now >= me.drain_since + levels::kStopTimeoutMs - kDrainGraceMs)
+	const bool drain_deadline = now >= me.drain_since + levels::kStopTimeoutMs - kDrainGraceMs;
+	if (handback::may_stop(levels::xfer_held() == 0, drain_deadline, levels::xfer_offline_pending()))
 	{
 		levels::logic_hand_over(); // the last look, and on the lane of Stopped: the world server has it before it hears that this process left
 		say_state(wire::ServerState::Stopped);
@@ -882,18 +1216,44 @@ void reset()
 	me.peers.clear();
 	me.came.clear();
 	me.in_world.clear();
+	me.overflow_reported.reset();
 	me.ready_said = false;
 	me.draining = false;
 	for (auto& it : g.servers)
 		end_process(it.second); // the session is over: its host's process does not leave them behind
 	g.servers.clear();
 	g.bridges.clear();
+	// The copies of first deaths' logs still running get a short wait, so a world server that quits next leaves them whole; the
+	// processes are let go (the job object ends them with this one in any case).
+	const DWORD began = GetTickCount();
+	for (Gone& d : g.gone)
+	{
+		if (d.thread)
+		{
+			const DWORD spent = GetTickCount() - began;
+			WaitForSingleObject(d.thread, spent < kCopyAtEndMs ? kCopyAtEndMs - spent : 0);
+			CloseHandle(d.thread);
+		}
+		if (d.copy && d.copy->state.load(std::memory_order_acquire) != LogCopy::kCopying)
+			tell_copy(*d.copy);
+		if (d.process)
+			CloseHandle(d.process);
+	}
+	g.gone.clear();
 }
 
 void print_status()
 {
 	if (mgr().is_host())
 	{
+		const u32 players = levels::host_map_players_now();
+		const u32 cap = srv::settings::map_capacity(players);
+		const int ceiling = srv::settings::g_coop_max_map_servers;
+		const int linger = srv::settings::g_coop_mapserver_linger;
+		if (levels::split())
+			::Msg("[coop] levels: map servers cap %u = min(players %u + 1, coop_max_map_servers %d, %u), linger %d s for the map emptied last, "
+			      "at most %u s for the others",
+			    cap, players, ceiling, u32(kMaxBridges), linger, levels::kColdLingerMs / 1000);
 		const u64 now = mgr().now_ms();
 		for (const auto& it : g.servers)
 		{
@@ -911,14 +1271,14 @@ void print_status()
 				::Msg("[coop]   empty for %u s (since %llu ms of the session clock), its pause %u s%s: it leaves in %u s", u32(empty_ms / 1000),
 				    since, s.life.linger_ms / 1000,
 				    g.low_memory ? " (low memory)" :
-				                   (s.life.linger_ms < u32(_max(0, levels::g_coop_mapserver_linger)) * 1000 ? " (not the map emptied last)" :
+				                   (s.life.linger_ms < u32(_max(0, linger)) * 1000 ? " (not the map emptied last)" :
 				                                                                                       " (the map emptied last)"),
 				    u32(left_ms / 1000));
 			}
 		}
 		::Msg("[coop] map servers: %u running of a cap of %u (players %u + 1, coop_max_map_servers %d, at most %u), %u started, %u crashed, "
 		      "%u stopped to make room; memory %llu MB free of %llu MB, commit %llu MB left%s%s",
-		    host_running(), levels::host_map_cap(), levels::host_map_players_now(), levels::g_coop_max_map_servers, kMaxBridges, g.started,
+		    host_running(), cap, players, ceiling, kMaxBridges, g.started,
 		    g.crashed, g.made_room, g.free_mb, g.total_mb, g.commit_mb, g.low_memory ? ": LOW, empty map servers do not linger" : "",
 		    g.memory.commit_low ? ", a map server start waits (commit)" : "");
 	}

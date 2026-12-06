@@ -5193,6 +5193,9 @@
     <ClInclude Include="..\script_sound.h">
       <Filter>AI\AScript\ScriptClasses\ScriptSound</Filter>
     </ClInclude>
+    <ClInclude Include="..\script_sound_deferred.h">
+      <Filter>AI\AScript\ScriptClasses\ScriptSound</Filter>
+    </ClInclude>
     <ClInclude Include="..\script_sound_inline.h">
       <Filter>AI\AScript\ScriptClasses\ScriptSound</Filter>
     </ClInclude>
@@ -8787,6 +8790,9 @@
       <Filter>AI\AScript\ScriptClasses\ScriptParticles</Filter>
     </ClCompile>
     <ClCompile Include="..\script_sound.cpp">
+      <Filter>AI\AScript\ScriptClasses\ScriptSound</Filter>
+    </ClCompile>
+    <ClCompile Include="..\script_sound_deferred.cpp">
       <Filter>AI\AScript\ScriptClasses\ScriptSound</Filter>
     </ClCompile>
     <ClCompile Include="..\script_sound_script.cpp">

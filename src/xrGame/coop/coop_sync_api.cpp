@@ -9,11 +9,13 @@
 #include "coop_world.h"
 #include "coop_events.h"
 #include "coop_sync.h"
-#include "coop_debug.h" // protocol 29: the gate of coop.dbg.* requests
+#include "coop_debug.h" // the gate of coop.dbg.* requests
 #include "xrCoop/coop_limits.h"
 #include "xrCoop/coop_mode.h"
 #include "xrCoop/coop_syncnet.h"
 #include "xrCoop/coop_lua_fn.h" // kept Lua functions in a table of their own (luabind shares the registry's slots)
+#include "xrCoop/coop_lua_errors.h" // lua_errors::line_allowed: the log budget
+#include "coop_lua.h" // lua_api: the registrar, the argument readers
 
 #include "ai_space.h"
 #include "script_engine.h"
@@ -47,7 +49,6 @@ using ss::SetResult;
 using ss::Value;
 using ss::ValueType;
 
-constexpr u16 kNone = 0xffff;
 constexpr size_t kMaxOutbox = 1024; // client: messages for the host waiting for the pacer
 constexpr size_t kMaxCalls = 4096; // Lua calls waiting for frame()
 constexpr u32 kCallsPerFrame = 256;
@@ -100,7 +101,7 @@ struct Call
 // Host: a request waiting for the host's Lua.
 struct HostCall
 {
-	PeerId from = kHostPeer; // the player who asked (F3a T7: kHostPeer is the host player, over the internal channel)
+	PeerId from = kHostPeer; // the player who asked (kHostPeer is the host player, over the internal channel)
 	u32 id = 0;
 	std::string name;
 	Value args;
@@ -123,7 +124,7 @@ struct Stats
 	u64 host_requests = 0, no_handler = 0, rate_limited = 0, busy = 0, not_in_world = 0, bad_requests = 0;
 	u64 handler_errors = 0, bad_results = 0, results_out = 0; // host
 	u64 client_sets = 0, client_sets_not_in_world = 0; // host: changes of clients taken
-	u64 client_refused = 0, host_keys_refused = 0; // host: client changes refused (fix 1: of them the host's keys)
+	u64 client_refused = 0, host_keys_refused = 0; // host: client changes refused (of them the host's keys)
 	u64 casts = 0, cast_machines = 0, casts_in = 0, effects = 0; // broadcast
 	u64 calls = 0, lua_errors = 0, calls_dropped = 0, calls_stale = 0;
 	u64 bad_messages = 0;
@@ -139,8 +140,9 @@ sn::Requests<Waiting> g_requests; // client: requests in flight
 limits::Pacer g_pacer; // client
 std::deque<Out> g_out;
 std::deque<Out> g_level_out; // a map server: casts for the players of its level; g_out is what it says to the world
-std::deque<Writer> g_player_out; // F3a T7, host: the host player's SyncRequests for his world server (sent by frame())
+std::deque<Writer> g_player_out; // host: the host player's SyncRequests for his world server (sent by frame())
 std::deque<Call> g_calls;
+std::vector<Waiting> g_dropped_fns; // callbacks of answers the full queue dropped: let go by deliver_calls, where Lua runs
 std::deque<HostCall> g_host_calls;
 std::vector<Watch> g_watches;
 std::map<std::string, int, std::less<>> g_handlers; // host: request name -> function
@@ -150,21 +152,20 @@ std::string g_own_digest;
 u32 g_lua_gen = 0; // register_lua calls: a reference of another generation belongs to a closed Lua state
 bool g_resync = false; // host: import replaced the store: every client gets a new full copy
 bool g_was_live = false; // client: in the world at the last frame
-u32 g_join_saves = 0; // fix 1: SavingForJoin guards alive (the host writes a join save)
+u32 g_join_saves = 0; // SavingForJoin guards alive (the host writes a join save)
 Stats g_stats;
 
-bool log_allowed(u64 count) { return count <= 10 || count % 100 == 0; }
+constexpr u64 kLogBurst = 10; // the log budget of each counted kind of line (lua_errors::line_allowed)
 
-// Calls of kept Lua functions that did not run, by why (luafn::Fail): each kind logged by log_allowed of its own count.
+// Calls of kept Lua functions that did not run, by why (luafn::Fail): each kind logged by the budget of its own count.
 u64 g_not_called[luafn::kFailKinds] = {};
 
 // --- roles and players ----------------------------------------------------------------------------
 
 bool decides_sync_store() { return mgr().active() && mode().decides_world(); }
-bool client() { return net::client(); }
-PeerId self_peer() { return client() ? mgr().self() : kHostPeer; }
-u16 host_id_of(u16 local) { return client() ? join::to_host(local) : local; }
-u16 local_id_of(u32 host) { return client() ? join::to_local(u16(host)) : u16(host); }
+PeerId self_peer() { return net::client() ? mgr().self() : kHostPeer; }
+u16 host_id_of(u16 local) { return net::client() ? join::to_host(local) : local; }
+u16 local_id_of(u32 host) { return net::client() ? join::to_local(u16(host)) : u16(host); }
 
 void forget_world_calls()
 {
@@ -192,7 +193,7 @@ void end_requests(const char* why)
 // A machine that turns into a client (or back) keeps nothing of the other role's store.
 void follow_role()
 {
-	const bool c = client();
+	const bool c = net::client();
 	if (c == g_as_client)
 		return;
 	g_as_client = c;
@@ -253,7 +254,7 @@ PeerId player_peer_of(const ScopeId& s)
 	return kInvalidPeer;
 }
 
-// Host: a client that is in the world (not loading it). F3a T7: the host player (peer 0, over the internal channel)
+// Host: a client that is in the world (not loading it). The host player (peer 0, over the internal channel)
 // while the host's level and actor are up.
 bool in_world(PeerId peer)
 {
@@ -263,14 +264,14 @@ bool in_world(PeerId peer)
 	return p && p->state == PeerState::Joined && !sync::host_peer_joining(peer);
 }
 
-// The character of `peer` in this machine's numbering (0 = our own actor), kNone if unknown.
+// The character of `peer` in this machine's numbering (0 = our own actor), kNoId if unknown.
 u16 character_of(PeerId peer) { return peer == self_peer() ? u16(0) : world::avatar_of(peer); }
 
 // Where an object is: its top holder's place (an item in a pocket is where the pocket is).
 bool position_of(u16 id, Fvector& out)
 {
 	u16 root = events::root_of(id);
-	if (root == kNone)
+	if (root == kNoId)
 		root = id;
 	if (g_pGameLevel)
 		if (CObject* o = Level().Objects.net_Find(root))
@@ -278,7 +279,7 @@ bool position_of(u16 id, Fvector& out)
 			out = o->Position();
 			return true;
 		}
-	if (CSE_Abstract* e = events::find_entity(root))
+	if (CSE_Abstract* e = world::server_entity(root))
 	{
 		out = e->o_Position;
 		return true;
@@ -290,13 +291,13 @@ bool within(PeerId peer, u16 id, float dist)
 {
 	const u16 who = character_of(peer);
 	Fvector a, b;
-	return who != kNone && position_of(who, a) && position_of(id, b) && a.distance_to(b) <= dist;
+	return who != kNoId && position_of(who, a) && position_of(id, b) && a.distance_to(b) <= dist;
 }
 
 bool owns(PeerId peer, u16 item)
 {
 	const u16 who = character_of(peer);
-	return who != kNone && item != kNone && events::find_entity(item) && events::root_of(item) == who;
+	return who != kNoId && item != kNoId && world::server_entity(item) && events::root_of(item) == who;
 }
 
 bool is_container(CSE_Abstract* e)
@@ -308,18 +309,18 @@ bool is_container(CSE_Abstract* e)
 
 bool in_container(PeerId peer, u16 item, u16 box)
 {
-	CSE_Abstract* e = item == kNone ? nullptr : events::find_entity(item);
-	CSE_Abstract* b = box == kNone ? nullptr : events::find_entity(box);
+	CSE_Abstract* e = item == kNoId ? nullptr : world::server_entity(item);
+	CSE_Abstract* b = box == kNoId ? nullptr : world::server_entity(box);
 	return e && b && e->ID_Parent == box && is_container(b) && within(peer, box, kContainerReach);
 }
 
 // Host: `peer` holds object `id` (host numbering), which exists.
 bool held_by(u32 id, PeerId peer)
 {
-	if (id >= kNone)
+	if (id >= kNoId)
 		return false;
 	const u16 proxy = join::proxy_of_peer(peer);
-	return proxy != kNone && events::find_entity(u16(id)) && events::root_of(u16(id)) == proxy;
+	return proxy != kNoId && world::server_entity(u16(id)) && events::root_of(u16(id)) == proxy;
 }
 
 // The player scope of a character (host numbering): by the key on its custom data (sn::player_scope_of); 0 is the
@@ -334,7 +335,7 @@ bool character_scope(u16 character, ScopeId& out)
 		out = ScopeId::player(own);
 		return true;
 	}
-	CSE_Abstract* e = events::find_entity(character);
+	CSE_Abstract* e = world::server_entity(character);
 	return e && e->m_ini_string.size() && sn::player_scope_of(e->m_ini_string.c_str(), out);
 }
 
@@ -352,8 +353,8 @@ bool resolve(const sn::ScopeName& n, ScopeId& out, const char*& why)
 		if (!peer_digest(n.kind == sn::ScopeName::Player ? self_peer() : n.peer, d))
 		{
 			why = n.kind == sn::ScopeName::Player ? "no player key" :
-			    client()                           ? "another player's scope is the host's" :
-			                                         "no such player";
+			    net::client()                     ? "another player's scope is the host's" :
+			                                        "no such player";
 			return false;
 		}
 		out = ScopeId::player(std::move(d));
@@ -400,7 +401,7 @@ const Fvector* as_vector(lua_State* L, int idx)
 		return nullptr;
 	const luabind::detail::object_rep* o = static_cast<const luabind::detail::object_rep*>(lua_touserdata(L, idx));
 	const luabind::detail::class_rep* c = o ? o->crep() : nullptr;
-	// Fix 1 (review M6): the C++ class Fvector itself, not a class that is only named "vector" (a Lua class could be).
+	// The C++ class Fvector itself, not a class that is only named "vector" (a Lua class could be).
 	if (!c || c->get_class_type() != luabind::detail::class_rep::cpp_class ||
 	    !(LUABIND_TYPE_INFO_EQUAL(c->type(), LUABIND_TYPEID(Fvector))) || !o->ptr())
 		return nullptr;
@@ -485,7 +486,7 @@ bool scalar(lua_State* L, int idx, Value& out, size_t& size, bool copy, std::str
 {
 	switch (lua_type(L, idx))
 	{
-	case LUA_TNONE: // fix 1 (review I2): a value left out, coop.sync.request("x") / set(scope, key): nil, as in Lua
+	case LUA_TNONE: // a value left out, coop.sync.request("x") / set(scope, key): nil, as in Lua
 	case LUA_TNIL:
 		out = Value();
 		size += 1;
@@ -510,7 +511,7 @@ bool scalar(lua_State* L, int idx, Value& out, size_t& size, bool copy, std::str
 	{
 		size_t n = 0;
 		const char* s = lua_tolstring(L, idx, &n);
-		size += 1 + ss::varu_size(n) + n;
+		size += 1 + Writer::varu_size(n) + n;
 		if (copy && n <= ss::kMaxValueBytes)
 			out = ss::make_string(std::string(s, n));
 		return true;
@@ -570,13 +571,13 @@ bool to_value(lua_State* L, int idx, Value& out, std::string& why)
 				lua_pop(L, 2);
 				return false;
 			}
-			size += ss::varu_size(key.size()) + key.size() + field;
+			size += Writer::varu_size(key.size()) + key.size() + field;
 			++fields;
 			if (size <= ss::kMaxValueBytes)
 				v.table.emplace_back(std::move(key), std::move(f));
 			lua_pop(L, 1);
 		}
-		size += ss::varu_size(fields);
+		size += Writer::varu_size(fields);
 	}
 	else if (!scalar(L, idx, v, size, true, why))
 		return false;
@@ -600,40 +601,12 @@ bool to_value(lua_State* L, int idx, Value& out, std::string& why)
 
 // --- calling Lua ------------------------------------------------------------------------------------
 
-int traceback(lua_State* L)
-{
-	const char* msg = lua_tostring(L, 1);
-	if (!msg)
-		msg = "(error object is not a string)";
-	lua_pushstring(L, "debug");
-	lua_rawget(L, LUA_GLOBALSINDEX);
-	if (!lua_istable(L, -1))
-	{
-		lua_pop(L, 1);
-		lua_pushstring(L, msg);
-		return 1;
-	}
-	lua_getfield(L, -1, "traceback");
-	if (!lua_isfunction(L, -1))
-	{
-		lua_pop(L, 2);
-		lua_pushstring(L, msg);
-		return 1;
-	}
-	lua_pushstring(L, msg);
-	lua_pushinteger(L, 2);
-	lua_call(L, 2, 1);
-	return 1;
-}
-
-lua_State* lua() { return ai().script_engine().lua(); }
-
-// Lua may be called: a level with the actor; a client only once it is in the world (P6).
+// Lua may be called: a level with the actor; a client only once it is in the world.
 bool lua_ready()
 {
-	if (!g_pGameLevel || !g_actor || !lua())
+	if (!g_pGameLevel || !g_actor || !ai().script_engine().lua())
 		return false;
-	return !client() || mgr().is_live_client();
+	return !net::client() || mgr().is_live_client();
 }
 
 // Calls the kept function `ref` with what push(L) pushed, protected, with `nres` results for read(L) (on success only). The stack
@@ -644,20 +617,20 @@ template <class Push, class Read>
 bool pcall_ref(int ref, const char* what, const char* name, Push push, int nres, Read read, std::string* why = nullptr)
 {
 	std::string error;
-	const luafn::Fail f = luafn::call(lua(), ref, &traceback, push, nres, read, error);
+	const luafn::Fail f = luafn::call(ai().script_engine().lua(), ref, &luafn::traceback, push, nres, read, error);
 	if (f == luafn::Fail::None)
 		return true;
 	if (f == luafn::Fail::LuaError)
 	{
 		++g_stats.lua_errors;
-		if (log_allowed(g_stats.lua_errors))
+		if (lua_errors::line_allowed(g_stats.lua_errors, kLogBurst))
 			::Msg("! [coop] lua error in coop.sync %s '%s' (#%llu, session continues): %s", what, name, g_stats.lua_errors,
 			    error.c_str());
 	}
 	else
 	{
 		const u64 n = ++g_not_called[size_t(f)];
-		if (log_allowed(n))
+		if (lua_errors::line_allowed(n, kLogBurst))
 			::Msg("! [coop] coop.sync %s '%s' not called (#%llu of this kind): %s", what, name, n,
 			    luafn::reason(f, error).c_str());
 	}
@@ -666,7 +639,7 @@ bool pcall_ref(int ref, const char* what, const char* name, Push push, int nres,
 	return false;
 }
 
-void unref(int ref) { luafn::drop(lua(), ref); }
+void unref(int ref) { luafn::drop(ai().script_engine().lua(), ref); }
 
 // --- the frame pump outside a session ---------------------------------------------------------------
 
@@ -681,7 +654,7 @@ bool g_pump_on = false;
 
 void pump_sync()
 {
-	const bool need = !mgr().active() && (!g_calls.empty() || !g_host_calls.empty());
+	const bool need = !mgr().active() && (!g_calls.empty() || !g_host_calls.empty() || !g_dropped_fns.empty());
 	if (need && !g_pump_on)
 	{
 		Device.seqFrame.Add(&g_pump, REG_PRIORITY_LOW);
@@ -706,9 +679,14 @@ void queue_call(Call&& c)
 {
 	if (g_calls.size() >= kMaxCalls)
 	{
+		// A dropped answer's callback is a reference kept in the Lua state, let go by deliver_calls on the main thread: this
+		// may run on the ALife thread (on_entity_destroyed), and a reference nobody lets go stays kept for good.
+		const Call& oldest = g_calls.front();
+		if (oldest.kind == Call::Answer && oldest.fn.ref != LUA_NOREF)
+			g_dropped_fns.push_back(oldest.fn);
 		g_calls.pop_front();
 		++g_stats.calls_dropped;
-		if (log_allowed(g_stats.calls_dropped))
+		if (lua_errors::line_allowed(g_stats.calls_dropped, kLogBurst))
 			::Msg("! [coop] coop.sync: the queue of Lua calls is full, the oldest one dropped");
 	}
 	g_calls.push_back(std::move(c));
@@ -747,7 +725,7 @@ void out_to(PeerId peer, Msg type, Writer&& w)
 // A cast to a player of this process's level, sent by frame(): Lua may run on the game thread. A map server's goes down the tunnel.
 void cast_to(PeerId peer, Writer&& w)
 {
-	if (!client() || !mode().leads_level())
+	if (!net::client() || !mode().leads_level())
 	{
 		out_to(peer, Msg::SyncCast, std::move(w));
 		return;
@@ -755,7 +733,7 @@ void cast_to(PeerId peer, Writer&& w)
 	if (g_level_out.size() >= kMaxOutbox)
 	{
 		++g_stats.calls_dropped;
-		if (log_allowed(g_stats.calls_dropped))
+		if (lua_errors::line_allowed(g_stats.calls_dropped, kLogBurst))
 			::Msg("! [coop] coop.sync: the casts for the players of this level pile up, one for #%u dropped", peer);
 		return;
 	}
@@ -839,7 +817,7 @@ void answer_refused(PeerId to, u32 seq, SetResult why)
 void bad_message(PeerId from, const char* what)
 {
 	++g_stats.bad_messages;
-	if (log_allowed(g_stats.bad_messages))
+	if (lua_errors::line_allowed(g_stats.bad_messages, kLogBurst))
 		::Msg("! [coop] coop.sync: malformed %s from #%u dropped", what, from);
 }
 
@@ -857,12 +835,12 @@ void host_flush()
 		g_out.pop_front();
 		if (o.everyone)
 			net::host_broadcast(o.type, o.payload, Lane::Reliable, o.except);
-		else if (o.peer != kHostPeer || o.type == Msg::SyncResult) // F3a T7: the host player's answers over the link
+		else if (o.peer != kHostPeer || o.type == Msg::SyncResult) // the host player's answers over the link
 			net::host_send(o.peer, o.type, o.payload, Lane::Reliable);
 	}
 }
 
-// Client: what waits for the host goes out as fast as the host takes it (Ruling F2-14), once we are in the world.
+// Client: what waits for the host goes out as fast as the host takes it, once we are in the world.
 void client_flush(u64 now)
 {
 	if (!mgr().is_live_client())
@@ -880,7 +858,7 @@ void client_flush(u64 now)
 	}
 }
 
-// F3a T7: the host player's requests go to his world server over the internal channel (main thread); one not answered in
+// The host player's requests go to his world server over the internal channel (main thread); one not answered in
 // time gets false, "timeout", as a client's.
 void host_player_frame(u64 now)
 {
@@ -961,7 +939,7 @@ void host_on_set(PeerId from, Reader& r)
 	else if (m.scope.kind == ScopeId::Object)
 		owner = held_by(m.scope.arg, from);
 	++g_stats.client_sets;
-	const bool reserved = sn::host_key(m.scope, m.key); // F2 T14 fix 1 (Ruling F2-31)
+	const bool reserved = sn::host_key(m.scope, m.key);
 	const std::string key = reserved ? m.key : std::string();
 	const SetResult result = host_change(m.scope, m.key, std::move(m.value), from, owner, &m.seq);
 	if (result == SetResult::Ok || result == SetResult::Same)
@@ -970,7 +948,7 @@ void host_on_set(PeerId from, Reader& r)
 	if (reserved)
 	{
 		++g_stats.host_keys_refused; // an honest client refuses it itself (l_set): a modified one
-		if (log_allowed(g_stats.host_keys_refused))
+		if (lua_errors::line_allowed(g_stats.host_keys_refused, kLogBurst))
 			::Msg("! [coop] coop.sync: #%u wrote '%s' of his player scope, a key of the host's (coop.*): refused", from,
 			    key.c_str());
 	}
@@ -984,7 +962,7 @@ void on_set(PeerId from, Reader& r)
 		host_on_set(from, r);
 		return;
 	}
-	if (!client() || from != kHostPeer)
+	if (!net::client() || from != kHostPeer)
 		return;
 	sn::HostSet m;
 	if (!sn::read_host_set(r, m))
@@ -1000,7 +978,7 @@ void on_set(PeerId from, Reader& r)
 void on_full(PeerId from, Reader& r)
 {
 	follow_role();
-	if (!client() || from != kHostPeer)
+	if (!net::client() || from != kHostPeer)
 		return;
 	if (!g_core.apply_full(r))
 		bad_message(from, "SyncFull");
@@ -1030,7 +1008,7 @@ void on_request(PeerId from, Reader& r)
 		++g_stats.not_in_world;
 	}
 	else if (debug::refuses_request(q.name))
-		refusal = debug::kRefusedOff; // protocol 29: while the server's debug is off only coop.dbg.view passes (counted there)
+		refusal = debug::kRefusedOff; // while the server's debug is off only coop.dbg.view passes (counted there)
 	else if (g_handlers.find(q.name) == g_handlers.end())
 	{
 		refusal = "no handler"; // before the limits: a name nobody handles makes no bucket
@@ -1059,11 +1037,11 @@ void on_request(PeerId from, Reader& r)
 	g_host_calls.push_back(std::move(h));
 }
 
-// A player: the answer to his request (F3a T7: the host player's over the internal channel).
+// A player: the answer to his request (the host player's over the internal channel).
 void on_result(PeerId from, Reader& r)
 {
 	follow_role();
-	if (!(client() || decides_sync_store()) || from != kHostPeer)
+	if (!(net::client() || decides_sync_store()) || from != kHostPeer)
 		return;
 	sn::Result m;
 	if (!sn::read_result(r, m))
@@ -1089,7 +1067,7 @@ void on_result(PeerId from, Reader& r)
 void on_cast(PeerId from, Reader& r)
 {
 	follow_role();
-	if (!client() || from != kHostPeer)
+	if (!net::client() || from != kHostPeer)
 		return;
 	sn::Cast m;
 	if (!sn::read_cast(r, m))
@@ -1154,9 +1132,9 @@ void deliver_change(const sn::Change& ch)
 	std::vector<std::pair<int, u16>> calls;
 	for (const Watch& w : g_watches)
 	{
-		u16 id = kNone;
+		u16 id = kNoId;
 		if (watch_matches(w, ch, id))
-			calls.emplace_back(w.ref, w.scope.kind == sn::ScopeName::AnyObject ? id : kNone);
+			calls.emplace_back(w.ref, w.scope.kind == sn::ScopeName::AnyObject ? id : kNoId);
 	}
 	for (const auto& c : calls)
 	{
@@ -1168,7 +1146,7 @@ void deliver_change(const sn::Change& ch)
 			    push_value(L, ch.value);
 			    push_value(L, ch.old);
 			    lua_pushnumber(L, lua_Number(ch.by));
-			    if (c.second == kNone)
+			    if (c.second == kNoId)
 				    return 4;
 			    lua_pushnumber(L, lua_Number(c.second));
 			    return 5;
@@ -1216,6 +1194,11 @@ void deliver_effect(const Call& c)
 
 void deliver_calls()
 {
+	// the callbacks of answers the full queue dropped (queue_call); one of a closed Lua state died with it
+	for (const Waiting& w : g_dropped_fns)
+		if (w.gen == g_lua_gen)
+			unref(w.ref);
+	g_dropped_fns.clear();
 	u32 budget = kCallsPerFrame;
 	while (!g_calls.empty() && budget-- > 0)
 	{
@@ -1271,7 +1254,7 @@ void run_host_calls()
 				ok = false;
 				result = ss::make_string("bad result: " + why);
 				++g_stats.bad_results;
-				if (log_allowed(g_stats.bad_results))
+				if (lua_errors::line_allowed(g_stats.bad_results, kLogBurst))
 					::Msg("! [coop] coop.sync handler '%s' returned a result that cannot travel: %s", h.name.c_str(),
 					    why.c_str());
 			}
@@ -1286,7 +1269,7 @@ void run_host_calls()
 			queue_call(std::move(c));
 		}
 		else
-			send_result(h.from, h.id, ok, std::move(result)); // F3a T7: the host player's over the link
+			send_result(h.from, h.id, ok, std::move(result)); // the host player's over the link
 	}
 }
 
@@ -1340,19 +1323,6 @@ bool arg_prefix(lua_State* L, int idx, std::string& out)
 
 bool arg_name(lua_State* L, int idx, std::string& out) { return arg_text(L, idx, out, sn::kMaxName) && sn::name_ok(out); }
 
-bool arg_number(lua_State* L, int idx, double& out)
-{
-	if (lua_type(L, idx) != LUA_TNUMBER)
-		return false;
-	out = double(lua_tonumber(L, idx));
-	return std::isfinite(out);
-}
-
-bool arg_whole(lua_State* L, int idx, double lo, double hi, double& out)
-{
-	return arg_number(L, idx, out) && out == std::floor(out) && out >= lo && out <= hi;
-}
-
 // The Lua function at idx kept (coop_lua_fn.h: a table of its own, not the registry luabind shares); LUA_NOREF for nil.
 bool arg_function(lua_State* L, int idx, int& ref)
 {
@@ -1364,8 +1334,6 @@ bool arg_function(lua_State* L, int idx, int& ref)
 	ref = luafn::keep(L, idx);
 	return true;
 }
-
-bool same_function(lua_State* L, int ref, int idx) { return luafn::same(L, ref, idx); }
 
 // coop.sync.set(scope, key, value) -> true | false, why
 int l_set(lua_State* L)
@@ -1387,9 +1355,9 @@ int l_set(lua_State* L)
 		++g_stats.lua_refused;
 		return fail(L, why);
 	}
-	if (!client())
+	if (!net::client())
 	{
-		if (scope.kind == ScopeId::Object && !events::find_entity(u16(scope.arg)))
+		if (scope.kind == ScopeId::Object && !world::server_entity(u16(scope.arg)))
 			return fail(L, "no such object");
 		const SetResult r = host_change(scope, key, std::move(v), kHostPeer, false, nullptr);
 		if (r != SetResult::Ok && r != SetResult::Same)
@@ -1400,7 +1368,7 @@ int l_set(lua_State* L)
 		++g_stats.lua_sets;
 		return done(L);
 	}
-	// F2 T14 fix 1 (Ruling F2-31): keys coop.* of a player scope are the host's.
+	// Keys coop.* of a player scope are the host's.
 	if (sn::host_key(scope, key))
 	{
 		++g_stats.lua_refused;
@@ -1408,11 +1376,11 @@ int l_set(lua_State* L)
 	}
 	// Client: his own player scope, or an object he holds.
 	const bool owner = (scope.kind == ScopeId::Player) ||
-	    (scope.kind == ScopeId::Object && events::find_entity(n.id) && events::root_of(n.id) == 0);
+	    (scope.kind == ScopeId::Object && world::server_entity(n.id) && events::root_of(n.id) == 0);
 	if (!ss::may_set(scope.kind, false, owner))
 	{
 		++g_stats.lua_refused;
-		return fail(L, scope.kind == ScopeId::Object && !events::find_entity(n.id) ? "no such object" : "not allowed");
+		return fail(L, scope.kind == ScopeId::Object && !world::server_entity(n.id) ? "no such object" : "not allowed");
 	}
 	if (!g_core.view().pending(scope, key))
 	{
@@ -1515,7 +1483,7 @@ int l_on_change(lua_State* L)
 	if (lua_type(L, 3) != LUA_TFUNCTION)
 		return fail(L, "bad arguments");
 	for (const Watch& w : g_watches)
-		if (same_scope(w.scope, n) && w.prefix == prefix && same_function(L, w.ref, 3))
+		if (same_scope(w.scope, n) && w.prefix == prefix && luafn::same(L, w.ref, 3))
 			return done(L); // already
 	if (g_watches.size() >= kMaxWatches)
 		return fail(L, "too many on_change handlers");
@@ -1534,7 +1502,7 @@ int l_handler(lua_State* L)
 	std::string name;
 	if (!arg_name(L, 1, name) || !(lua_isnoneornil(L, 2) || lua_type(L, 2) == LUA_TFUNCTION))
 		return fail(L, "bad arguments");
-	if (client())
+	if (net::client())
 		return fail(L, "host only");
 	const auto it = g_handlers.find(name);
 	if (lua_isnoneornil(L, 2))
@@ -1572,14 +1540,14 @@ int l_request(lua_State* L)
 		return fail(L, why);
 	if (!(lua_isnoneornil(L, 3) || lua_type(L, 3) == LUA_TFUNCTION))
 		return fail(L, "bad arguments");
-	// A player asks the world server: a client over the net, F3a T7 the host player over the internal channel (sent by
+	// A player asks the world server: a client over the net, the host player over the internal channel (sent by
 	// frame()); its handler, its limits and its answer are the same. Outside a session the machine runs its own handler.
-	const bool player = client() || decides_sync_store();
+	const bool player = net::client() || decides_sync_store();
 	if (player)
 	{
 		if (g_requests.full())
 			return fail(L, "too many requests waiting");
-		if ((client() ? g_out.size() : g_player_out.size()) >= kMaxOutbox)
+		if ((net::client() ? g_out.size() : g_player_out.size()) >= kMaxOutbox)
 			return fail(L, "too many messages waiting for the host");
 	}
 	else if (g_host_calls.size() >= kMaxHostCalls)
@@ -1595,7 +1563,7 @@ int l_request(lua_State* L)
 		q.args = std::move(args);
 		Writer out(32 + q.name.size() + ss::encoded_size(q.args));
 		sn::write_request(out, q);
-		if (client())
+		if (net::client())
 			out_to(kHostPeer, Msg::SyncRequest, std::move(out));
 		else
 			g_player_out.push_back(std::move(out));
@@ -1625,7 +1593,7 @@ int l_broadcast(lua_State* L)
 		return fail(L, "bad name");
 	if (!to_value(L, 2, args, why))
 		return fail(L, why);
-	if (!sn::may_broadcast(client(), net::host()))
+	if (!sn::may_broadcast(net::client(), net::host()))
 		return fail(L, "host only");
 	enum
 	{
@@ -1641,7 +1609,7 @@ int l_broadcast(lua_State* L)
 		lua_pushstring(L, "to");
 		lua_rawget(L, 3);
 		const bool has_to = !lua_isnil(L, -1);
-		const bool to_ok = has_to && arg_whole(L, -1, 0, double(kInvalidPeer - 1), to);
+		const bool to_ok = has_to && lua_api::arg_whole(L, -1, 0, double(kInvalidPeer - 1), to);
 		lua_pop(L, 1);
 		lua_pushstring(L, "pos");
 		lua_rawget(L, 3);
@@ -1651,12 +1619,12 @@ int l_broadcast(lua_State* L)
 		lua_pop(L, 1);
 		lua_pushstring(L, "radius");
 		lua_rawget(L, 3);
-		const bool radius_ok = arg_number(L, -1, radius) && radius > 0 && radius <= kMaxRadius;
+		const bool radius_ok = lua_api::arg_number(L, -1, radius) && radius > 0 && radius <= kMaxRadius;
 		lua_pop(L, 1);
 		lua_pushstring(L, "level");
 		lua_rawget(L, 3);
 		const bool has_level = !lua_isnil(L, -1);
-		const bool level_ok = has_level && arg_whole(L, -1, 0, double(sn::kNoCastLevel - 1), named);
+		const bool level_ok = has_level && lua_api::arg_whole(L, -1, 0, double(sn::kNoCastLevel - 1), named);
 		lua_pop(L, 1);
 		if (has_level && !level_ok)
 			return fail(L, "bad target");
@@ -1681,7 +1649,7 @@ int l_broadcast(lua_State* L)
 	m.args = args;
 	Writer w(32 + m.name.size() + ss::encoded_size(m.args));
 	sn::write_cast(w, m);
-	const bool leads_remote_level = client() && coop::mode().leads_level();
+	const bool leads_remote_level = net::client() && coop::mode().leads_level();
 	const bool session = net::host();
 	if (mode == To)
 	{
@@ -1713,7 +1681,7 @@ int l_broadcast(lua_State* L)
 				if (mode == Radius)
 				{
 					const u16 who = character_of(p.id);
-					if (who == kNone || !position_of(who, at) || at.distance_to(pos) > float(radius))
+					if (who == kNoId || !position_of(who, at) || at.distance_to(pos) > float(radius))
 						continue;
 				}
 				cast_to(p.id, Writer(w));
@@ -1760,7 +1728,7 @@ int l_on(lua_State* L)
 	}
 	if (it != g_effects.end())
 		for (int ref : it->second)
-			if (same_function(L, ref, 2))
+			if (luafn::same(L, ref, 2))
 				return done(L); // already
 	if (it == g_effects.end() && g_effects.size() >= kMaxEffectNames)
 		return fail(L, "too many effect names");
@@ -1776,8 +1744,8 @@ int l_on(lua_State* L)
 int l_near(lua_State* L)
 {
 	double peer = 0, id = 0, dist = 0;
-	const bool ok = arg_whole(L, 1, 0, double(kInvalidPeer - 1), peer) && arg_whole(L, 2, 0, double(kNone - 1), id) &&
-	    arg_number(L, 3, dist) && dist >= 0;
+	const bool ok = lua_api::arg_whole(L, 1, 0, double(kInvalidPeer - 1), peer) && lua_api::arg_whole(L, 2, 0, double(kNoId - 1), id) &&
+	    lua_api::arg_number(L, 3, dist) && dist >= 0;
 	lua_pushboolean(L, ok && within(PeerId(peer), u16(id), float(dist)) ? 1 : 0);
 	return 1;
 }
@@ -1789,7 +1757,7 @@ int l_player_digest(lua_State* L)
 	follow_role();
 	double peer = 0;
 	std::string digest;
-	if (!mgr().active() || !arg_whole(L, 1, 0, double(kInvalidPeer - 1), peer) ||
+	if (!mgr().active() || !lua_api::arg_whole(L, 1, 0, double(kInvalidPeer - 1), peer) ||
 	    (PeerId(peer) != self_peer() && !in_world(PeerId(peer))) || !peer_digest(PeerId(peer), digest))
 		lua_pushnil(L);
 	else
@@ -1800,7 +1768,7 @@ int l_player_digest(lua_State* L)
 int l_owns(lua_State* L)
 {
 	double peer = 0, id = 0;
-	const bool ok = arg_whole(L, 1, 0, double(kInvalidPeer - 1), peer) && arg_whole(L, 2, 0, double(kNone - 1), id);
+	const bool ok = lua_api::arg_whole(L, 1, 0, double(kInvalidPeer - 1), peer) && lua_api::arg_whole(L, 2, 0, double(kNoId - 1), id);
 	lua_pushboolean(L, ok && owns(PeerId(peer), u16(id)) ? 1 : 0);
 	return 1;
 }
@@ -1809,8 +1777,8 @@ int l_owns(lua_State* L)
 int l_in_container(lua_State* L)
 {
 	double peer = 0, id = 0, box = 0;
-	const bool ok = arg_whole(L, 1, 0, double(kInvalidPeer - 1), peer) && arg_whole(L, 2, 0, double(kNone - 1), id) &&
-	    arg_whole(L, 3, 0, double(kNone - 1), box);
+	const bool ok = lua_api::arg_whole(L, 1, 0, double(kInvalidPeer - 1), peer) && lua_api::arg_whole(L, 2, 0, double(kNoId - 1), id) &&
+	    lua_api::arg_whole(L, 3, 0, double(kNoId - 1), box);
 	lua_pushboolean(L, ok && in_container(PeerId(peer), u16(id), u16(box)) ? 1 : 0);
 	return 1;
 }
@@ -1821,9 +1789,9 @@ int l_limit(lua_State* L)
 	follow_role();
 	std::string name;
 	double burst = 0, per_sec = 0;
-	if (!arg_name(L, 1, name) || !arg_whole(L, 2, 1, sn::RequestLimits::kMaxBurst, burst) || !arg_number(L, 3, per_sec))
+	if (!arg_name(L, 1, name) || !lua_api::arg_whole(L, 2, 1, sn::RequestLimits::kMaxBurst, burst) || !lua_api::arg_number(L, 3, per_sec))
 		return fail(L, "bad arguments");
-	if (client())
+	if (net::client())
 		return fail(L, "host only");
 	if (!g_limits.set_rule(name, u32(burst), per_sec))
 		return fail(L, "bad arguments or too many limits");
@@ -1850,7 +1818,7 @@ bool decode_saved(ss::Store& into, std::string_view data)
 int l_export(lua_State* L)
 {
 	follow_role();
-	if (client())
+	if (net::client())
 	{
 		lua_pushnil(L);
 		return 1;
@@ -1903,7 +1871,7 @@ void replace_saved(const std::string_view* data)
 int l_import(lua_State* L)
 {
 	follow_role();
-	if (client())
+	if (net::client())
 		return fail(L, "host only");
 	if (lua_isnoneornil(L, 1))
 	{
@@ -1916,7 +1884,7 @@ int l_import(lua_State* L)
 	lua_pushstring(L, "format");
 	lua_rawget(L, 1);
 	double format = 0;
-	const bool format_ok = arg_number(L, -1, format) && format == double(kExportFormat);
+	const bool format_ok = lua_api::arg_number(L, -1, format) && format == double(kExportFormat);
 	lua_pop(L, 1);
 	lua_pushstring(L, "data");
 	lua_rawget(L, 1);
@@ -1942,7 +1910,7 @@ int l_import(lua_State* L)
 	return done(L);
 }
 
-// coop.saving_for_join() -> bool (F2 T14 fix 1, review I1)
+// coop.saving_for_join() -> bool
 int l_saving_for_join(lua_State* L)
 {
 	lua_pushboolean(L, g_join_saves != 0 ? 1 : 0);
@@ -1959,6 +1927,7 @@ void forget_lua()
 	g_limits.clear();
 	for (auto it = g_calls.begin(); it != g_calls.end();)
 		it = it->kind == Call::Answer && it->fn.gen != g_lua_gen ? g_calls.erase(it) : std::next(it);
+	g_dropped_fns.clear(); // references of the old state: they died with it
 	for (HostCall& h : g_host_calls)
 		h.fn = Waiting(); // a host request of the old state: its answer has nobody to go to
 }
@@ -1981,7 +1950,7 @@ void install_client(Endpoint& e)
 void reset()
 {
 	follow_role();
-	const bool was_client = client();
+	const bool was_client = net::client();
 	g_out.clear();
 	g_level_out.clear();
 	g_player_out.clear();
@@ -2007,7 +1976,7 @@ void frame()
 {
 	follow_role();
 	const u64 now = mgr().now_ms();
-	if (client())
+	if (net::client())
 	{
 		const bool live = mgr().is_live_client();
 		if (live && !g_was_live)
@@ -2047,11 +2016,11 @@ void frame()
 	}
 	if (lua_ready())
 	{
-		if (!client())
+		if (!net::client())
 			run_host_calls();
 		deliver_calls();
 	}
-	if (!client())
+	if (!net::client())
 		host_flush(); // answers of this frame's handlers
 	pump_sync();
 }
@@ -2070,7 +2039,7 @@ void print_status()
 	}
 	::Msg("[coop-sync] store (%s): world %llu keys %llu B | session %llu keys %llu B | players %llu scopes %llu keys %llu B | "
 	      "objects %llu scopes %llu keys %llu B | pool %u B, newest version %llu",
-	    client() ? "the host's copy" : "ours", keys[ScopeId::World], bytes[ScopeId::World], keys[ScopeId::Session],
+	    net::client() ? "the host's copy" : "ours", keys[ScopeId::World], bytes[ScopeId::World], keys[ScopeId::Session],
 	    bytes[ScopeId::Session], scopes[ScopeId::Player], keys[ScopeId::Player], bytes[ScopeId::Player],
 	    scopes[ScopeId::Object], keys[ScopeId::Object], bytes[ScopeId::Object], u32(store.pool_bytes()), store.top_version());
 	const ss::Stats& st = store.stats();
@@ -2083,7 +2052,7 @@ void print_status()
 	const Stats& s = g_stats;
 	::Msg("[coop-sync] lua: sets %llu, refused %llu | objects dropped with them %llu | export %llu, import %llu (bad %llu)",
 	    s.lua_sets, s.lua_refused, s.destroyed, s.exports, s.imports, s.imports_bad);
-	if (client())
+	if (net::client())
 	{
 		const sn::ClientCore::Stats& c = g_core.stats();
 		::Msg("[coop-sync] client: changes sent %llu, waiting for an answer %u (shown %u), outbox %u, paced frames %llu | "
@@ -2142,7 +2111,7 @@ void host_send_full(PeerId peer)
 
 void on_entity_destroyed(u16 id)
 {
-	if (client() || id == kNone)
+	if (net::client() || id == kNoId)
 		return;
 	const ScopeId scope = ScopeId::object(id);
 	if (!g_watches.empty())
@@ -2191,30 +2160,19 @@ void register_lua(lua_State* L)
 		{"import", &l_import},
 		{nullptr, nullptr},
 	};
-	lua_pushstring(L, "coop");
-	lua_rawget(L, LUA_GLOBALSINDEX);
-	if (!lua_istable(L, -1))
-	{
-		lua_pop(L, 1);
-		return; // coop_script logs it
-	}
-	lua_createtable(L, 0, int(sizeof(fns) / sizeof(fns[0])));
-	for (const luaL_Reg* f = fns; f->name; ++f)
-	{
-		lua_pushcfunction(L, f->func);
-		lua_setfield(L, -2, f->name);
-	}
-	lua_setfield(L, -2, "sync");
-	lua_pushcfunction(L, &l_saving_for_join); // fix 1: coop.saving_for_join() (scripts\coop_sync.script)
-	lua_setfield(L, -2, "saving_for_join");
-	lua_pop(L, 1);
+	static const luaL_Reg own[] = {
+		{"saving_for_join", &l_saving_for_join}, // scripts\coop_sync.script
+		{nullptr, nullptr},
+	};
+	if (lua_api::fill(L, "sync", fns)) // coop_script logs a missing coop
+		lua_api::fill(L, nullptr, own);
 }
 
 std::optional<std::string> player_get(u16 character, std::string_view key)
 {
 	follow_role();
 	ScopeId scope;
-	if (client() || !character_scope(character, scope))
+	if (net::client() || !character_scope(character, scope))
 		return std::nullopt;
 	const Value* v = g_core.store().get(scope, key);
 	if (!v || v->type != ValueType::String)
@@ -2226,7 +2184,7 @@ bool player_set(u16 character, std::string_view key, std::string_view value)
 {
 	follow_role();
 	ScopeId scope;
-	if (client() || !character_scope(character, scope))
+	if (net::client() || !character_scope(character, scope))
 		return false;
 	const SetResult r = host_change(scope, key, ss::make_string(std::string(value)), kHostPeer, false, nullptr);
 	return r == SetResult::Ok || r == SetResult::Same;

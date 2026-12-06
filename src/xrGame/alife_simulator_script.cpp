@@ -19,14 +19,16 @@
 #include "alife_registry_container.h"
 #include "xrServer.h"
 #include "level.h"
-#include "coop/coop_requests.h" // Anomaly Coop
+#include "coop/coop_requests.h" // coop: a client's refusal of a script call
 #include "coop/coop_items.h"
-#include "coop/coop_callgate.h" // Anomaly Coop (F2 T12)
-#include "coop/coop_story.h" // Anomaly Coop (F2 T12 round 1): alife():give_info of our actor
-#include "coop/coop_manager.h" // Anomaly Coop (F2 T12 round 1)
-#include "xrCoop/coop_mode.h" // Anomaly Coop: an object online elsewhere
-#include "coop/coop_levels.h" // Anomaly Coop (R32 W2a): the map of a create's new root
-#include "Actor.h" // Anomaly Coop (F2 T12 round 1): g_actor
+#include "coop/coop_callgate.h" // coop: the call gate of a spawning call
+#include "coop/coop_story.h" // coop: alife():give_info of our actor
+#include "coop/coop_manager.h" // coop: a live client of the session
+#include "xrCoop/coop_mode.h" // coop: an object online elsewhere
+#include "coop/coop_levels.h" // coop: the map of a create's new root
+#include "coop/coop_router.h" // coop: the writer gate of a script write
+#include "coop/coop_events.h" // coop: a script create the ALife leaves out reaches its holder's machine
+#include "Actor.h" // coop: g_actor
 #include "InventoryOwner.h"
 
 #include <luabind/iterator_policy.hpp>
@@ -46,11 +48,11 @@ CALifeSimulator* alife()
 	return (const_cast<CALifeSimulator*>(ai().get_alife()));
 }
 
-// Anomaly Coop (F2 T12): the call gate of a spawning alife() call on a client in the host's world (Run elsewhere).
+// coop: the call gate of a spawning alife() call on a client in the host's world (Run elsewhere).
 // own: calls::own_spawn - the new object's parent is our actor or under it (ReqSpawn only creates items in our own
 // inventory); a temporary object (create/clone_weapon with register = false) passes as own, its alife():register is
 // gated. A refusal returns nil, as the request path does. position (may be null) must be finite; section names the log
-// line. While a host command is applied the class rules still hold (round 1: as before T12, never the stock create).
+// line. While a host command is applied the class rules still hold (never the stock create).
 static coop::calls::Gate coop_spawn_gate(const char* name, bool own, const Fvector* position, LPCSTR section)
 {
 	if (!coop::requests::lua_mirror())
@@ -62,7 +64,7 @@ static coop::calls::Gate coop_spawn_gate(const char* name, bool own, const Fvect
 	return coop::callgate::client_gate_own(name, own, args);
 }
 
-// Anomaly Coop (F2 T12 round 1 gate, review I2): alife():give_info / disable_info write the info registry directly,
+// coop: alife():give_info / disable_info write the info registry directly,
 // past the story hook, so a client's info of its own actor never reached the host and the story resync took it back.
 // On a client in the host's world: our actor (id 0) takes the story path of db.actor:give_info_portion
 // (story::on_info: sent to the host, or held, or applied here when it is this machine's), another's registry is the
@@ -91,18 +93,9 @@ static bool coop_alife_info(const char* name, ALife::_OBJECT_ID id, LPCSTR info_
 	return true;
 }
 
-// Anomaly Coop (R32 W2a, temp/r30/design/R32-final.md): the writer gate of a script write, after today's call gate above. Defined in
-// coop/coop_router.cpp (declared here until coop_router.h gets it): on the world server and a map server it counts what it would refuse,
-// ask or order (coop_writer_gate log, the census in coop_status) and refuses under enforce; the co-op host, a player's machine and
-// single player never.
-namespace coop
-{
-namespace router
-{
-bool writer_refuses(const char* call, writer::WriteOp op, const calls::WriteTarget& target);
-} // namespace router
-} // namespace coop
-
+// coop: the writer gate of a script write (coop_router.h writer_refuses), after the call gate above. On the world server and a
+// map server it counts what it would refuse, ask or order (coop_writer_gate log, the census in coop_status) and refuses under enforce;
+// the co-op host, a player's machine and single player never.
 // A release or an info: the object it changes.
 static bool coop_writer_refuses(const char* call, coop::writer::WriteOp op, ALife::_OBJECT_ID id, LPCSTR what)
 {
@@ -129,7 +122,7 @@ static bool coop_writer_refuses(const char* call, coop::writer::WriteOp op, ALif
 }
 
 // The kind of a new root that is an object already (a spawn-graph object, a temporary one being registered): a unit as the writer rule
-// names one (writer::is_unit: a squad or a living monster, W1.2), anything else a resident of its map.
+// names one (writer::is_unit: a squad or a living monster), anything else a resident of its map.
 static coop::calls::Target coop_new_root_kind(CSE_Abstract* object)
 {
 	const CSE_ALifeCreatureAbstract* creature = smart_cast<CSE_ALifeCreatureAbstract*>(object);
@@ -143,6 +136,34 @@ static GameGraph::_GRAPH_ID coop_vertex_of(CSE_Abstract* object)
 {
 	CSE_ALifeObject* o = smart_cast<CSE_ALifeObject*>(object);
 	return o ? o->m_tGraphID : GameGraph::_GRAPH_ID(-1);
+}
+
+// coop: what a script create asks after its call gate: the writer of the new object's root (under `parent`, else a new root of
+// `kind` on the map of `game_vertex`), then a free id of this process's own pool (xrServer::CoopMayCreate). True: refused, the create
+// returns nil.
+static bool coop_create_refused(CALifeSimulator* self, const char* call, ALife::_OBJECT_ID parent, LPCSTR section,
+                                coop::calls::Target kind, GameGraph::_GRAPH_ID game_vertex)
+{
+	return coop_writer_refuses(call, coop::writer::WriteOp::Create, parent, section, kind, game_vertex) ||
+	       !self->server().CoopMayCreate(call);
+}
+
+// coop: every gate of a script create, in order: the call gate (coop_spawn_gate), then coop_create_refused. Run: the stock
+// create runs; Request: the call site's request path; Refuse: nil.
+static coop::calls::Gate coop_create_gate(CALifeSimulator* self, const char* call, bool own, const Fvector& position, LPCSTR section,
+                                          ALife::_OBJECT_ID parent, coop::calls::Target kind, GameGraph::_GRAPH_ID game_vertex)
+{
+	const coop::calls::Gate gate = coop_spawn_gate(call, own, &position, section);
+	if (gate != coop::calls::Gate::Run)
+		return gate;
+	return coop_create_refused(self, call, parent, section, kind, game_vertex) ? coop::calls::Gate::Refuse : coop::calls::Gate::Run;
+}
+
+// coop: a temporary object that will not be registered: its id goes back to the generator and the object is destroyed.
+static void coop_discard(CALifeSimulator* self, CSE_Abstract* object)
+{
+	self->server().FreeID(object->ID, 0);
+	F_entity_Destroy(object);
 }
 
 CSE_ALifeDynamicObject* alife_object(const CALifeSimulator* self, ALife::_OBJECT_ID object_id)
@@ -228,36 +249,36 @@ void generate_story_ids(
 
 void kill_entity0(CALifeSimulator* alife, CSE_ALifeMonsterAbstract* monster, const GameGraph::_GRAPH_ID& game_vertex_id)
 {
-	if (coop::requests::lua_client_refuse("alife:kill_entity", monster ? monster->ID : ALife::_OBJECT_ID(-1))) return; // Anomaly Coop (F2 T12 gate): deaths are the host's
+	if (coop::requests::lua_client_refuse("alife:kill_entity", monster ? monster->ID : ALife::_OBJECT_ID(-1))) return; // coop: deaths are the host's
 	alife->kill_entity(monster, game_vertex_id, 0);
 }
 
 void kill_entity1(CALifeSimulator* alife, CSE_ALifeMonsterAbstract* monster)
 {
-	if (coop::requests::lua_client_refuse("alife:kill_entity", monster ? monster->ID : ALife::_OBJECT_ID(-1))) return; // Anomaly Coop (F2 T12 gate)
+	if (coop::requests::lua_client_refuse("alife:kill_entity", monster ? monster->ID : ALife::_OBJECT_ID(-1))) return;
 	alife->kill_entity(monster, monster->m_tGraphID, 0);
 }
 
-// Anomaly Coop: wrappers so a coop client can refuse these (bound as members before)
+// coop: wrappers so a coop client can refuse these (bound as members before)
 void kill_entity2(CALifeSimulator* alife, CSE_ALifeMonsterAbstract* monster, const GameGraph::_GRAPH_ID& game_vertex_id, CSE_ALifeSchedulable* schedulable)
 {
-	if (coop::requests::lua_client_refuse("alife:kill_entity", monster ? monster->ID : ALife::_OBJECT_ID(-1))) return; // F2 T12 gate
+	if (coop::requests::lua_client_refuse("alife:kill_entity", monster ? monster->ID : ALife::_OBJECT_ID(-1))) return;
 	alife->kill_entity(monster, game_vertex_id, schedulable);
 }
 
 void CALifeSimulator__set_switch_online(CALifeSimulator* self, ALife::_OBJECT_ID id, bool value)
 {
-	if (coop::requests::lua_client_refuse("alife:set_switch_online", id)) return; // the host switches objects (F2 T12 gate)
+	if (coop::requests::lua_client_refuse("alife:set_switch_online", id)) return; // the host switches objects
 	self->set_switch_online(id, value);
 }
 
 void CALifeSimulator__set_switch_offline(CALifeSimulator* self, ALife::_OBJECT_ID id, bool value)
 {
-	if (coop::requests::lua_client_refuse("alife:set_switch_offline", id)) return; // F2 T12 gate
+	if (coop::requests::lua_client_refuse("alife:set_switch_offline", id)) return;
 	self->set_switch_offline(id, value);
 }
 
-// Anomaly Coop (F2 T12 round 1 gate, review list item 5): restrictions and set_interactive change the host's ALife (a
+// coop: restrictions and set_interactive change the host's ALife (a
 // client's copy is frozen; an id it does not have crashed it): refused on a client, run while a host command is applied.
 void add_in_restriction(CALifeSimulator* alife, CSE_ALifeMonsterAbstract* monster, ALife::_OBJECT_ID id)
 {
@@ -283,7 +304,7 @@ void remove_out_restriction(CALifeSimulator* alife, CSE_ALifeMonsterAbstract* mo
 	alife->remove_restriction(monster->ID, id, RestrictionSpace::eRestrictorTypeOut);
 }
 
-// Anomaly Coop (F2 T12 round 1): wrappers so a coop client can refuse these (bound as members before)
+// coop: wrappers so a coop client can refuse these (bound as members before)
 void CALifeSimulator__remove_all_restrictions(CALifeSimulator* self, ALife::_OBJECT_ID id, const RestrictionSpace::ERestrictorTypes& type)
 {
 	if (coop::requests::lua_client_refuse("alife:remove_all_restrictions", id, true)) return;
@@ -303,18 +324,15 @@ u32 get_level_id(CALifeSimulator* self)
 
 CSE_ALifeDynamicObject* CALifeSimulator__create(CALifeSimulator* self, ALife::_SPAWN_ID spawn_id)
 {
-	if (coop::requests::lua_mirror() && coop::callgate::client_gate_own("alife:create", false) != coop::calls::Gate::Run) return nullptr; // Anomaly Coop (F2 T12 gate): a spawn-graph object is a world spawn
+	if (coop::requests::lua_mirror() && coop::callgate::client_gate_own("alife:create", false) != coop::calls::Gate::Run) return nullptr; // coop: a spawn-graph object is a world spawn
 	const CALifeSpawnRegistry::SPAWN_GRAPH::CVertex* vertex = ai().alife().spawns().spawns().vertex(spawn_id);
 	THROW2(vertex, "Invalid spawn id!");
 
 	CSE_ALifeDynamicObject* spawn = smart_cast<CSE_ALifeDynamicObject*>(&vertex->data()->object());
 	THROW(spawn);
 
-	// Anomaly Coop (R32 W2a, W9): the writer of the spawn-graph object's new root; an id of this process's own pool
-	if (coop_writer_refuses("alife:create", coop::writer::WriteOp::Create, spawn->ID_Parent, spawn->s_name.c_str(), coop_new_root_kind(spawn),
-	        spawn->m_tGraphID))
-		return nullptr;
-	if (!self->server().CoopMayCreate("alife:create"))
+	// coop: the writer of the spawn-graph object's new root; an id of this process's own pool
+	if (coop_create_refused(self, "alife:create", spawn->ID_Parent, spawn->s_name.c_str(), coop_new_root_kind(spawn), spawn->m_tGraphID))
 		return nullptr;
 	CSE_ALifeDynamicObject* object;
 	self->create(object, spawn, spawn_id);
@@ -324,36 +342,30 @@ CSE_ALifeDynamicObject* CALifeSimulator__create(CALifeSimulator* self, ALife::_S
 
 CSE_Abstract* CALifeSimulator__spawn_item(CALifeSimulator* self, LPCSTR section, const Fvector& position, u32 level_vertex_id, GameGraph::_GRAPH_ID game_vertex_id)
 {
-	switch (coop_spawn_gate("alife:create", coop::requests::local_zone(section), &position, section)) // Anomaly Coop (F2 T12 gate): no parent, a world spawn - except a personal map zone, which is made on the client alone
+	// coop: An unparented spawn is a world write, except for personal map zones created on the client alone.
+	switch (coop_spawn_gate("alife:create", coop::requests::local_zone(section), &position, section))
 	{
 	case coop::calls::Gate::Request: return coop::requests::lua_create(section, position, level_vertex_id, game_vertex_id, ALife::_OBJECT_ID(-1), true);
 	case coop::calls::Gate::Refuse: return nullptr;
 	case coop::calls::Gate::Run: break;
 	}
 	THROW(self);
-	// Anomaly Coop (R32 W2a, W9): a new root of the section's kind on the map of the vertex; an id of this process's own pool
-	if (coop_writer_refuses("alife:create", coop::writer::WriteOp::Create, ALife::_OBJECT_ID(-1), section, coop::calls::Target::NewOfSection,
-	        game_vertex_id))
-		return nullptr;
-	if (!self->server().CoopMayCreate("alife:create"))
+	// coop: Check the writer and ID pool for a new root on the vertex's map.
+	if (coop_create_refused(self, "alife:create", ALife::_OBJECT_ID(-1), section, coop::calls::Target::NewOfSection, game_vertex_id))
 		return nullptr;
 	return (self->spawn_item(section, position, level_vertex_id, game_vertex_id, ALife::_OBJECT_ID(-1)));
 }
 
 CSE_Abstract* CALifeSimulator__spawn_item2(CALifeSimulator* self, LPCSTR section, const Fvector& position, u32 level_vertex_id, GameGraph::_GRAPH_ID game_vertex_id, ALife::_OBJECT_ID id_parent)
 {
-	switch (coop_spawn_gate("alife:create", coop::calls::own_spawn(true, coop::callgate::is_own(id_parent)), &position, section)) // Anomaly Coop (F2 T12 gate): player items via the host
+	// coop: player items via the host; the writer of the parent's root (no parent: a new root on the map of the vertex)
+	switch (coop_create_gate(self, "alife:create", coop::calls::own_spawn(true, coop::callgate::is_own(id_parent)), position, section,
+	            id_parent, coop::calls::Target::NewOfSection, game_vertex_id))
 	{
 	case coop::calls::Gate::Request: return coop::requests::lua_create(section, position, level_vertex_id, game_vertex_id, id_parent, true);
 	case coop::calls::Gate::Refuse: return nullptr;
 	case coop::calls::Gate::Run: break;
 	}
-	// Anomaly Coop (R32 W2a, W9): the writer of the parent's root (no parent: a new root on the map of the vertex); an id of the own pool
-	if (coop_writer_refuses("alife:create", coop::writer::WriteOp::Create, id_parent, section, coop::calls::Target::NewOfSection,
-	        game_vertex_id))
-		return nullptr;
-	if (!self->server().CoopMayCreate("alife:create"))
-		return nullptr;
 	if (id_parent == ALife::_OBJECT_ID(-1))
 		return (self->spawn_item(section, position, level_vertex_id, game_vertex_id, id_parent));
 
@@ -364,7 +376,7 @@ CSE_Abstract* CALifeSimulator__spawn_item2(CALifeSimulator* self, LPCSTR section
 		return (0);
 	}
 
-	if (!object->m_bOnline || coop::mode().online_elsewhere(object->ID)) // Anomaly Coop: no game object here, the client who holds it gets it as any spawn
+	if (!object->m_bOnline || coop::mode().online_elsewhere(object->ID)) // coop: no game object here, the client who holds it gets it as any spawn
 		return (self->spawn_item(section, position, level_vertex_id, game_vertex_id, id_parent));
 
 	NET_Packet packet;
@@ -382,27 +394,23 @@ CSE_Abstract* CALifeSimulator__spawn_item2(CALifeSimulator* self, LPCSTR section
 	u16 dummy;
 	packet.r_begin(dummy);
 	VERIFY(dummy == M_SPAWN);
-	return (self->server().Process_spawn(packet, clientID));
+	return (coop::events::relayed_spawn(self->server().Process_spawn(packet, clientID))); // coop: an item the ALife leaves out (a bolt) reaches its holder's machine
 }
 
 //Alundaio: Allows to call alife():register(se_obj) manually afterward so that packet editing can be done safely when spawning object with a parent
 CSE_Abstract* CALifeSimulator__spawn_item3(CALifeSimulator* self, LPCSTR section, const Fvector& position, u32 level_vertex_id, GameGraph::_GRAPH_ID game_vertex_id, ALife::_OBJECT_ID id_parent, bool reg = true)
 {
-	switch (coop_spawn_gate("alife:create", coop::calls::own_spawn(reg, coop::callgate::is_own(id_parent)), &position, section)) // Anomaly Coop (F2 T12 gate): no id until the host creates it
+	if (reg == true)
+		return CALifeSimulator__spawn_item2(self, section, position, level_vertex_id, game_vertex_id, id_parent); // coop: gated there
+
+	// coop: no id until the host creates it; a temporary object takes its id now (its alife():register is asked again)
+	switch (coop_create_gate(self, "alife:create", coop::calls::own_spawn(false, coop::callgate::is_own(id_parent)), position, section,
+	            id_parent, coop::calls::Target::NewOfSection, game_vertex_id))
 	{
-	case coop::calls::Gate::Request: return coop::requests::lua_create(section, position, level_vertex_id, game_vertex_id, id_parent, reg);
+	case coop::calls::Gate::Request: return coop::requests::lua_create(section, position, level_vertex_id, game_vertex_id, id_parent, false);
 	case coop::calls::Gate::Refuse: return nullptr;
 	case coop::calls::Gate::Run: break;
 	}
-	if (reg == true)
-		return CALifeSimulator__spawn_item2(self, section, position, level_vertex_id, game_vertex_id, id_parent);
-
-	// Anomaly Coop (R32 W2a, W9): a temporary object takes its id now (its alife():register is asked again)
-	if (coop_writer_refuses("alife:create", coop::writer::WriteOp::Create, id_parent, section, coop::calls::Target::NewOfSection,
-	        game_vertex_id))
-		return nullptr;
-	if (!self->server().CoopMayCreate("alife:create"))
-		return nullptr;
 	if (id_parent == ALife::_OBJECT_ID(-1))
 		return (self->spawn_item(section, position, level_vertex_id, game_vertex_id, id_parent));
 
@@ -413,7 +421,7 @@ CSE_Abstract* CALifeSimulator__spawn_item3(CALifeSimulator* self, LPCSTR section
 		return (0);
 	}
 
-	if (!object->m_bOnline || coop::mode().online_elsewhere(object->ID)) // Anomaly Coop
+	if (!object->m_bOnline || coop::mode().online_elsewhere(object->ID)) // coop: no game object here, the client who holds it gets it as any spawn
 		return (self->spawn_item(section, position, level_vertex_id, game_vertex_id, id_parent));
 
 	CSE_Abstract* item = self->spawn_item(section, position, level_vertex_id, game_vertex_id, id_parent, false);
@@ -423,18 +431,14 @@ CSE_Abstract* CALifeSimulator__spawn_item3(CALifeSimulator* self, LPCSTR section
 
 CSE_Abstract* CALifeSimulator__spawn_ammo(CALifeSimulator* self, LPCSTR section, const Fvector& position, u32 level_vertex_id, GameGraph::_GRAPH_ID game_vertex_id, ALife::_OBJECT_ID id_parent, int ammo_to_spawn)
 {
-	switch (coop_spawn_gate("alife:create_ammo", coop::calls::own_spawn(true, coop::callgate::is_own(id_parent)), &position, section)) // Anomaly Coop (F2 T12 gate)
+	// coop: the writer of the parent's root (no parent: a box of ammo on the map of the vertex)
+	switch (coop_create_gate(self, "alife:create_ammo", coop::calls::own_spawn(true, coop::callgate::is_own(id_parent)), position, section,
+	            id_parent, coop::calls::Target::NewResident, game_vertex_id))
 	{
 	case coop::calls::Gate::Request: return coop::requests::lua_create(section, position, level_vertex_id, game_vertex_id, id_parent, true, ammo_to_spawn);
 	case coop::calls::Gate::Refuse: return nullptr;
 	case coop::calls::Gate::Run: break;
 	}
-	// Anomaly Coop (R32 W2a, W9): the writer of the parent's root (no parent: a box of ammo on the map of the vertex); an id of the own pool
-	if (coop_writer_refuses("alife:create_ammo", coop::writer::WriteOp::Create, id_parent, section, coop::calls::Target::NewResident,
-	        game_vertex_id))
-		return nullptr;
-	if (!self->server().CoopMayCreate("alife:create_ammo"))
-		return nullptr;
 	//	if (id_parent == ALife::_OBJECT_ID(-1))
 	//		return							(self->spawn_item(section,position,level_vertex_id,game_vertex_id,id_parent));
 	CSE_ALifeDynamicObject* object = 0;
@@ -448,7 +452,7 @@ CSE_Abstract* CALifeSimulator__spawn_ammo(CALifeSimulator* self, LPCSTR section,
 		}
 	}
 
-	if (!object || !object->m_bOnline || coop::mode().online_elsewhere(object->ID)) // Anomaly Coop
+	if (!object || !object->m_bOnline || coop::mode().online_elsewhere(object->ID)) // coop: no game object here, the client who holds it gets it as any spawn
 	{
 		CSE_Abstract* item = self->spawn_item(section, position, level_vertex_id, game_vertex_id, id_parent);
 
@@ -491,11 +495,10 @@ ALife::_SPAWN_ID CALifeSimulator__spawn_id(CALifeSimulator* self, ALife::_SPAWN_
 
 void CALifeSimulator__release(CALifeSimulator* self, CSE_Abstract* object, bool)
 {
-	if (coop::requests::lua_mirror() && coop::requests::lua_release(object)) return; // Anomaly Coop: the host releases (F2 T12 gate inside)
+	if (coop::requests::lua_mirror() && coop::requests::lua_release(object)) return; // coop: the host releases (gate inside)
 	if (coop::requests::cancel_unregistered_clone(object))
 	{
-		self->server().FreeID(object->ID, 0);
-		F_entity_Destroy(object);
+		coop_discard(self, object);
 		return;
 	}
 	VERIFY(self);
@@ -506,8 +509,8 @@ void CALifeSimulator__release(CALifeSimulator* self, CSE_Abstract* object, bool)
 	CSE_ALifeObject* alife_object = smart_cast<CSE_ALifeObject*>(object);
 	THROW(alife_object);
 	if (!alife_object) return;
-	if (coop_writer_refuses("alife:release", coop::writer::WriteOp::Release, object->ID, object->s_name.c_str())) return; // Anomaly Coop (R32 W2a)
-	if (coop::requests::held_by_a_client("alife:release", object->ID)) return; // Anomaly Coop
+	if (coop_writer_refuses("alife:release", coop::writer::WriteOp::Release, object->ID, object->s_name.c_str())) return; // coop: the writer gate of a script write
+	if (coop::requests::held_by_a_client("alife:release", object->ID)) return;
 	if (!alife_object->m_bOnline)
 	{
 		self->release(object, true);
@@ -571,8 +574,8 @@ bool dont_has_info(const CALifeSimulator* self, const ALife::_OBJECT_ID& id, LPC
 
 void AlifeGiveInfo(const CALifeSimulator *alife, const ALife::_OBJECT_ID &id, LPCSTR info_id)
 {
-	if (coop_writer_refuses("alife:give_info", coop::writer::WriteOp::Info, id, info_id)) return; // Anomaly Coop (R32 W2a; A9: the ghost)
-	if (coop_alife_info("alife:give_info", id, info_id, true)) return; // Anomaly Coop (F2 T12 round 1 gate)
+	if (coop_writer_refuses("alife:give_info", coop::writer::WriteOp::Info, id, info_id)) return; // coop: the ghost's too
+	if (coop_alife_info("alife:give_info", id, info_id, true)) return;
 	KNOWN_INFO_VECTOR *known_info = alife->registry().get<CInfoPortionRegistry>().object(id, true);
 	if (!known_info)
 		return;
@@ -590,8 +593,8 @@ void AlifeGiveInfo(const CALifeSimulator *alife, const ALife::_OBJECT_ID &id, LP
 
 void AlifeRemoveInfo(const CALifeSimulator *alife, const ALife::_OBJECT_ID &id, LPCSTR info_id)
 {
-	if (coop_writer_refuses("alife:disable_info", coop::writer::WriteOp::Info, id, info_id)) return; // Anomaly Coop (R32 W2a; A9: the ghost)
-	if (coop_alife_info("alife:disable_info", id, info_id, false)) return; // Anomaly Coop (F2 T12 round 1 gate)
+	if (coop_writer_refuses("alife:disable_info", coop::writer::WriteOp::Info, id, info_id)) return; // coop: the ghost's too
+	if (coop_alife_info("alife:disable_info", id, info_id, false)) return;
 	KNOWN_INFO_VECTOR	*known_info = alife->registry().get<CInfoPortionRegistry>().object(id, true);
 	if (!known_info)
 		return;
@@ -606,7 +609,7 @@ void AlifeRemoveInfo(const CALifeSimulator *alife, const ALife::_OBJECT_ID &id, 
 void teleport_object(CALifeSimulator* alife, ALife::_OBJECT_ID id, GameGraph::_GRAPH_ID game_vertex_id,
                      u32 level_vertex_id, const Fvector& position)
 {
-	if (coop::requests::lua_client_refuse("alife:teleport_object", id)) return; // Anomaly Coop: the host moves objects (F2 T12 gate)
+	if (coop::requests::lua_client_refuse("alife:teleport_object", id)) return; // coop: the host moves objects
 	alife->teleport_object(id, game_vertex_id, level_vertex_id, position);
 }
 
@@ -624,42 +627,34 @@ void IterateInfo(const CALifeSimulator* alife, const ALife::_OBJECT_ID& id, cons
 
 CSE_Abstract* reprocess_spawn(CALifeSimulator* self, CSE_Abstract* object)
 {
-	// Anomaly Coop (R32 W2a, W9): alife():register(nil) is the stock "nothing" back. alife():create(..., false) returns nil when the
-	// writer gate or an empty id pool refuses it (coop_writer_gate enforce), and a script that hands that straight to register would
-	// otherwise have its id read below: an access violation no pcall catches.
+	// coop: alife():register(nil) is the stock "nothing" back. alife():create(..., false) returns nil when the writer gate or an
+	// empty id pool refuses it (coop_writer_gate enforce), and a script that hands that straight to register would otherwise have its
+	// id read below: an access violation no pcall catches.
 	if (!object)
 		return nullptr;
-	switch (coop_spawn_gate("alife:register", object && coop::callgate::is_own(object->ID_Parent), nullptr, object ? object->s_name.c_str() : nullptr)) // Anomaly Coop (F2 T12 gate)
+	switch (coop_spawn_gate("alife:register", coop::callgate::is_own(object->ID_Parent), nullptr, object->s_name.c_str())) // coop: the call gate of a spawning call
 	{
 	case coop::calls::Gate::Request: return coop::requests::lua_register_spawn(object);
 	case coop::calls::Gate::Refuse: return nullptr;
 	case coop::calls::Gate::Run: break;
 	}
-	// Anomaly Coop: an object the ALife holds already is registered. alife():create(..., false) hands a registered one back when
+	// coop: an object the ALife holds already is registered. alife():create(..., false) hands a registered one back when
 	// its parent has no game object in this process (CALifeSimulator__spawn_item3 above: an offline parent, or one online at a
 	// map server), and the stock scripts call register on it all the same (dialogs_mlr.give_task_fanat_training_2: the
-	// artefact for Fanatic's stash). It was written to a packet and destroyed below while the ALife's registries still held
-	// it; the next walk over them called a method of the dead object: "pure virtual function call", and a world server was
-	// gone (report RL-58GQ-G96T, build 48). A single-player game has the same fault with an offline parent. There is nothing
-	// left to do for such an object.
-	if (object && static_cast<CSE_Abstract*>(ai().alife().objects().object(object->ID, true)) == object)
+	// artefact for Fanatic's stash). Written to a packet and destroyed below while the ALife's registries still hold it, the
+	// next walk over them would call a method of the dead object ("pure virtual function call"); a single-player game has the
+	// same fault with an offline parent. There is nothing left to do for such an object.
+	if (static_cast<CSE_Abstract*>(ai().alife().objects().object(object->ID, true)) == object)
 		return object;
 	const u16 clone_id = object->ID;
-	// Anomaly Coop (R32 W2a): the writer of the parent's root (no parent: a new root of the object's kind); its id was taken by
-	// create(..., false), which asked for it. A refusal ends the temporary object as a failed register does below.
+	// coop: the writer of the parent's root (no parent: a new root of the object's kind); its id was taken by create(..., false),
+	// which asked for it. A refusal ends the temporary object as a failed register does.
 	if (coop_writer_refuses("alife:register", coop::writer::WriteOp::Create, object->ID_Parent, object->s_name.c_str(),
-	        coop_new_root_kind(object), coop_vertex_of(object)))
+	        coop_new_root_kind(object), coop_vertex_of(object)) ||
+	    !coop::requests::before_clone_register(object))
 	{
 		coop::requests::after_clone_register(clone_id, false);
-		self->server().FreeID(clone_id, 0);
-		F_entity_Destroy(object);
-		return nullptr;
-	}
-	if (!coop::requests::before_clone_register(object))
-	{
-		coop::requests::after_clone_register(clone_id, false);
-		self->server().FreeID(clone_id, 0);
-		F_entity_Destroy(object);
+		coop_discard(self, object);
 		return nullptr;
 	}
 	NET_Packet packet;
@@ -682,25 +677,21 @@ CSE_Abstract* reprocess_spawn(CALifeSimulator* self, CSE_Abstract* object)
 		self->release(result, true);
 		return nullptr;
 	}
-	return result;
+	return coop::events::relayed_spawn(result); // coop: an item the ALife leaves out (a bolt) reaches its holder's machine
 }
 
 CSE_Abstract* try_to_clone_object(CALifeSimulator* self, CSE_Abstract* object, LPCSTR section, const Fvector& position,
                                   u32 level_vertex_id, GameGraph::_GRAPH_ID game_vertex_id, ALife::_OBJECT_ID id_parent,
                                   bool bRegister = true)
 {
-	switch (coop_spawn_gate("alife:clone_weapon", coop::calls::own_spawn(bRegister, coop::callgate::is_own(id_parent)), &position, section)) // Anomaly Coop (F2 T12 gate)
+	// coop: the writer of the parent's root (no parent: a weapon on the map of the vertex)
+	switch (coop_create_gate(self, "alife:clone_weapon", coop::calls::own_spawn(bRegister, coop::callgate::is_own(id_parent)), position,
+	            section, id_parent, coop::calls::Target::NewResident, game_vertex_id))
 	{
 	case coop::calls::Gate::Request: return coop::requests::lua_clone(object, section, position, level_vertex_id, game_vertex_id, id_parent, bRegister);
 	case coop::calls::Gate::Refuse: return nullptr;
 	case coop::calls::Gate::Run: break;
 	}
-	// Anomaly Coop (R32 W2a, W9): the writer of the parent's root (no parent: a weapon on the map of the vertex); an id of the own pool
-	if (coop_writer_refuses("alife:clone_weapon", coop::writer::WriteOp::Create, id_parent, section, coop::calls::Target::NewResident,
-	        game_vertex_id))
-		return nullptr;
-	if (!self->server().CoopMayCreate("alife:clone_weapon"))
-		return nullptr;
 	CSE_ALifeItemWeaponMagazined* wpnmag = smart_cast<CSE_ALifeItemWeaponMagazined*>(object);
 	if (wpnmag)
 	{
@@ -711,8 +702,7 @@ CSE_Abstract* try_to_clone_object(CALifeSimulator* self, CSE_Abstract* object, L
 		CSE_ALifeItemWeaponMagazined* clone = smart_cast<CSE_ALifeItemWeaponMagazined*>(absClone);
 		if (!clone)
 		{
-			self->server().FreeID(absClone->ID, 0);
-			F_entity_Destroy(absClone);
+			coop_discard(self, absClone);
 			return nullptr;
 		}
 
@@ -724,8 +714,7 @@ CSE_Abstract* try_to_clone_object(CALifeSimulator* self, CSE_Abstract* object, L
 		clone->set_ammo_elapsed(wpnmag->get_ammo_elapsed());
 		if (!coop::requests::prepare_local_clone(object, absClone))
 		{
-			self->server().FreeID(absClone->ID, 0);
-			F_entity_Destroy(absClone);
+			coop_discard(self, absClone);
 			return nullptr;
 		}
 
@@ -908,17 +897,17 @@ void CALifeSimulator::script_register(lua_State* L)
 		.def("object", (CSE_ALifeDynamicObject *(*)(const CALifeSimulator*, ALife::_OBJECT_ID))(alife_object))
 		.def("object", (CSE_ALifeDynamicObject *(*)(const CALifeSimulator*, ALife::_OBJECT_ID, bool))(alife_object))
 		.def("story_object", (CSE_ALifeDynamicObject *(*)(const CALifeSimulator*, ALife::_STORY_ID))(alife_story_object))
-		.def("set_switch_online", &CALifeSimulator__set_switch_online) // Anomaly Coop: gated wrapper
-		.def("set_switch_offline", &CALifeSimulator__set_switch_offline) // Anomaly Coop: gated wrapper
-		.def("set_interactive", &CALifeSimulator__set_interactive) // Anomaly Coop (F2 T12 round 1): gated wrapper
-		.def("kill_entity", &kill_entity2) // Anomaly Coop: gated wrapper
+		.def("set_switch_online", &CALifeSimulator__set_switch_online) // coop: gated wrapper
+		.def("set_switch_offline", &CALifeSimulator__set_switch_offline) // coop: gated wrapper
+		.def("set_interactive", &CALifeSimulator__set_interactive) // coop: gated wrapper
+		.def("kill_entity", &kill_entity2) // coop: gated wrapper
 		.def("kill_entity", &kill_entity0)
 		.def("kill_entity", &kill_entity1)
 		.def("add_in_restriction", &add_in_restriction)
 		.def("add_out_restriction", &add_out_restriction)
 		.def("remove_in_restriction", &remove_in_restriction)
 		.def("remove_out_restriction", &remove_out_restriction)
-		.def("remove_all_restrictions", &CALifeSimulator__remove_all_restrictions) // Anomaly Coop (F2 T12 round 1): gated wrapper
+		.def("remove_all_restrictions", &CALifeSimulator__remove_all_restrictions) // coop: gated wrapper
 		.def("create", &CALifeSimulator__create)
 		.def("create", &CALifeSimulator__spawn_item2)
 		.def("create", &CALifeSimulator__spawn_item)

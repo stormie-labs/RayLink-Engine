@@ -8,8 +8,10 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <type_traits>
 #include <vector>
 
+#include "coop_connect_stage.h"
 #include "coop_protocol.h"
 #include "coop_wire.h"
 #include "coop_world_gate.h"
@@ -41,8 +43,11 @@ enum class Role : uint8_t
 	Client
 };
 
-// How a client's session ended (Session::end_code), or the name of the RejectReason of a kick after joining.
-constexpr const char* kEndLost = "lost"; // no word from the host: the link went silent or closed
+// How a client's session ended (Session::end_code), or the name of the RejectReason of a kick after joining. A refusal at the door
+// (a different version or build, different files) is no end: on_rejected names its RejectReason.
+constexpr const char* kEndNoResponse = "no_response"; // the host's address never answered: no transport came up
+constexpr const char* kEndNoWelcome = "no_welcome"; // the host's transport answered, its game did not let this client in
+constexpr const char* kEndLost = "lost"; // in game: the joined link to the host went silent or closed
 constexpr const char* kEndHostLeft = "host_left"; // the host's Bye: it stopped the session itself
 
 enum class PeerState : uint8_t
@@ -78,10 +83,14 @@ struct SessionConfig
 	// over kMaxPlayers. A carried host ignores it (its seats are its carrier's).
 	uint32_t max_players = 0;
 	std::string build_id; // must match between host and client
-	Manifest manifest; // local content manifest
+	Manifest manifest; // full local content manifest, before declarations
+	ContentRules content_rules;
 	PlayerKey key{};
 	std::string nick;
 	uint32_t connect_timeout_ms = 10000; // client: transport + handshake deadline
+	// Client: how long in all the door waits for the Welcome of a host whose transport keeps answering (its game busy with a load or
+	// a save); below connect_timeout_ms it changes nothing (coop_connect_stage.h at_door).
+	uint32_t busy_host_wait_ms = connect_stage::kBusyHostWaitMs;
 	uint32_t peer_timeout_ms = 15000; // silence before a peer is dropped
 	// F3a: who connects (client): a player, or a map server of the host's PC with the token of its command line.
 	// Protocol 31, a player (role Player) presents the operator token here (-coop_operator <hex> of the creator's game; zeros
@@ -246,6 +255,14 @@ public:
 	PeerId self() const; // host: 0; client: slot from Welcome, kInvalidPeer before
 	bool is_active() const; // host listening, or client joined
 	std::vector<PeerInfo> peers() const; // host: all clients; client: host + list from PeerList
+	// The peers of peers(), in its order, without the copy: f(const PeerInfo&) for each. f must not end the session or change who
+	// is joined (no kick, no disconnect): the walk reads the session's own table.
+	template <class F> void for_each_joined(F&& f) const
+	{
+		visit_joined([](void* fn, const PeerInfo& p) { (*static_cast<std::remove_reference_t<F>*>(fn))(p); },
+			const_cast<void*>(static_cast<const void*>(std::addressof(f))));
+	}
+	size_t joined_count() const; // peers().size() without the copy
 	const PeerInfo* peer(PeerId id) const; // one of peers(): the host player (local) is not one
 	// F3a T4. Host: the host player (peer 0, `local`, joined, the host's nick) while a LocalLink is attached, then every
 	// joined client. Client: the same as peers() (the host, who is a player, and the others). peers() stays the remote
@@ -337,13 +354,16 @@ public:
 	void set_world_epoch(uint32_t epoch);
 	uint32_t world_epoch() const;
 
-	// Level-change review (owner 2026-10-23): a game message is for a world, and the world is not always there (a level
+	// A game message is for a world, and the world is not always there (a level
 	// is built or torn down, a client is in the menu or loading). `gate` tells the world of this machine whenever a
 	// handler is due; with none every message runs (the library's tests, a session before the game sets it). The rule
-	// and the table are in coop_world_gate.h: a message whose handler needs a world waits (host) or is dropped (client)
-	// until `gate` says Up; waiting messages made in an older world epoch are void. Held messages run in arrival order,
-	// before any newer one.
+	// and the table are in coop_world_gate.h. The level callback names the target during a join and the actual level
+	// when Up. Held messages run in arrival order, before any newer one, only for the world they waited for.
 	void set_world_gate(std::function<wgate::World()> gate);
+	void set_world_gate_level(std::function<uint16_t()> level);
+	void begin_world_join();
+	bool accept_online_set(uint32_t epoch, uint16_t level);
+	wgate::HoldLosses world_gate_losses(Msg type) const;
 	struct WorldGateStats
 	{
 		wgate::HoldStats hold;
@@ -365,7 +385,7 @@ public:
 
 	void send_chat(const std::string& text); // client -> host -> all; host -> all
 
-	// Protocol 31, a console line of a player for the host (docs/plans/2026-11-12-split-levels-native.md §2.3).
+	// A console line of a player for the host.
 	// Client: sends one console line to the host as Msg::OperatorCommand. false if this is not a joined client. It does not check
 	// the rights or the line: the host is the judge (Lua checks has_host_rights before, stage 3). The host's side is its part's
 	// (SessionPart::console_line); a host without one refuses every line.
@@ -386,6 +406,8 @@ public:
 	void reset_stats();
 
 private:
+	void visit_joined(void (*visit)(void* fn, const PeerInfo& p), void* fn) const;
+
 	struct Impl;
 	std::unique_ptr<Impl> m;
 };

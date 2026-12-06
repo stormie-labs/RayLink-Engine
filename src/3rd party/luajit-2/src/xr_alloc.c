@@ -4,6 +4,7 @@
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <stdio.h>
 
 typedef long (*PNTAVM)(HANDLE handle, void **addr, ULONG zbits,
 		       size_t *size, ULONG alloctype, ULONG prot);
@@ -19,7 +20,9 @@ extern PNTAVM ntavm;
 // Луаджит выделяет память кусками, кратными 128К
 // Поэтому сделаю два пула по эти размеры
 #define CHUNK_SIZE (64 * 1024)
+#ifndef CHUNK_COUNT // a test build of the bookkeeping takes a small arena
 #define CHUNK_COUNT 8192
+#endif
 
 #define CHUNKS_FROM_SIZE(x) ((x + CHUNK_SIZE - 1) / CHUNK_SIZE)
 
@@ -28,6 +31,61 @@ void* g_heap;
 char g_heapMap[CHUNK_COUNT + 1];
 char* g_firstFreeChunk;
 char* find_free(int size);
+
+static unsigned g_failures;
+static size_t g_lastFailedBytes;
+static void (*g_log)(const char* line);
+
+void XR_SET_LOG(void (*log)(const char* line))
+{
+	g_log = log;
+}
+
+// From the map: the chunks held and free, and the longest free run (the biggest block LuaJIT can still get at once).
+void XR_STATS(XR_ARENA_STATS* out)
+{
+	int used = 0, run = 0, longest = 0;
+	if (g_heap)
+		for (int i = 0; i < CHUNK_COUNT; i++)
+		{
+			if (g_heapMap[i] == 'x')
+			{
+				run++;
+				if (run > longest)
+					longest = run;
+			}
+			else
+			{
+				run = 0;
+				used++;
+			}
+		}
+	out->chunks = g_heap ? CHUNK_COUNT : 0;
+	out->chunk_kb = CHUNK_SIZE / 1024;
+	out->used_chunks = used;
+	out->free_chunks = out->chunks - used;
+	out->longest_free = longest;
+	out->failures = g_failures;
+	out->last_failed_bytes = g_lastFailedBytes;
+}
+
+// Repeated allocation retries can flood the log. Scan the map only when emitting a sample.
+static void note_failure(size_t size, const char* why)
+{
+	XR_ARENA_STATS st;
+	char line[320];
+	g_failures++;
+	g_lastFailedBytes = size;
+	if (!g_log || (g_failures != 1 && g_failures % XR_ARENA_LOG_EVERY != 0))
+		return;
+	XR_STATS(&st);
+	snprintf(line, sizeof(line),
+	         "! [lua] arena: %s for %zu bytes (%zu chunks): %d of %d chunks used, %d free, the longest free run %d chunks "
+	         "(%d KB a chunk), failure #%u",
+	         why, size, size / CHUNK_SIZE + (size % CHUNK_SIZE != 0), st.used_chunks, st.chunks, st.free_chunks, st.longest_free,
+	         st.chunk_kb, g_failures);
+	g_log(line);
+}
 
 //#define DEBUG_MEM
 #ifdef DEBUG_MEM
@@ -74,12 +132,17 @@ void* XR_MMAP(size_t size)
 		// commit what is handed out: nothing for a chunk that was committed before (its pages stay as they are), zero pages
 		// for one used for the first time. No commit left in the system: no memory, the chunks stay free.
 		if (!VirtualAlloc(ptr, (size_t)chunks * CHUNK_SIZE, MEM_COMMIT, PAGE_READWRITE))
+		{
+			note_failure(size, "commit failed");
 			return MFAIL;
+		}
 		for (int i = 0; i < chunks; i++)
 			s[i] = 'a';
 		if (s == g_firstFreeChunk)
 			g_firstFreeChunk = find_free(1);
 	}
+	else
+		note_failure(size, g_heap ? "no free run" : "nothing reserved");
 #ifdef DEBUG_MEM
 	sprintf(buf, " ptr=%p chunks %d\r\n", ptr, chunks);
 	OutputDebugString(buf);

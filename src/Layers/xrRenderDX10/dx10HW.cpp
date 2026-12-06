@@ -16,6 +16,8 @@
 #include "../../xrEngine/renderdoc_integration.h"
 #include "../../Include/xrAPI/xrAPI.h"
 #include "../xrRender/xrRender_console.h"
+#include "../../xrCore/gpu_device_lost.h" // RayLink: the note on a lost device (install_device_lost_note)
+#include "../../xrCoop/coop_device_rules.h" // choose_video_mode: the swap chain's size (selectResolution)
 
 #include "StateManager\dx10SamplerStateCache.h"
 #include "StateManager\dx10StateCache.h"
@@ -34,6 +36,62 @@ void	free_render_mode_list		()			{}
 #endif
 
 CHW HW;
+
+#if defined(USE_DX11)
+// xr_gpu (xrCore, no Windows headers) spells the codes out; here the SDK's own values check them.
+static_assert(xr_gpu::code_ok == S_OK, "xr_gpu::code_ok");
+static_assert(xr_gpu::code_invalid_call == DXGI_ERROR_INVALID_CALL, "xr_gpu::code_invalid_call");
+static_assert(xr_gpu::code_device_removed == DXGI_ERROR_DEVICE_REMOVED, "xr_gpu::code_device_removed");
+static_assert(xr_gpu::code_device_hung == DXGI_ERROR_DEVICE_HUNG, "xr_gpu::code_device_hung");
+static_assert(xr_gpu::code_device_reset == DXGI_ERROR_DEVICE_RESET, "xr_gpu::code_device_reset");
+static_assert(xr_gpu::code_driver_internal_error == DXGI_ERROR_DRIVER_INTERNAL_ERROR, "xr_gpu::code_driver_internal_error");
+static_assert(xr_gpu::code_out_of_memory == E_OUTOFMEMORY, "xr_gpu::code_out_of_memory");
+
+// RayLink (crash triage, 2026-11-25, report RL-5TE8-EFGE): why the device was lost, for the log and the FATAL
+// (xrDebug::set_device_lost_note). Set only for the hardware device of CreateDevice, cleared in DestroyDevice before the
+// device goes. The adapter is the device's own (D3D11CreateDevice takes the default adapter, not m_pAdapter), asked once at
+// creation: the crash path only reads it. IDXGIAdapter3 needs Windows 10; without it the note has no memory part.
+static IDXGIAdapter3* s_device_lost_adapter = nullptr;
+
+static bool renderer_device_lost_note(long /*code*/, char* out, unsigned int out_size)
+{
+    ID3D11Device1* const device = HW.pDevice;
+    if (!device)
+        return false;
+    const HRESULT reason = device->GetDeviceRemovedReason();
+    DXGI_QUERY_VIDEO_MEMORY_INFO memory = {};
+    IDXGIAdapter3* const adapter = s_device_lost_adapter;
+    const bool have_memory =
+        adapter && SUCCEEDED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &memory));
+    xr_gpu::format_note(out, out_size, reason, have_memory, memory.CurrentUsage, memory.Budget);
+    return true;
+}
+
+static void install_device_lost_note(ID3D11Device* device)
+{
+    _RELEASE(s_device_lost_adapter);
+    IDXGIDevice* dxgi_device = nullptr;
+    if (SUCCEEDED(device->QueryInterface(__uuidof(IDXGIDevice), (void**)&dxgi_device)))
+    {
+        IDXGIAdapter* adapter = nullptr;
+        if (SUCCEEDED(dxgi_device->GetAdapter(&adapter)))
+        {
+            if (FAILED(adapter->QueryInterface(__uuidof(IDXGIAdapter3), (void**)&s_device_lost_adapter)))
+                s_device_lost_adapter = nullptr;
+            adapter->Release();
+        }
+        dxgi_device->Release();
+    }
+    Debug.set_device_lost_note(renderer_device_lost_note);
+}
+
+// Only the hook goes: the adapter stays until the next install (or the process end), so a crash on another thread while
+// the device goes cannot reach a released adapter (review of 2026-11-25).
+static void remove_device_lost_note()
+{
+    Debug.set_device_lost_note(nullptr);
+}
+#endif // USE_DX11
 
 //	DX10: Don't neeed this?
 /*
@@ -306,15 +364,18 @@ void CHW::CreateDevice(HWND hwnd, bool move_window)
     m_hWnd = hwnd;
 #endif
     m_move_window = move_window;
-    CreateD3D();
 
 #if defined(USE_DX11)
-    if (g_coop_headless)
+    // coop: a server's process takes its WARP device before CreateD3D: that device needs no adapter and no display output,
+    // and CreateD3D's output query is fatal where Windows gives none (a disconnected session, a machine without a monitor)
+    if (g_dedicated_server)
     {
         CreateHeadless();
         return;
     }
 #endif
+
+    CreateD3D();
 
     /* Partially implemented dynamic load
     typedef HRESULT _D3DxxCreateDeviceAndSwapChain(
@@ -549,7 +610,8 @@ void CHW::CreateDevice(HWND hwnd, bool move_window)
 #ifdef DEBUG
 	//createDeviceFlags |= D3Dxx_CREATE_DEVICE_DEBUG;
 #endif
-    HRESULT R;
+    HRESULT R = S_OK; // coop: the DX11 path reports failures through R_CHK and never sets R; the check below must not read
+                      // an uninitialized value (a garbage negative one would end the game at start)
     // Create the device
     //	DX10 don't need it?
 	//u32 GPU		= selectGPU();
@@ -588,6 +650,8 @@ void CHW::CreateDevice(HWND hwnd, bool move_window)
 
     _RELEASE(device);
     _RELEASE(context);
+
+    install_device_lost_note(pDevice); // RayLink: a lost device says why (above)
 
     // create swapchain
     R_CHK(m_pFactory->CreateSwapChainForHwnd(pDevice, m_hWnd, &sd, &sd_fullscreen, NULL, &m_pSwapChain));
@@ -837,6 +901,9 @@ void CHW::DestroyDevice()
 #ifndef USE_DX11
     _RELEASE(HW.pDevice1);
 #endif
+#if defined(USE_DX11)
+    remove_device_lost_note(); // RayLink: before the device goes (a no-op for a device that never set it)
+#endif
     _SHOW_REF("DeviceREF:", HW.pDevice);
     _RELEASE(HW.pDevice);
 
@@ -1026,6 +1093,38 @@ D3DFORMAT CHW::selectDepthStencil(D3DFORMAT fTarget)
 extern void GetMonitorResolution(u32& horizontal, u32& vertical);
 extern void GetMonitorPosition(int& x, int& y);
 
+// The size of a borderless or fullscreen swap chain: choose_video_mode over the saved vid_mode, the output's own modes
+// (vid_mode_token) and its desktop. A fullscreen size the output does not have takes the desktop and says so once per saved
+// size. psCurrentVidMode is not written: the player's file keeps the size the player chose until the player picks another.
+static coop::device::video_mode screen_video_mode(IDXGIOutput* output)
+{
+    const coop::device::video_mode saved{psCurrentVidMode[0], psCurrentVidMode[1]};
+    xr_vector<coop::device::video_mode> listed;
+    for (const xr_token* token = vid_mode_token; token && token->name; ++token)
+    {
+        coop::device::video_mode mode{0, 0};
+        if (sscanf(token->name, "%ux%u", &mode.width, &mode.height) == 2)
+            listed.push_back(mode);
+    }
+    coop::device::video_mode desktop{0, 0};
+    DXGI_OUTPUT_DESC desc;
+    if (output && SUCCEEDED(output->GetDesc(&desc)))
+    {
+        desktop.width = static_cast<unsigned>(desc.DesktopCoordinates.right - desc.DesktopCoordinates.left);
+        desktop.height = static_cast<unsigned>(desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top);
+    }
+    const coop::device::video_mode_choice choice = coop::device::choose_video_mode(static_cast<int>(g_screenmode), saved,
+        listed.empty() ? nullptr : listed.data(), static_cast<unsigned>(listed.size()), desktop);
+    static coop::device::video_mode reported{0, 0};
+    if (choice.desktop_instead && (reported.width != saved.width || reported.height != saved.height))
+    {
+        reported = saved;
+        Msg("! [render] vid_mode %ux%u not supported, using the desktop mode %ux%u", saved.width, saved.height,
+            choice.mode.width, choice.mode.height);
+    }
+    return choice.mode;
+}
+
 void CHW::selectResolution(u32& dwWidth, u32& dwHeight, BOOL bWindowed)
 {
     fill_vid_mode_list(this);
@@ -1040,26 +1139,12 @@ void CHW::selectResolution(u32& dwWidth, u32& dwHeight, BOOL bWindowed)
 		dwWidth = clientRect.right;
 		dwHeight = clientRect.bottom;
 	}
-	else if (g_screenmode == 1)
-	{
-		dwWidth = psCurrentVidMode[0];
-		dwHeight = psCurrentVidMode[1];
-	}
 	else
-    {
-        string64 buff;
-        xr_sprintf(buff, sizeof(buff), "%dx%d", psCurrentVidMode[0], psCurrentVidMode[1]);
-
-		if (_ParseItem(buff, vid_mode_token) == u32(-1)) //not found
-        {
-			//select safe
-            xr_sprintf(buff, sizeof(buff), "vid_mode %s", vid_mode_token[0].name);
-            Console->Execute(buff);
-        }
-
-		dwWidth = psCurrentVidMode[0];
-        dwHeight = psCurrentVidMode[1];
-    }
+	{
+		const coop::device::video_mode mode = screen_video_mode(m_pOutput);
+		dwWidth = mode.width;
+		dwHeight = mode.height;
+	}
 }
 
 //	TODO: DX10: check if we need these
@@ -1437,18 +1522,20 @@ void fill_vid_mode_list(CHW* _hw)
 	xr_vector<LPCSTR> _tmp;
     xr_vector<DXGI_MODE_DESC> modes;
 
-    VERIFY(_hw->m_pOutput);
-
 	UINT num = 0;
 	DXGI_FORMAT format = DXGI_FORMAT_R8G8B8A8_UNORM;
 	UINT flags = 0;
 
-    // Get the number of display modes available
-	_hw->m_pOutput->GetDisplayModeList(format, flags, &num, 0);
+	// coop: a server's process has no display output (CHW::CreateDevice): its list is empty, still allocated and terminated
+	if (_hw->m_pOutput)
+	{
+		// Get the number of display modes available
+		_hw->m_pOutput->GetDisplayModeList(format, flags, &num, 0);
 
-    // Get the list of display modes
-	modes.resize(num);
-	_hw->m_pOutput->GetDisplayModeList(format, flags, &num, &modes.front());
+		// Get the list of display modes
+		modes.resize(num);
+		_hw->m_pOutput->GetDisplayModeList(format, flags, &num, &modes.front());
+	}
 
 	for (u32 i = 0; i < num; ++i)
 	{

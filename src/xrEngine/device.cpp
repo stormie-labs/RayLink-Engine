@@ -37,12 +37,14 @@
 
 #include "CustomHUD.h"
 #include "EngineThreading.h"
+#include "../xrGame/script_sound_deferred.h" // coop: release collected sounds at the task joins
 #include "cursor_policy.h" // Anomaly Coop: free cursor in windowed menus
 #include "../xrCoop/coop_continual_clock.h" // Anomaly Coop
 #include "../xrCoop/coop_device_rules.h" // Anomaly Coop: the pause at the start honours g_always_active
+#include "../xrCoop/coop_device_stalls.h" // coop: the lines of a main thread that stands still in the device's work
 #include "IGame_Level.h"
 
-extern u32 g_screenmode; // Anomaly Coop: used by the pause at the start (End), declared again below
+extern u32 g_screenmode; // Anomaly Coop: used by the pause at the start (End)
 
 #include "Rain.h"
 
@@ -316,10 +318,20 @@ float GetMonitorRefresh()
 }
 
 extern int ps_framelimiter;
-extern u32 g_screenmode;
 extern int g_free_cursor; // Anomaly Coop: console g_free_cursor 0/1 (xr_ioc_cmd.cpp)
 
 CTimer FreezeTimer;
+// coop: the freeze watcher's two lines (coop_device_stalls.h): a stretch without a pass of the main loop, told once at the stock
+// limit by mt_FreezeThread, and its end, told by the pass that ends it (on_idle).
+static coop::device::FrameWatch g_coop_frames;
+
+// coop: a line coop_device_stalls.h made, if it made one
+static void coop_tell(const coop::device::Text& line)
+{
+	if (line)
+		Msg("%s", line.text);
+}
+
 void mt_FreezeThread(void *ptr) {
 	float freezetime = 0.f;
 	float repeatcheck = 500.f;
@@ -336,6 +348,7 @@ void mt_FreezeThread(void *ptr) {
 		repeatcheck = 500.f;
 
 		START_PROFILE("Check timer");
+		coop_tell(g_coop_frames.stalled(coop::device::steady_ms(), u32(freezetime))); // coop: once per stretch, before the flush writes it out
 		if (FreezeTimer.GetElapsed_sec()*1000.f > freezetime)
 		{
 			xrLogger::FlushLog();
@@ -351,6 +364,7 @@ void CRenderDevice::on_idle()
 {
 
 	FreezeTimer.Start();
+	coop_tell(g_coop_frames.began(coop::device::steady_ms())); // coop: the end of a stretch the freeze watcher told of, with its length
 
 	if (!b_is_Ready)
 	{
@@ -554,6 +568,7 @@ void CRenderDevice::on_idle()
 	Device.isRendering = false;
 
 	secondary_tasks.wait();
+	script_sound_deferred::drain(); // coop: the sound processor has finished this frame
 
 	if (psLua_ParallelGC_debug && psLua_ParallelGC && Device.LuaGCDebug)
 	{
@@ -671,6 +686,7 @@ void CRenderDevice::Run()
 	seqAppEnd.Process(rp_AppEnd);
 
 	secondary_tasks.wait();
+	script_sound_deferred::drain(); // coop: release remaining sounds before the sound core shuts down
 	ParticleWorkerCallback.clear();
 }
 
@@ -735,7 +751,7 @@ void CRenderDevice::FrameMove()
 	Device.seqFrame.Process(rp_Frame);
 	STOP_PROFILE;
 
-	// Anomaly Coop: free cursor in windowed menus (owner, 2026-10-23): a menu may have opened or closed this frame
+	// Anomaly Coop: free cursor in windowed menus: a menu may have opened or closed this frame
 	UpdateCursorClip();
 	
 	g_bLoaded = TRUE;
@@ -768,8 +784,6 @@ void CRenderDevice::Pause(BOOL bOn, BOOL bTimer, BOOL bSound, LPCSTR reason)
 
 		if (bTimer && (!g_pGamePersistent || g_pGamePersistent->CanBePaused()))
 		{
-			if (!g_pauseMngr().Paused()) // Anomaly Coop: diagnostics, who stops the game clock
-				Msg("~ device pause on: %s", reason ? reason : "?");
 			g_pauseMngr().Pause(true);
 #ifdef DEBUG
             if (!xr_strcmp(reason, "li_pause_key_no_clip"))
@@ -789,7 +803,6 @@ void CRenderDevice::Pause(BOOL bOn, BOOL bTimer, BOOL bSound, LPCSTR reason)
 	{
 		if (bTimer && g_pauseMngr().Paused())
 		{
-			Msg("~ device pause off: %s", reason ? reason : "?"); // Anomaly Coop: diagnostics
 			fTimeDelta = EPS_S + EPS_S;
 			g_pauseMngr().Pause(false);
 		}
@@ -820,7 +833,7 @@ bool CRenderDevice::Paused()
 	return g_pauseMngr().Paused();
 }
 
-// Anomaly Coop: free cursor in windowed menus (owner, 2026-10-23)
+// Anomaly Coop: free cursor in windowed menus
 // The one place that calls ClipCursor while the game runs: the render layers, the screenmode console command, device
 // create / reset and the main menu all come here. cursor_should_clip() decides; ClipCursor runs only when the answer
 // or the client rectangle changes. `force` re-applies it regardless (after a reset, a resize or an activation the
@@ -850,6 +863,23 @@ void CRenderDevice::UpdateCursorClip(bool force)
 	m_cursor_clip_rect = rect;
 }
 
+// coop: a window switch blocks the main thread inside its window message: in exclusive fullscreen the render's handler
+// (CHW::OnAppActivate / OnAppDeactivate, maybe the first of its sequence) makes the swap chain leave or take the display, for
+// many seconds on some systems. The game layer holds its session link from before the sequence on
+// (IGame_Persistent::OnWindowSwitchBegin), and its next frame decides again, as after a device reset. A switch of
+// coop::device::kLongMs or more gets a line on the steady clock.
+static u64 coop_window_switch_begins()
+{
+	if (g_pGamePersistent)
+		g_pGamePersistent->OnWindowSwitchBegin();
+	return coop::device::steady_ms();
+}
+
+static void coop_window_switch_ended(LPCSTR head, u64 from_ms)
+{
+	coop_tell(coop::device::took(head, from_ms, coop::device::steady_ms()));
+}
+
 void CRenderDevice::OnWM_Activate(WPARAM wParam, LPARAM lParam)
 {
 	if (g_dedicated_server)
@@ -859,7 +889,7 @@ void CRenderDevice::OnWM_Activate(WPARAM wParam, LPARAM lParam)
 	BOOL fMinimized = (BOOL)HIWORD(wParam);
 	BOOL bActive = ((fActive != WA_INACTIVE) && (!fMinimized)) ? TRUE : FALSE;
 
-	m_window_focused = (bActive != FALSE); // Anomaly Coop: free cursor in windowed menus (owner, 2026-10-23)
+	m_window_focused = (bActive != FALSE); // Anomaly Coop: free cursor in windowed menus
 
 	if (psDeviceFlags2.test(rsAlwaysActive) && g_screenmode != 2)
 	{
@@ -872,13 +902,13 @@ void CRenderDevice::OnWM_Activate(WPARAM wParam, LPARAM lParam)
 			if (Device.b_hide_cursor)
 			{
 				ShowCursor(FALSE);
-				UpdateCursorClip(true); // Anomaly Coop: free cursor in windowed menus (owner, 2026-10-23)
+				UpdateCursorClip(true); // Anomaly Coop: free cursor in windowed menus
 				pInput->OnAppActivate();
 			}
 			else
 			{
 				ShowCursor(TRUE);
-				UpdateCursorClip(true); // Anomaly Coop: free cursor in windowed menus (owner, 2026-10-23)
+				UpdateCursorClip(true); // Anomaly Coop: free cursor in windowed menus
 				pInput->OnAppDeactivate();
 			}
 		}
@@ -892,7 +922,9 @@ void CRenderDevice::OnWM_Activate(WPARAM wParam, LPARAM lParam)
 
 		if (Device.b_is_Active)
 		{
+			const u64 coop_switch_from = coop_window_switch_begins(); // coop: the session link is held through the switch
 			Device.seqAppActivate.Process(rp_AppActivate);
+			coop_window_switch_ended("* device: activating the window took", coop_switch_from); // coop: a long switch gets a line
 			app_inactive_time += TimerMM.GetElapsed_ms() - app_inactive_time_start;
 
 #ifndef DEDICATED_SERVER
@@ -900,15 +932,17 @@ void CRenderDevice::OnWM_Activate(WPARAM wParam, LPARAM lParam)
             if (!editor())
 # endif // #ifdef INGAME_EDITOR
 			ShowCursor(FALSE);
-			UpdateCursorClip(true); // Anomaly Coop: free cursor in windowed menus (owner, 2026-10-23)
+			UpdateCursorClip(true); // Anomaly Coop: free cursor in windowed menus
 #endif // #ifndef DEDICATED_SERVER
 		}
 		else
 		{
 			app_inactive_time_start = TimerMM.GetElapsed_ms();
+			const u64 coop_switch_from = coop_window_switch_begins(); // coop: the session link is held through the switch
 			Device.seqAppDeactivate.Process(rp_AppDeactivate);
+			coop_window_switch_ended("* device: deactivating the window took", coop_switch_from); // coop: a long switch gets a line
 			ShowCursor(TRUE);
-			UpdateCursorClip(true); // Anomaly Coop: free cursor in windowed menus (owner, 2026-10-23)
+			UpdateCursorClip(true); // Anomaly Coop: free cursor in windowed menus
 		}
 	}
 }

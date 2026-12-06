@@ -11,6 +11,8 @@
 #include "weapon.h"
 #include "script_attachment_manager.h"
 #include "../xrEngine/CameraBase.h"
+#include "coop/coop_hud_motion.h" // coop: an item model that does not fit its section keeps the item usable
+#include "xrCoop/coop_mode.h" // coop: a process whose actor is nobody shows no first-person item
 
 extern int g_nearwall;
 
@@ -216,9 +218,7 @@ void attachable_hud_item::set_bone_visible(const shared_str& bone_name, BOOL bVi
 	if (bone_id == BI_NONE)
 	{
 		if (bSilent) return;
-		R_ASSERT2(
-			0, make_string("model [%s] has no bone [%s]", pSettings->r_string(m_sect_name, "item_visual"), bone_name.
-				c_str()).c_str());
+		return coop::hud_models::missing_bone_visibility(m_model, m_sect_name.c_str(), bone_name.c_str()); // coop: a bone the model lacks is logged once, not shown or hidden
 	}
 	bVisibleNow = m_model->LL_GetBoneVisible(bone_id);
 	if (bVisibleNow != bVisibility)
@@ -269,6 +269,8 @@ void attachable_hud_item::update(bool bForce)
 		ka->dcast_PKinematics()->CalculateBones_Invalidate();
 		ka->dcast_PKinematics()->CalculateBones(TRUE);
 	}
+	else // coop: nothing else calculates a rigid item model's bones; they are calculated in its bind pose
+		coop::hud_models::bind_pose_bones(m_model);
 }
 
 void attachable_hud_item::setup_firedeps(firedeps& fd)
@@ -277,7 +279,7 @@ void attachable_hud_item::setup_firedeps(firedeps& fd)
 	// fire point&direction
 	if (m_measures.m_prop_flags.test(hud_item_measures::e_fire_point))
 	{
-		Fmatrix& fire_mat = m_model->LL_GetTransform(m_measures.m_fire_bone);
+		Fmatrix& fire_mat = m_model->LL_GetTransform(coop::hud_models::item_bone(m_model, m_measures.m_fire_bone, m_sect_name.c_str(), "fire_bone")); // coop: a bone the model lacks is read from its root bone
 		fire_mat.transform_tiny(fd.vLastFP, m_parent->m_adjust_mode ? m_parent->m_adjust_firepoint_shell[0][0] : m_measures.m_fire_point_offset);
 		m_item_transform.transform_tiny(fd.vLastFP);
 
@@ -295,7 +297,7 @@ void attachable_hud_item::setup_firedeps(firedeps& fd)
 
 		// demonized: transforms for fire bone/point silencer, they should be identical to above if they dont exist
 		{
-			Fmatrix& fire_mat = m_model->LL_GetTransform(m_measures.m_fire_bone_silencer);
+			Fmatrix& fire_mat = m_model->LL_GetTransform(coop::hud_models::item_bone(m_model, m_measures.m_fire_bone_silencer, m_sect_name.c_str(), "fire_bone_silencer")); // coop: a bone the model lacks is read from its root bone
 			fire_mat.transform_tiny(fd.vLastFPSilencer, m_parent->m_adjust_mode ? m_parent->m_adjust_firepoint_shell[0][0] : m_measures.m_fire_point_silencer);
 			m_item_transform.transform_tiny(fd.vLastFPSilencer);
 			fd.vLastFD.set(m_parent->m_adjust_mode ? m_parent->m_adjust_firepoint_shell[1][0] : m_measures.m_fire_direction);
@@ -305,7 +307,7 @@ void attachable_hud_item::setup_firedeps(firedeps& fd)
 
 	if (m_measures.m_prop_flags.test(hud_item_measures::e_fire_point2))
 	{
-		Fmatrix& fire_mat = m_model->LL_GetTransform(m_measures.m_fire_bone2);
+		Fmatrix& fire_mat = m_model->LL_GetTransform(coop::hud_models::item_bone(m_model, m_measures.m_fire_bone2, m_sect_name.c_str(), "fire_bone2")); // coop: a bone the model lacks is read from its root bone
 		fire_mat.transform_tiny(fd.vLastFP2, m_parent->m_adjust_mode ? m_parent->m_adjust_firepoint_shell[0][1] : m_measures.m_fire_point2_offset);
 		m_item_transform.transform_tiny(fd.vLastFP2);
 		fd.vLastFD.set(m_parent->m_adjust_mode ? m_parent->m_adjust_firepoint_shell[1][0] : m_measures.m_fire_direction);
@@ -593,7 +595,7 @@ void attachable_hud_item::load(const shared_str& sect_name)
 	// Visual
 	LPCSTR visual_name = pSettings->r_string(sect_name, "item_visual");
 	::Render->hud_loading = true;
-	IKinematicsAnimated* visual = ::Render->model_Create(visual_name)->dcast_PKinematicsAnimated();
+	IKinematics* visual = coop::hud_models::item_model(::Render->model_Create(visual_name), visual_name, sect_name.c_str()); // coop: a skeleton without motions is shown in its bind pose
 	::Render->hud_loading = false;
 	R_ASSERT2(visual, make_string("could not create model %s, section %s", visual_name, sect_name.c_str()));
 	m_model = smart_cast<IKinematics*>(visual);
@@ -667,7 +669,8 @@ u32 attachable_hud_item::anim_play(const shared_str& anm_name_b, BOOL bMixIn, co
 		else if (bDebug)
 			Msg("playing item animation [%s]", item_anm_name.c_str());
 
-		R_ASSERT3(M2.valid(), make_string("model has no motion [idle], section %s", m_sect_name.c_str()).c_str(), pSettings->r_string(m_sect_name, "item_visual"));
+		if (!M2.valid()) // coop: the section's idle motion, else the item keeps its pose; the weapon stays usable
+			M2 = coop::hud_models::item_motion(ka, item_anm_name.c_str(), m_hand_motions, m_sect_name.c_str(), pSettings->r_string(m_sect_name, "item_visual"));
 
 		u16 root_id = m_model->LL_GetBoneRoot();
 		CBoneInstance& root_binst = m_model->LL_GetBoneInstance(root_id);
@@ -679,7 +682,7 @@ u32 attachable_hud_item::anim_play(const shared_str& anm_name_b, BOOL bMixIn, co
 		}
 
 		u16 pc = ka->partitions().count();
-		for (u16 pid = 0; pid < pc; ++pid)
+		for (u16 pid = 0; M2.valid() && pid < pc; ++pid) // coop: no item motion starts when none fits
 			CBlend* B = ka->PlayCycle(pid, M2, (!!bMixIn && bMixIn2), 0, 0, 0, speed);
 
 		m_model->CalculateBones_Invalidate();
@@ -873,9 +876,12 @@ void player_hud::load(const shared_str& player_hud_sect, bool force)
 	//u16 bone_r_triggerfinger01 = m_model->dcast_PKinematics()->LL_BoneID("bip01_r_finger11");
 	//u16 bone_r_triggerfinger02 = m_model->dcast_PKinematics()->LL_BoneID("bip01_r_finger12");
 
-	m_model->dcast_PKinematics()->LL_GetBoneInstance(bone_r_finger0).set_callback(bctCustom, FingerCallback, m_bone_callback_params[r_finger0]);
-	m_model->dcast_PKinematics()->LL_GetBoneInstance(bone_r_finger01).set_callback(bctCustom, FingerCallback, m_bone_callback_params[r_finger01]);
-	m_model->dcast_PKinematics()->LL_GetBoneInstance(bone_r_finger02).set_callback(bctCustom, FingerCallback, m_bone_callback_params[r_finger02]);
+	if (coop::hud_models::hands_bone(m_model->dcast_PKinematics(), bone_r_finger0, player_hud_sect.c_str(), "r_finger0")) // coop: a finger the hands model lacks takes no callback
+		m_model->dcast_PKinematics()->LL_GetBoneInstance(bone_r_finger0).set_callback(bctCustom, FingerCallback, m_bone_callback_params[r_finger0]);
+	if (coop::hud_models::hands_bone(m_model->dcast_PKinematics(), bone_r_finger01, player_hud_sect.c_str(), "r_finger01")) // coop: a finger the hands model lacks takes no callback
+		m_model->dcast_PKinematics()->LL_GetBoneInstance(bone_r_finger01).set_callback(bctCustom, FingerCallback, m_bone_callback_params[r_finger01]);
+	if (coop::hud_models::hands_bone(m_model->dcast_PKinematics(), bone_r_finger02, player_hud_sect.c_str(), "r_finger02")) // coop: a finger the hands model lacks takes no callback
+		m_model->dcast_PKinematics()->LL_GetBoneInstance(bone_r_finger02).set_callback(bctCustom, FingerCallback, m_bone_callback_params[r_finger02]);
 
 	//m_model->dcast_PKinematics()->LL_GetBoneInstance(bone_r_triggerfinger0).set_callback(bctCustom, FingerCallback, m_bone_callback_params[bip01_r_finger1]);
 	//m_model->dcast_PKinematics()->LL_GetBoneInstance(bone_r_triggerfinger01).set_callback(bctCustom, FingerCallback, m_bone_callback_params[bip01_r_finger11]);
@@ -1679,7 +1685,8 @@ u32 player_hud::script_anim_play(u8 hand, LPCSTR section, LPCSTR anm_name, bool 
 		if (!M2.valid())
 			M2 = script_anim_item_model->ID_Cycle_Safe("idle");
 
-		R_ASSERT4(M2.valid(), "Script animation item model has no motion [idle]", section, item_visual ? item_visual : "<unknown>");
+		if (!M2.valid()) // coop: the item keeps its pose; the script motion of the hands still plays
+			M2 = coop::hud_models::item_motion(script_anim_item_model, item_anm_name.c_str(), nullptr, section, item_visual ? item_visual : "<unknown>");
 
 		u16 root_id = script_anim_item_model->dcast_PKinematics()->LL_GetBoneRoot();
 		CBoneInstance& root_binst = script_anim_item_model->dcast_PKinematics()->LL_GetBoneInstance(root_id);
@@ -1687,7 +1694,7 @@ u32 player_hud::script_anim_play(u8 hand, LPCSTR section, LPCSTR anm_name, bool 
 		root_binst.mTransform.identity();
 
 		u16 pc = script_anim_item_model->partitions().count();
-		for (u16 pid = 0; pid < pc; ++pid)
+		for (u16 pid = 0; M2.valid() && pid < pc; ++pid) // coop: no item motion starts when none fits
 			CBlend* B = script_anim_item_model->PlayCycle(pid, M2, bMixIn, 0, 0, 0, speed);
 
 		script_anim_item_model->dcast_PKinematics()->CalculateBones_Invalidate();
@@ -1724,6 +1731,7 @@ bool player_hud::allow_activation(CHudItem* item)
 shared_str current_player_hud_sect;
 void player_hud::attach_item(CHudItem* item)
 {
+	if (!coop::mode().actor_is_player()) return; // coop: a server's ghost actor holds no first-person item
 	attachable_hud_item* pi = item->HudItemData();
 	int item_idx = pi->m_attach_place_idx;
 
@@ -1882,7 +1890,7 @@ bool player_hud::allow_script_anim()
 void player_hud::calc_transform(u16 attach_slot_idx, const Fmatrix& offset, Fmatrix& result, bool leadGun)
 {
 	IKinematics* kin = (attach_slot_idx == 0) ? m_model->dcast_PKinematics() : m_model_2->dcast_PKinematics();
-	Fmatrix ancor_m = kin->LL_GetTransform(m_ancors[(leadGun ? 0 : attach_slot_idx)]);
+	Fmatrix ancor_m = kin->LL_GetTransform(coop::hud_models::hands_anchor(kin, m_ancors, leadGun ? 0 : attach_slot_idx, m_sect_name.c_str())); // coop: an anchor the hands model lacks is read from its root bone
 	result.mul((attach_slot_idx == 0) ? m_transform : m_transform_2, ancor_m);
 	result.mulB_43(offset);
 }

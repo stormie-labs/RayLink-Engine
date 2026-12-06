@@ -212,7 +212,7 @@ bool player_out_for(const CObject* obj, bool stalker)
 
 bool debug_unseen(const CObject* obj)
 {
-	if (!obj || !mgr().active() || !(mode().decides_world() || mode().leads_level()) || !debug::anyone_has(debug::kFlagInvisible))
+	if (!obj || !mgr().active() || !mode().decides_here() || !debug::anyone_has(debug::kFlagInvisible))
 		return false;
 	PeerId peer = kInvalidPeer;
 	const debug::Body body = body_of(obj, peer);
@@ -253,7 +253,7 @@ bool is_remote_player(const CObject* obj)
 
 void on_proxy_frame(CGameObject* proxy)
 {
-	if (!proxy || !(mode().decides_world() || mode().leads_level()) || !is_remote_player(proxy))
+	if (!proxy || !mode().decides_here() || !is_remote_player(proxy))
 		return;
 	const u32 now = Device.dwTimeGlobal;
 	Proxy& p = g_proxies[proxy->ID()];
@@ -293,7 +293,7 @@ bool player_luminocity(const CGameObject* obj, float& lum)
 
 bool creature_luminocity(const CGameObject* obj, float& lum)
 {
-	if (!obj || !(mode().decides_world() || mode().leads_level()))
+	if (!obj || !mode().decides_here())
 		return false;
 	auto it = g_lit.find(obj->ID());
 	if (it == g_lit.end() || Device.dwTimeGlobal - it->second.ms > kLitFreshMs)
@@ -332,7 +332,7 @@ bool player_sees(const CEntityAlive* player, const CCustomMonster* observer, boo
 
 bool player_on_the_path(CAI_Stalker* npc)
 {
-	if (!npc || g_proxies.empty() || !(mode().decides_world() || mode().leads_level()) || !g_pGameLevel)
+	if (!npc || g_proxies.empty() || !mode().decides_here() || !g_pGameLevel)
 		return false;
 	const u32 now = Device.dwTimeGlobal;
 	for (const auto& it : g_proxies)
@@ -397,7 +397,7 @@ void viewers_clear()
 CObject* viewer_body(u32 peer)
 {
 	const u16 proxy = join::proxy_of_peer(peer);
-	if (proxy == 0xffff || proxy == 0 || !join::host_player_in_world(proxy) || world::is_parked(proxy))
+	if (proxy == coop::kNoId || proxy == 0 || !join::host_player_in_world(proxy) || world::is_parked(proxy))
 		return nullptr; // no character, still loading, or gone: nobody looks at the world from there
 	const survival::Life life = survival::life_of(proxy);
 	if (life != survival::Life::Alive && life != survival::Life::Wounded)
@@ -408,7 +408,7 @@ CObject* viewer_body(u32 peer)
 
 void viewers_frame()
 {
-	if (!(mode().decides_world() || mode().leads_level()) || !world_up())
+	if (!mode().decides_here() || !world_up())
 	{
 		shedule_viewers::clear();
 		return;
@@ -466,7 +466,7 @@ u32 players_near(const Fvector& pos, float max_dist, CEntityAlive* out[kMaxNearP
 	if (!ghost_actor() && g_actor && g_actor->g_Alive() && !g_actor->getDestroy() && !player_down(g_actor) &&
 		g_actor->Position().distance_to(pos) <= max_dist)
 		out[n++] = g_actor;
-	if (!(mode().decides_world() || mode().leads_level()) || !world_up())
+	if (!mode().decides_here() || !world_up())
 		return n;
 	for (u32 peer = 1; peer < kMaxPeerSlots && n < kMaxNearPlayers; ++peer)
 	{
@@ -489,7 +489,7 @@ CObject* phantom_target(const Fvector& pos)
 		for (u32 peer = 0; peer < kMaxPeerSlots; ++peer)
 		{
 			const u16 id = world::avatar_of(peer);
-			CEntityAlive* body = id == 0xffff ? nullptr : smart_cast<CEntityAlive*>(Level().Objects.net_Find(id));
+			CEntityAlive* body = id == coop::kNoId ? nullptr : smart_cast<CEntityAlive*>(Level().Objects.net_Find(id));
 			if (!body || body == g_actor || body->getDestroy() || !body->g_Alive() || player_down(body))
 				continue;
 			const float d = body->Position().distance_to(pos);
@@ -553,7 +553,7 @@ bool player_sees_now(const CEntityAlive* player, const CCustomMonster* monster)
 
 void on_player_reload(u16 player)
 {
-	if (mode().decides_world() || mode().leads_level())
+	if (mode().decides_here())
 		g_proxies[player].reload_ms = Device.dwTimeGlobal;
 }
 
@@ -590,7 +590,7 @@ CEntityAlive* nearest_player(const Fvector& pos, float max_dist)
 			best_d = d;
 		}
 	}
-	if (!(mode().decides_world() || mode().leads_level()) || !world_up())
+	if (!mode().decides_here() || !world_up())
 		return best;
 	for (u32 peer = 1; peer < kMaxPeerSlots; ++peer)
 	{

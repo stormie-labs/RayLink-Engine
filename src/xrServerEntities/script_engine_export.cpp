@@ -22,8 +22,7 @@
 #include "ui/UIActorMenu.h"
 #include "ui/UIMainIngameWnd.h"
 #include "ui/UIPdaWnd.h"
-#include "coop/coop_script.h" // Anomaly Coop
-#include "coop/coop_checkpoints.h" // Anomaly Coop: F3
+#include "coop/coop_script.h" // coop: the `coop` namespace of Lua
 
 void export_classes	(lua_State *L)
 {
@@ -276,8 +275,7 @@ void export_classes	(lua_State *L)
 	CUIActorMenu::script_register(L);
 	//UIHintWindow::script_register(L);
 	CUIListBox::script_register(L);
-	coop_script_registrator::script_register(L); // Anomaly Coop: `coop` namespace
-	coop_checkpoints_script_registrator::script_register(L); // Anomaly Coop: F3 coop.checkpoint, coop.rest
+	coop_script_registrator::script_register(L); // coop: `coop` namespace
 	//CUIMainIngameWnd::script_register(L);
 	//CUIPdaWnd::script_register(L);
 

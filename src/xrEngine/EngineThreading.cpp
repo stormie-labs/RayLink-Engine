@@ -1,5 +1,6 @@
 #include "stdafx.h"
 #include "EngineThreading.h"
+#include "../xrGame/script_sound_deferred.h" // coop: mark the parallel collector on its worker
 #include "CustomHUD.h"
 #include "IGame_Persistent.h"
 #include "IGame_Level.h"
@@ -167,6 +168,7 @@ void XRay::Engine::GameThread()
     static auto LuaGC = []()
     {
         PROF_EVENT("seqLuaGC");
+        script_sound_deferred::ParallelGCScope gc_scope; // coop: only these GC steps may overlap the sound update
         // Do at least once
         do
         {

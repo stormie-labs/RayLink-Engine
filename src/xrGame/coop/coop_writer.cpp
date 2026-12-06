@@ -28,14 +28,14 @@ const CSE_ALifeDynamicObject* object_of(u16 id)
 u16 parent_of(u16 id)
 {
 	const CSE_ALifeDynamicObject* e = object_of(id);
-	return e && e->ID_Parent != 0xffff ? e->ID_Parent : writer::kNoId;
+	return e && e->ID_Parent != coop::kNoId ? e->ID_Parent : writer::kNoId;
 }
 
 // §8a A5: the squad of a creature is its m_group_id (levels unit_of resolves only squads that came over the wire).
 u16 squad_of(u16 id)
 {
 	const CSE_ALifeMonsterAbstract* m = smart_cast<const CSE_ALifeMonsterAbstract*>(object_of(id));
-	return m && m->m_group_id != 0xffff ? m->m_group_id : writer::kNoId;
+	return m && m->m_group_id != coop::kNoId ? m->m_group_id : writer::kNoId;
 }
 } // namespace
 

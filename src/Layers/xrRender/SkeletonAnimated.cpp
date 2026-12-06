@@ -7,6 +7,7 @@
 #include	"AnimationKeyCalculate.h"
 #include	"SkeletonX.h"
 #include	"../../xrEngine/fmesh.h"
+#include	"coop_skeleton_motions.h" // coop: the model a motion library does not fit
 #ifdef DEBUG
 #include	"../../xrcore/dump_string.h"
 #endif
@@ -905,6 +906,12 @@ void CKinematicsAnimated::Load(const char* N, IReader* data, u32 dwFlags)
 		m_Motions.back().motions.create(nm, data, bones);
 	}
 
+	if (m_Motions.empty()) // coop: no motion library fits this skeleton: one without motions, the model keeps its bind pose
+	{
+		m_Motions.push_back(SMotionsSlot());
+		if (!coop_library_without_motions(m_Motions.back().motions, N, current_player_hud_sect.c_str(), bones))
+			m_Motions.pop_back();
+	}
 	R_ASSERT2(m_Motions.size(), make_string("section '%s'\nmodel '%s'", current_player_hud_sect.c_str(), N).c_str());
 
 	m_Partition = m_Motions[0].motions.partition();

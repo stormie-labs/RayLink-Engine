@@ -7,9 +7,12 @@
 // mode_switchboard_names_each_layer_once keeps it to that line).
 #include "stdafx.h"
 #include "xrCoop/coop_mode.h"
+#include "xrCoop/coop_mode_stamp.h"
 
 namespace coop
 {
+ModeStamp g_mode_stamp;
+
 namespace srv
 {
 Layer& layer(); // srv/coop_srv_mode.cpp
@@ -39,6 +42,7 @@ const Layers& layers()
 }
 } // namespace
 
+// public API: Engine hooks and Core query the current mode without accessing its slot.
 Mode& mode() { return slot().get(); }
 
 bool install_mode(Mode& m)
@@ -51,6 +55,7 @@ bool install_mode(Mode& m)
 	return true;
 }
 
+// public API: The session lifecycle resets the current mode through the facade.
 void reset_mode() { slot().reset(); }
 
 Mode* mode_for(Entry entry, SessionMode said)
@@ -79,6 +84,12 @@ void register_layers_lua(lua_State* L)
 {
 	for (Layer* layer : layers().list)
 		layer->register_lua(L);
+}
+
+void reset_layers_world_sync()
+{
+	for (Layer* layer : layers().list)
+		layer->reset_world_sync();
 }
 
 bool place_ghost(CALifeObjectRegistry& objects)

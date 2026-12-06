@@ -34,9 +34,9 @@
 //     1 Zones     u16 count, entries: u16 id, u8 state, u32 elapsed_ms, u8 campfire (0 off, 1 on, 0xff n/a),
 //                 f32 animator time (-1 if none)
 //     2 Paths     u16 count, entries: u16 id, u32 section hash, vec3 origin, u16 i0, u8 i_step, u8 j_step, f32 x_mod,
-//                 f32 z_mod, u32 phase_ms (F4 G11-2: the wander path of a moving zone, DAO's Ghost, as the process that leads
-//                 the map started it, with the time it has run; xrCoop/coop_zone_path_rules.h. Live, and to a player who
-//                 comes later. The players put their copy of the zone on it: the zone they see is the zone that hurts them.)
+//                 f32 z_mod, u32 phase_ms (F4 G11-2: the looping path of a moving zone, as the process that leads the map
+//                 started it, with the time it has run; xrCoop/coop_loop_path_rules.h. Live, and to a player who comes later.
+//                 The players put their copy of the zone on it: the zone they see is the zone that hurts them.)
 //   EntityEvent client -> host (reliable)
 //     1 Use       u16 object
 //     2 Push      u16 object, u8 element, vec3 dir, f32 speed
@@ -75,9 +75,10 @@ void install_client(Endpoint& e); // F3a T4: the client's (a remote client's ses
 void frame();
 void reset();
 void print_status();
-// F4 G11-2: coop.zone_path(zone_id, x, y, z, i0, i_step, j_step, x_mod, z_mod) -> bool, for scripts\coop_mods_dao_fx.script:
-// the process that leads its map starts the wander path of a moving zone (DAO's Ghost); the engine runs it there and on the
-// copies of every player of that map (ZoneState kind Paths). Called with the coop.* table (coop_script.cpp register_raw).
+// F4 G11-2: coop.loop_path_rule(section, rule) -> true | false, why: the script that moves the zones of a section registers
+// their rule on every machine; coop.loop_path(zone_id, x, y, z, i0, i_step, j_step, x_mod, z_mod) -> bool: the process that
+// leads its map starts the looping path of such a zone, and the engine runs it there and on the copies of every player of that
+// map (ZoneState kind Paths). Called with the coop.* table (coop_script.cpp register_raw).
 void register_lua(lua_State* L);
 
 // Host: a client finished loading (JoinComplete). Pushes zone states and phases, the wander paths of moving zones, the rest
@@ -119,6 +120,10 @@ bool host_destroys(CGameObject* obj);
 bool zone_switch_blocked(CCustomZone* zone);
 // CCustomZone::OnStateSwitch: returns the time already spent in the new state (ms) to start from.
 int on_zone_state(CCustomZone* zone, u8 new_state);
+// CCustomZone::net_Spawn, at its end: the authority relays the state its zone starts in. CCustomZone::load takes it from
+// the entity's client_data with no switch, and each machine has its own client_data (a client never saves), so a copy can
+// start armed where the authority's zone is off, or the other way round. Elsewhere a no-op.
+void on_zone_spawn(CCustomZone* zone);
 // CCustomZone::OnStateSwitch, a client's Blowout applied `elapsed` ms after the host started it: the state clock to start
 // at (its blast `blast_ms` when it is not long over, xrCoop/coop_hits.h zone_blowout_start).
 u32 zone_blowout_start(u32 elapsed, u32 blast_ms);

@@ -7,6 +7,7 @@
 #include "Fmesh.h"
 #include "motion.h"
 #include "..\Include\xrRender\Kinematics.h"
+#include "coop_motion_library.h" // Anomaly Coop: a library that keys only the first bones of a skeleton
 
 motions_container* g_pMotionsContainer = 0;
 
@@ -81,6 +82,7 @@ BOOL motions_value::load(LPCSTR N, IReader* data, vecBones* bones)
 	bool bRes = true;
 	// Load definitions
 	U16Vec rm_bones(bones->size(), BI_NONE);
+	u32 keyed_bones = u32(bones->size()); // coop: the bones the library's motions key; all of them on the stock path
 	IReader* MP = data->open_chunk(OGF_S_SMPARAMS);
 
 	if (MP)
@@ -121,6 +123,7 @@ BOOL motions_value::load(LPCSTR N, IReader* data, vecBones* bones)
 #else
 				VERIFY3(*b_it != BI_NONE, "Can't find bone:", buf);
 #endif
+				if (m_idx >= rm_bones.size()) bRes = false; // coop: a library index past the skeleton's bones refuses the library (stock wrote past the table)
 				if (bRes) rm_bones[m_idx] = u16(*b_it);
 			}
 			part_bone_cnt = u16(part_bone_cnt + (u16)PART->bones.size());
@@ -133,10 +136,11 @@ BOOL motions_value::load(LPCSTR N, IReader* data, vecBones* bones)
             Msg("!Different bone count[%s] [Object: '%d' <-> Motions: '%d']", N, bones->size(),part_bone_cnt);
         }
 #else
-		VERIFY3(part_bone_cnt == (u16)bones->size(), "Different bone count '%s'", N);
+		VERIFY3(part_bone_cnt <= (u16)bones->size(), "Different bone count '%s'", N); // coop: a library may key only the first bones
 #endif
 		if (bRes)
 		{
+			keyed_bones = coop_keyed_bones(N, rm_bones, part_bone_cnt, bones); // coop: the bones the library's motions key
 			// motion defs (cycle&fx)
 			u16 mot_count = MP->r_u16();
 			m_mdefs.resize(mot_count);
@@ -192,7 +196,7 @@ BOOL motions_value::load(LPCSTR N, IReader* data, vecBones* bones)
         VERIFY3 (I->second==m_idx,"Invalid motion index:",mname);
 #endif
 		u32 dwLen = MS->r_u32();
-		for (u32 i = 0; i < bones->size(); i++)
+		for (u32 i = 0; i < keyed_bones; i++) // coop: the tracks the library holds; all bones on the stock path
 		{
 			u16 bone_id = rm_bones[i];
 			VERIFY2(bone_id != BI_NONE, "Invalid remap index.");
@@ -242,6 +246,7 @@ BOOL motions_value::load(LPCSTR N, IReader* data, vecBones* bones)
 				MS->r_fvector3(M._initT);
 			}
 		}
+		coop_hold_bind_pose(m_motions, bones, keyed_bones, m_idx, dwLen); // coop: the bones the library does not key hold their bind pose
 	}
 	// Msg("Motions %d/%d %4d/%4d/%d, %s",p_cnt,m_cnt, m_load,m_total,m_r,N);
 	MS->close();

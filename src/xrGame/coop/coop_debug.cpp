@@ -6,6 +6,7 @@
 #include "coop_net.h"
 #include "coop_script.h"
 #include "coop_ai.h" // coop.debug.unseen: npc_ai::debug_unseen
+#include "xrCoop/coop_lua_errors.h" // lua_errors::line_allowed: the log budget
 #include "Level.h"
 
 #include "../../xrEngine/XR_IOConsole.h"
@@ -24,6 +25,7 @@ namespace debug
 namespace
 {
 constexpr size_t kMaxSay = 2048; // a line of coop.debug.say
+constexpr u64 kLogBurst = 10; // a repeating line of this module: the first ones in full, then one in a hundred
 
 struct Stats
 {
@@ -41,11 +43,10 @@ ServerState g_server; // the world server's state
 StateMsg g_seen; // the last DebugState this process took (a player's machine, the host player's half, a map server)
 bool g_seen_any = false;
 u8 g_applied = 0; // the flags this machine set on its own actor from DebugState (apply_local)
+u8 g_parked = 0; // the player's own flags this machine took off its actor for the session (park_own), back at its end
 bool g_keep_own_flags = false; // the next reset is of a world replaced inside the session (keep_own_flags_through_next_reset)
 bool g_dirty = false; // the world server: a change to send
 Stats g_stats;
-
-bool log_allowed(u64 count) { return count <= 10 || count % 100 == 0; }
 
 // Every process logs debug output. The console layer also sends it to its window and back to an operator.
 void say(const char* line)
@@ -56,11 +57,11 @@ void say(const char* line)
 
 void say(const std::string& line) { say(line.c_str()); }
 
-// This process is a client that holds the host's rights of a world server (plan 2026-11-12 §2.3).
+// This process is a client that holds the host's rights of a world server.
 bool operator_here() { return mgr().active() && !mode().decides_world() && mgr().session().self_host_rights(); }
 
 // The operator's console: the line goes to the world server as an OperatorCommand; the server checks it again and answers. The
-// mode checks and sends it (H-OPCMD: a player of a server world; INTEG-C), this keeps the lines.
+// mode checks and sends it (a player of a server world), this keeps the lines.
 void send_to_server(const std::string& line)
 {
 	switch (mode().send_operator_command(line))
@@ -124,11 +125,29 @@ void set_actor_flags(u8 bits, bool value)
 		psActorFlags.set(AF_UNLIMITEDAMMO, value ? TRUE : FALSE);
 }
 
+bool has_own_player() { return mgr().active() && mode().actor_is_player(); }
+
+// In a session the server decides the personal flags (§B.8): the player's own (g_god of before the session) go off and are kept for
+// the session's end. -> the flags taken now.
+u8 park_own_flags(bool has_player)
+{
+	const Parking p = park_own(g_parked, g_applied, actor_flags(), has_player);
+	g_parked = p.parked;
+	if (p.take)
+	{
+		set_actor_flags(p.take, false);
+		::Msg("[coop] debug: my own flags are off for the session (the server decides them, F7):%s; back at its end",
+		    flag_words(p.take).c_str());
+	}
+	return p.take;
+}
+
 // This machine's own actor follows its row of the state (§B.9). A map server's and the dedicated host's actor is a ghost: it keeps what
 // it has (the map server keeps AF_GODMODE on its ghost for good, coop_mapserver.cpp ghost_frame).
 void apply_own_actor(const StateMsg& m)
 {
-	const bool has_player = mgr().active() && mode().actor_is_player();
+	const bool has_player = has_own_player();
+	park_own_flags(has_player); // a client's first DebugState is its first moment in the session
 	const LocalApply a = apply_local(g_applied, wanted_local(m, mgr().self(), has_player), actor_flags());
 	if (a.set)
 		set_actor_flags(a.set, true);
@@ -174,7 +193,7 @@ void client_on_state(PeerId from, Reader& r)
 	if (!read_state(r, m))
 	{
 		++g_stats.bad;
-		if (log_allowed(g_stats.bad))
+		if (lua_errors::line_allowed(g_stats.bad, kLogBurst))
 			::Msg("! [coop] debug: a malformed DebugState from the server (#%llu): ignored", g_stats.bad);
 		return;
 	}
@@ -378,12 +397,18 @@ int fail(lua_State* L, const char* why)
 	return 2;
 }
 
-// coop.debug.state() -> {on, source, serial, operator, mine, flags = {[peer] = bits}}
+// coop.debug.state() -> {on, source, serial, operator, mine, actor, parked, flags = {[peer] = bits}}
 int l_state(lua_State* L)
 {
 	const bool ws = keeps_debug_flags();
 	const StateMsg m = ws ? g_server.message() : seen_or_empty();
-	lua_createtable(L, 0, 6);
+	lua_createtable(L, 0, 8);
+	// What this process's actor has now (AF_GODMODE, AF_UNLIMITEDAMMO). Lua cannot read it otherwise: the console's g_god exists
+	// only in a process started with -dbg, and a player's machine has no -dbg.
+	lua_pushnumber(L, lua_Number(actor_flags()));
+	lua_setfield(L, -2, "actor");
+	lua_pushnumber(L, lua_Number(g_parked));
+	lua_setfield(L, -2, "parked");
 	lua_pushboolean(L, m.on ? 1 : 0);
 	lua_setfield(L, -2, "on");
 	lua_pushstring(L, source_name(m.source));
@@ -392,8 +417,7 @@ int l_state(lua_State* L)
 	lua_setfield(L, -2, "serial");
 	lua_pushboolean(L, ws ? 1 : 0);
 	lua_setfield(L, -2, "operator");
-	const bool has_player = mgr().active() && mode().actor_is_player();
-	lua_pushnumber(L, lua_Number(has_player ? m.flags_of(mgr().self()) : 0));
+	lua_pushnumber(L, lua_Number(has_own_player() ? m.flags_of(mgr().self()) : 0));
 	lua_setfield(L, -2, "mine");
 	lua_createtable(L, 0, int(m.rows.size()));
 	for (const FlagRow& row : m.rows)
@@ -481,6 +505,14 @@ int l_is_operator(lua_State* L)
 	return 1;
 }
 
+// coop.debug.park_own() -> bits taken: the player's own flags off now, as at the session's start, and back at its end (the F7 "Me"
+// page switches off a flag his actor has and the server's row does not). Nothing out of a session or without a player.
+int l_park_own(lua_State* L)
+{
+	lua_pushnumber(L, lua_Number(park_own_flags(has_own_player())));
+	return 1;
+}
+
 // coop.debug.say(line)
 int l_say(lua_State* L)
 {
@@ -491,7 +523,7 @@ int l_say(lua_State* L)
 	return 0;
 }
 
-// coop.debug.unseen(id) -> bool (work package 4; coop_npc_combat asks it in xr_combat_ignore.is_enemy for every enemy candidate)
+// coop.debug.unseen(id) -> bool (coop_npc_combat asks it in xr_combat_ignore.is_enemy for every enemy candidate)
 int l_unseen(lua_State* L)
 {
 	bool yes = false;
@@ -504,9 +536,42 @@ int l_unseen(lua_State* L)
 	lua_pushboolean(L, yes ? 1 : 0);
 	return 1;
 }
+
+// Where the items of the configs live: the CInifile objects alive now by file, the largest
+// first, and the DLTX cache of parsed files. A report for the log; it changes nothing.
+class CCC_CoopIniStats : public IConsole_Command
+{
+public:
+	CCC_CoopIniStats(LPCSTR N) : IConsole_Command(N) { bEmptyArgsHandled = true; }
+	void Execute(LPCSTR) override
+	{
+		xr_vector<CInifile::LiveRow> rows;
+		u64 instances = 0, sections = 0, items = 0, distinct = 0;
+		CInifile::LiveStats(rows, instances, sections, items, distinct);
+		u64 cache_files = 0, cache_bytes = 0, cache_sections = 0;
+		CInifile::GetCacheStats(cache_files, cache_bytes, cache_sections);
+		::Msg("[coop] coop_ini_stats: %llu ini objects alive in %u files: %llu sections, %llu items, of them %llu in memory once "
+		      "(%llu MB, %u bytes an item; the rest is shared with another object); the cache of parsed files: %llu files, "
+		      "%llu sections, %llu MB by its own count",
+		    instances, u32(rows.size()), sections, items, distinct, distinct * sizeof(CInifile::Item) / (1024 * 1024),
+		    u32(sizeof(CInifile::Item)), cache_files, cache_sections, cache_bytes / (1024 * 1024));
+		const size_t shown = rows.size() < 30 ? rows.size() : 30;
+		for (size_t i = 0; i < shown; ++i)
+			::Msg("[coop]   %9llu items %7llu sections x%-4u %s", rows[i].items, rows[i].sections, rows[i].instances, rows[i].file.c_str());
+	}
+	void Info(TInfo& I) override { xr_strcpy(I, "this process: the ini objects alive by file, the largest first, and the cache of parsed files"); }
+};
+
+class CCC_CoopMemoryMap : public IConsole_Command
+{
+public:
+	CCC_CoopMemoryMap(LPCSTR N) : IConsole_Command(N) { bEmptyArgsHandled = true; }
+	void Execute(LPCSTR) override { log_address_space(); }
+	void Info(TInfo& I) override { xr_strcpy(I, "this process: committed memory by kind and the largest private allocations"); }
+};
 } // namespace
 
-// ---------------------------------------------------------------- the operator of a world server (plan 2026-11-12 §2.3)
+// ---------------------------------------------------------------- the operator of a world server
 
 // Declared in coop_dedicated.cpp (run_for), the one caller. `rest`: what follows "coop_dbg " in a line that passed op::command_verdict.
 // The line runs as a request of the operator's peer, never as the server's console: coop_debug_server.operator_console(line, parsed,
@@ -567,6 +632,7 @@ void install_client(Endpoint& e) { e.on(Msg::DebugState, &client_on_state); }
 void on_session_started()
 {
 	reset();
+	park_own_flags(has_own_player()); // the host player's own flags; the dedicated host's ghost keeps what it has
 	if (!keeps_debug_flags())
 		return;
 	if (Core.isDebug() && g_server.switch_on(Source::LaunchKey))
@@ -582,6 +648,13 @@ void reset()
 {
 	if (flags_taken_at_reset(g_applied, g_keep_own_flags))
 		take_back_own_flags();
+	const Unparking u = unpark(g_parked, actor_flags(), g_keep_own_flags);
+	if (u.give)
+	{
+		set_actor_flags(u.give, true);
+		::Msg("[coop] debug: my own flags are back after the session:%s", flag_words(u.give).c_str());
+	}
+	g_parked = u.parked;
 	g_keep_own_flags = false;
 	g_server.reset();
 	g_seen = StateMsg();
@@ -663,7 +736,7 @@ bool refuses_request(const std::string& name)
 	if (!debug::refuses_request(name, g_server.on()))
 		return false;
 	++g_stats.requests_refused;
-	if (log_allowed(g_stats.requests_refused))
+	if (lua_errors::line_allowed(g_stats.requests_refused, kLogBurst))
 		::Msg("[coop] debug: request '%s' refused, the debug is off (#%llu)", name.c_str(), g_stats.requests_refused);
 	return true;
 }
@@ -671,9 +744,14 @@ bool refuses_request(const std::string& name)
 bool refuse_local_cheat(const char* command)
 {
 	const char* name = command ? command : "";
-	switch (local_cheat(name, mgr().active(), keeps_debug_flags()))
+	// No game yet: the line comes from the config of the start (user.ltx); no session can be up, so none is asked.
+	const bool at_start = !g_pGamePersistent;
+	switch (local_cheat(name, !at_start && mgr().active(), !at_start && keeps_debug_flags(), at_start))
 	{
 	case Cheat::Run: return false;
+	case Cheat::StartConfig:
+		::Msg("[coop] %s: not run from the config of the start (a cheat is a switch of one run, kept in no file)", name);
+		return true;
 	case Cheat::RefuseClient:
 		++g_stats.cheats_refused;
 		::Msg("! [coop] %s: in a co-op session the server turns the debug on (the host's F7, or coop_debug on in its console); "
@@ -689,10 +767,84 @@ bool refuse_local_cheat(const char* command)
 	return false;
 }
 
+// What the process's memory is made of, as the system sees it (a server's private memory is far more than the engine's own
+// heap, and the heap alone does not say what the rest is). Committed memory by kind: private (heaps, stacks,
+// VirtualAlloc), mapped files, images of the exe and its DLLs; then the largest private allocations, each as the whole range one
+// VirtualAlloc made. A report for the log; it changes nothing.
+void log_address_space()
+{
+	struct Block
+	{
+		u64 base = 0;
+		u64 committed = 0;
+		u64 reserved = 0;
+	};
+	xr_vector<Block> blocks;
+	u64 private_mb = 0, mapped_mb = 0, image_mb = 0, reserved_mb = 0;
+	MEMORY_BASIC_INFORMATION info;
+	for (const u8* p = nullptr; VirtualQuery(p, &info, sizeof(info)) == sizeof(info);)
+	{
+		const u64 size = u64(info.RegionSize);
+		if (info.State == MEM_COMMIT)
+		{
+			if (info.Type == MEM_PRIVATE)
+				private_mb += size;
+			else if (info.Type == MEM_MAPPED)
+				mapped_mb += size;
+			else
+				image_mb += size;
+		}
+		else if (info.State == MEM_RESERVE)
+			reserved_mb += size;
+		if (info.State != MEM_FREE && info.Type == MEM_PRIVATE)
+		{
+			const u64 base = u64(reinterpret_cast<uintptr_t>(info.AllocationBase));
+			if (blocks.empty() || blocks.back().base != base)
+			{
+				Block b;
+				b.base = base;
+				blocks.push_back(b);
+			}
+			(info.State == MEM_COMMIT ? blocks.back().committed : blocks.back().reserved) += size;
+		}
+		const u8* next = static_cast<const u8*>(info.BaseAddress) + info.RegionSize;
+		if (next <= p)
+			break; // the end of the address space
+		p = next;
+	}
+	const u64 mb = 1024 * 1024;
+	::Msg("[coop] coop_memory_map: committed: private %llu MB, mapped files %llu MB, images %llu MB; reserved and not committed "
+	      "%llu MB; %u private allocations",
+	    private_mb / mb, mapped_mb / mb, image_mb / mb, reserved_mb / mb, u32(blocks.size()));
+	// by size: how many allocations of each size class, and how much they hold
+	static const u64 kClass[] = {1 * mb, 4 * mb, 16 * mb, 64 * mb, 256 * mb, ~u64(0)};
+	static const char* const kName[] = {"under 1 MB", "1-4 MB", "4-16 MB", "16-64 MB", "64-256 MB", "256 MB and more"};
+	u32 count[6] = {};
+	u64 total[6] = {};
+	for (const Block& b : blocks)
+		for (int i = 0; i < 6; ++i)
+			if (b.committed < kClass[i])
+			{
+				++count[i];
+				total[i] += b.committed;
+				break;
+			}
+	for (int i = 0; i < 6; ++i)
+		if (count[i])
+			::Msg("[coop]   private allocations %-15s %6u, %5llu MB", kName[i], count[i], total[i] / mb);
+	std::sort(blocks.begin(), blocks.end(), [](const Block& a, const Block& b) { return a.committed > b.committed; });
+	const size_t shown = blocks.size() < 12 ? blocks.size() : 12;
+	for (size_t i = 0; i < shown; ++i)
+		::Msg("[coop]   %5llu MB committed, %5llu MB more reserved, at %016llx", blocks[i].committed / mb, blocks[i].reserved / mb,
+		    blocks[i].base);
+}
+
 void register_console()
 {
 	CMD1(CCC_CoopDebug, "coop_debug");
 	CMD1(CCC_CoopDbg, "coop_dbg");
+	CMD1(CCC_CoopIniStats, "coop_ini_stats");
+	CMD1(CCC_CoopMemoryMap, "coop_memory_map");
 }
 
 void register_lua(lua_State* L)
@@ -702,6 +854,7 @@ void register_lua(lua_State* L)
 		{"flags", &l_flags},
 		{"set_flags", &l_set_flags},
 		{"is_operator", &l_is_operator},
+		{"park_own", &l_park_own},
 		{"say", &l_say},
 		{"unseen", &l_unseen},
 		{nullptr, nullptr},
