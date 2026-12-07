@@ -220,7 +220,7 @@ bool CSE_ALifeOnlineOfflineGroup::synchronize_location()
 
 void CSE_ALifeOnlineOfflineGroup::try_switch_online()
 {
-	if (m_members.empty())
+	if (m_members.empty() || !coop::squad::bound(*this)) // coop: only bound members switch together
 		return;
 
 	// coop: on a client the host decides what is online
@@ -246,8 +246,6 @@ void CSE_ALifeOnlineOfflineGroup::try_switch_online()
 	MEMBERS::iterator E = m_members.end();
 	for (; I != E; ++I)
 	{
-		if (!(*I).second)
-			return; // coop: coop_bind_members, its packet is on the way
 		VERIFY3((*I).second->g_Alive(), "Incorrect situation : some of the OnlineOffline group members is dead",
 		        (*I).second->name_replace());
 		VERIFY3((*I).second->can_switch_online(),
@@ -268,7 +266,7 @@ void CSE_ALifeOnlineOfflineGroup::try_switch_online()
 
 void CSE_ALifeOnlineOfflineGroup::try_switch_offline()
 {
-	if (m_members.empty())
+	if (m_members.empty() || !coop::squad::bound(*this)) // coop: only bound members switch together
 		return;
 
 	// coop: on a client the host decides what is online
@@ -293,8 +291,6 @@ void CSE_ALifeOnlineOfflineGroup::try_switch_offline()
 	MEMBERS::iterator E = m_members.end();
 	for (; I != E; ++I)
 	{
-		if (!(*I).second)
-			return; // coop: coop_bind_members, its packet is on the way
 		VERIFY3((*I).second->g_Alive(), "Incorrect situation : some of the OnlineOffline group members is dead",
 		        (*I).second->name_replace());
 		VERIFY3((*I).second->can_switch_offline(),
@@ -439,7 +435,8 @@ void CSE_ALifeOnlineOfflineGroup::add_location_type(LPCSTR mask)
 	MEMBERS::iterator E = m_members.end();
 	for (; I != E; ++I)
 	{
-		setup_location_types_line((*I).second->m_tpaTerrain, mask);
+		if ((*I).second) // coop: packet members may have only an id, as in clear_location_types
+			setup_location_types_line((*I).second->m_tpaTerrain, mask);
 	}
 }
 

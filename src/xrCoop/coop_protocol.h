@@ -16,7 +16,7 @@ namespace coop
 {
 // Bump on any incompatible change of any message layout. Hello takes only this number, so an older peer never reaches a reader
 // (no branch for one); what each version changed: docs/PROTOCOL_HISTORY.md.
-constexpr uint32_t kProtocolVersion = 37; // The handshake compares content under the union of both peers' declarations.
+constexpr uint32_t kProtocolVersion = 39; // The handshake compares content under the union of both peers' declarations.
 // The most seats that play the wire carries: a server's 16 clients (its own seat plays no character, SessionConfig::host_plays;
 // limits::client_capacity). How many a session has is its mode's: the start says
 // SessionConfig::max_players (no default: co-op 8, the host + 7 with the Steam lobby unchanged; the server 16) and the Welcome
@@ -226,6 +226,10 @@ enum class Msg : uint16_t
 	// bounds: xrCoop/coop_vehicle_rules.h (ReqMsg, SeatMsg, InputMsg, StateMsg); the module: xrGame/coop/coop_vehicles.h. Scope::Map
 	// (coop_scope.h): the decider of the sender's level handles them, the co-op host or the map server of that level (the world
 	// server tunnels them). Car and character ids in host numbering.
+	// Proximity voice, unreliable. Layouts and bounds: coop_voice_rules.h.
+	VoiceFrame = 0x0200, // player -> level decider: map stamp, sequence, 20 ms G.711 mu-law
+	VoiceAudio = 0x0201, // level decider -> nearby players: assigned speaker, map stamp, sequence, position, audio
+
 	VehicleReq = 0x01F0, // player -> decider: u8 op (enter / exit / switch seat), u16 car, u8 seat (Reliable)
 	VehicleSeat = 0x01F1, // decider -> the players of the level (refused: to the asker only): u16 car, u8 seat, u16 character,
 	                      // u8 op (granted / released / refused), u8 reason, [3 x f32 exit position] when released (Reliable)

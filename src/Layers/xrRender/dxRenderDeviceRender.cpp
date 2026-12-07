@@ -1,5 +1,12 @@
 #include "stdafx.h"
 #include "dxRenderDeviceRender.h"
+#ifdef RAYLINK_DX12
+#include "../xrRenderDX12/Device.h"
+#include "../xrRenderDX12/Failure.h"
+#ifdef RAYLINK_NVIDIA
+#include "../RayLinkNv/Nvidia.h"
+#endif
+#endif
 
 #include "ResourceManager.h"
 #include "../../xrCore/gpu_device_lost.h" // RayLink: GetDeviceState logs the first lost-device answer
@@ -304,7 +311,10 @@ void dxRenderDeviceRender::ResourcesDumpMemoryUsage()
 dxRenderDeviceRender::DeviceState dxRenderDeviceRender::GetDeviceState()
 {
 	HW.Validate();
-#if defined(USE_DX10) || defined(USE_DX11)
+#if defined(RAYLINK_DX12)
+    // The real Present is checked at submission. A test present can advance middleware state.
+    dx12::Require(HW.pDevice->GetDeviceRemovedReason(), "device check");
+#elif defined(USE_DX10) || defined(USE_DX11)
     HRESULT _hr = HW.m_pSwapChain->Present(0, DXGI_PRESENT_TEST);
 
 	if (FAILED(_hr))
@@ -363,6 +373,9 @@ u32 dxRenderDeviceRender::GetCacheStatPolys()
 
 void dxRenderDeviceRender::Begin()
 {
+#ifdef RAYLINK_NVIDIA
+	RayLinkNv::RenderStart();
+#endif
 #if !defined(USE_DX10) && !defined(USE_DX11)
 	CHK_DX(HW.pDevice->BeginScene());
 #endif	//	USE_DX10
@@ -424,7 +437,11 @@ void dxRenderDeviceRender::End()
 # endif
 
 	if (!Device.m_SecondViewport.IsSVPFrame() && !Device.m_SecondViewport.isCamReady) {
+#ifdef RAYLINK_DX12
+		dx12::Require(dx12::Present(HW.m_pSwapChain, present_interval, present_flags), "Present");
+#else
 		HW.m_pSwapChain->Present(present_interval, present_flags);
+#endif
 	}
 #else //!USE_DX10 || USE_DX11
 	CHK_DX(HW.pDevice->EndScene());
@@ -556,7 +573,12 @@ bool dxRenderDeviceRender::SwitchOutputMonitor(HMONITOR hTargetMon, HWND hWnd,
     SetStartupMonitor(hTargetMon);
 
     if (g_screenmode_ == 2)
+    {
+#ifdef RAYLINK_DX12
+        dx12::Require(dx12::BeforeResize(true), "monitor transition");
+#endif
         HW.m_pSwapChain->SetFullscreenState(FALSE, NULL); // best-effort
+    }
 
     _RELEASE(HW.m_pOutput);
     HW.m_pOutput = new_output;

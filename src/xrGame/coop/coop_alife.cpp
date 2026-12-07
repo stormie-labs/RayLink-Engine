@@ -43,6 +43,32 @@ float observer_distance(const Fvector& pos)
 	return best;
 }
 
+bool squad::bound(const CSE_ALifeOnlineOfflineGroup& g)
+{
+	for (const auto& member : g.squad_members())
+		if (!member.second)
+			return false;
+	return true;
+}
+
+float switch_distance(CSE_ALifeDynamicObject* e)
+{
+	// Offline updates eventually gather everyone at the leader. Until then a player can
+	// approach a different member first. Use the same members that keep the squad online.
+	if (mgr().active())
+	{
+		if (const auto* group = smart_cast<CSE_ALifeOnlineOfflineGroup*>(e))
+		{
+			float nearest = flt_max;
+			for (const auto& member : group->squad_members())
+				if (member.second)
+					nearest = _min(nearest, observer_distance(member.second->o_Position));
+			return nearest;
+		}
+	}
+	return observer_distance(e->o_Position);
+}
+
 SwitchVote client_switch_vote(u16 id)
 {
 	if (!mgr().active() || mode().decides_world())

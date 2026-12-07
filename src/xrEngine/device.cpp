@@ -1,4 +1,7 @@
 #include "stdafx.h"
+#ifdef RAYLINK_NVIDIA
+#include "../Layers/RayLinkNv/Nvidia.h"
+#endif
 #include "../xrCDB/frustum.h"
 #include "xr_ioconsole.h"
 #include "xr_input.h"
@@ -39,9 +42,7 @@
 #include "EngineThreading.h"
 #include "../xrGame/script_sound_deferred.h" // coop: release collected sounds at the task joins
 #include "cursor_policy.h" // Anomaly Coop: free cursor in windowed menus
-#include "../xrCoop/coop_continual_clock.h" // Anomaly Coop
 #include "../xrCoop/coop_device_rules.h" // Anomaly Coop: the pause at the start honours g_always_active
-#include "../xrCoop/coop_device_stalls.h" // coop: the lines of a main thread that stands still in the device's work
 #include "IGame_Level.h"
 
 extern u32 g_screenmode; // Anomaly Coop: used by the pause at the start (End)
@@ -321,16 +322,7 @@ extern int ps_framelimiter;
 extern int g_free_cursor; // Anomaly Coop: console g_free_cursor 0/1 (xr_ioc_cmd.cpp)
 
 CTimer FreezeTimer;
-// coop: the freeze watcher's two lines (coop_device_stalls.h): a stretch without a pass of the main loop, told once at the stock
-// limit by mt_FreezeThread, and its end, told by the pass that ends it (on_idle).
-static coop::device::FrameWatch g_coop_frames;
-
-// coop: a line coop_device_stalls.h made, if it made one
-static void coop_tell(const coop::device::Text& line)
-{
-	if (line)
-		Msg("%s", line.text);
-}
+#include "coop/coop_device_frames.h"
 
 void mt_FreezeThread(void *ptr) {
 	float freezetime = 0.f;
@@ -426,6 +418,9 @@ void CRenderDevice::on_idle()
 		Device.seqParallelBeforRender.clear();
 	}
 
+#ifdef RAYLINK_NVIDIA
+	RayLinkNv::SimulationStart();
+#endif
 	FrameMove();
 
     if (g_pGamePersistent != nullptr)
@@ -560,6 +555,7 @@ void CRenderDevice::on_idle()
 		}
 
 		End();
+		g_rendered_frames.completed();
 	}
 	Statistic->RenderTOTAL_Real.End();
 	Statistic->RenderTOTAL_Real.FrameEnd();
@@ -703,6 +699,7 @@ void CRenderDevice::FrameMove()
 	dwFrame++;
 	Core.dwFrame = dwFrame;
 	renderdoc_poll_captures();
+	g_rendered_frames.begin_tick();
 	dwTimeContinual = coop::continual_ms(TimerMM.GetElapsed_ms(), app_inactive_time, app_inactive_time_start, !!b_is_Active); // Anomaly Coop: it never goes back
 	if (psDeviceFlags.test(rsConstantFPS))
 	{

@@ -1249,8 +1249,15 @@ public:
 };
 
 //-----------------------------------------------------------------------
+#if RENDER == R_R4
+#include "../RayLinkFsr/Console.h"
+#endif
+
 void xrRender_initconsole()
 {
+#if RENDER == R_R4
+    RegisterTemporalCommands();
+#endif
 	CMD3(CCC_Preset, "_preset", &ps_Preset, qpreset_token);
 
 	CMD4(CCC_Integer, "rs_skeleton_update", &psSkeletonUpdate, 2, 128);

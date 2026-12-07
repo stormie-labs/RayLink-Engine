@@ -16,6 +16,9 @@
 #endif
 
 #include "SkeletonX.h"
+#ifdef RAYLINK_DX12
+#include "../RayLinkFsr/SceneSkin.h"
+#endif
 #include "SkeletonCustom.h"
 #include "../../xrEngine/fmesh.h"
 #include "../../xrCPU_Pipe/xrCPU_Pipe.h"
@@ -60,6 +63,11 @@ void CSkeletonX::_Render(ref_geom& hGeom, u32 vCount, u32 iOffset, u32 pCount)
 {
 	xrCriticalSectionGuard guard(&Parent->UCalc_Mutex);
 	PROF_EVENT("CSkeletonX::_Render");
+#ifdef RAYLINK_DX12
+    if (RenderMode != RM_SKINNING_SOFT)
+        RayLinkFsr::RecordSkin(Parent, hGeom, RenderMode == RM_SINGLE ? 1 : RenderMode - RM_SKINNING_1B + 1,
+            iOffset, pCount * 3);
+#endif
 	Fmatrix p_WV, p_WVP;
 
 #ifdef USE_DX11 //

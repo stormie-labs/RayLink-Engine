@@ -4,6 +4,7 @@
 #pragma once
 
 class CALifeSimulator;
+class CSE_ALifeOnlineOfflineGroup;
 class CSE_ALifeDynamicObject;
 
 namespace coop
@@ -15,6 +16,16 @@ CALifeSimulator& alife_rw();
 // connected player's character. Replaces "distance to the actor" in online/offline switching
 // so the world lives around each player (R-4.2).
 float observer_distance(const Fvector& pos);
+
+// Entry and map ownership must agree on which player can see a dispersed squad.
+float switch_distance(CSE_ALifeDynamicObject* e);
+
+namespace squad
+{
+// A squad received over the wire can still contain ids without local objects.
+// Only a bound squad can run the stock switches that dereference every member.
+bool bound(const CSE_ALifeOnlineOfflineGroup& g);
+}
 
 enum class SwitchVote : s8
 {

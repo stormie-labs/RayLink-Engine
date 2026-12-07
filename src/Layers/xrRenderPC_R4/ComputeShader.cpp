@@ -57,6 +57,7 @@ ComputeShader& ComputeShader::set_c(shared_str name, float x, float y, float z, 
 void ComputeShader::Dispatch(u32 dimx, u32 dimy, u32 dimz)
 {
 	u32 count = m_ctable->m_CBTable.size();
+#ifndef RAYLINK_DX12 // coop: DX12 takes its snapshot after the handlers
 
 	for (u32 i = 0; i < count; ++i)
 	{
@@ -70,6 +71,7 @@ void ComputeShader::Dispatch(u32 dimx, u32 dimy, u32 dimz)
 		tempBuffer[i] = m_ctable->m_CBTable[i].second->GetBuffer();
 	}
 
+#endif
 	// process constant-loaders
 	R_constant_table::c_table::iterator it = m_ctable->table.begin();
 	R_constant_table::c_table::iterator end = m_ctable->table.end();
@@ -79,7 +81,11 @@ void ComputeShader::Dispatch(u32 dimx, u32 dimy, u32 dimz)
 		if (Cs->handler) Cs->handler->setup(Cs);
 	}
 
-	HW.pContext->CSSetConstantBuffers(0, count, tempBuffer);
+#ifdef RAYLINK_DX12
+    dx12::BindCompute(HW.pContext, m_ctable->m_CBTable); // coop: direct dispatch bypasses the render cache
+#else
+    HW.pContext->CSSetConstantBuffers(0, count, tempBuffer);
+#endif
 
 	if (!m_Textures.empty())
 		HW.pContext->CSSetShaderResources(0, m_Textures.size(), &m_Textures[0]);

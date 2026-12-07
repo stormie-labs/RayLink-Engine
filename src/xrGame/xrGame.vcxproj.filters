@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup>
     <Filter Include="coop">
@@ -11631,5 +11631,10 @@
     <CustomBuild Include="graph_abstract.h">
       <Filter>AI\ALife\simulator_base\registries\graph_registry</Filter>
     </CustomBuild>
+  </ItemGroup>
+  <ItemGroup>
+    <ClCompile Include="coop\coop_voice.cpp" />
+    <ClCompile Include="coop\coop_voice_lua.cpp" />
+    <ClInclude Include="coop\coop_voice.h" />
   </ItemGroup>
 </Project>

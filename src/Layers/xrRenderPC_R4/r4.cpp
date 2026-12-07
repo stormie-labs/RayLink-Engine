@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include "../RayLinkFsr/Scene.h"
 #include "r4.h"
 #include "../xrRender/fbasicvisual.h"
 #include "../../xrEngine/xr_object.h"
@@ -125,8 +126,8 @@ static class cl_pos_decompress_params : public R_constant_setup
 		float VertTan = -1.0f * tanf(deg2rad(Device.fFOV / 2.0f));
 		float HorzTan = - VertTan / Device.fASPECT;
 
-		RCache.set_c(C, HorzTan, VertTan, (2.0f * HorzTan) / (float)Device.dwWidth,
-		             (2.0f * VertTan) / (float)Device.dwHeight);
+		RCache.set_c(C, HorzTan, VertTan, (2.0f * HorzTan) / (float)RayLinkFsr::SceneWidth(),
+		             (2.0f * VertTan) / (float)RayLinkFsr::SceneHeight());
 	}
 } binder_pos_decompress_params;
 
@@ -134,8 +135,8 @@ static class cl_pos_decompress_params2 : public R_constant_setup
 {
 	virtual void setup(R_constant* C)
 	{
-		RCache.set_c(C, (float)Device.dwWidth, (float)Device.dwHeight, 1.0f / (float)Device.dwWidth,
-		             1.0f / (float)Device.dwHeight);
+		RCache.set_c(C, (float)RayLinkFsr::SceneWidth(), (float)RayLinkFsr::SceneHeight(), 1.0f / (float)RayLinkFsr::SceneWidth(),
+		             1.0f / (float)RayLinkFsr::SceneHeight());
 	}
 } binder_pos_decompress_params2;
 
@@ -539,6 +540,9 @@ void CRender::create()
 
 	m_bMakeAsyncSS = false;
 
+#ifdef RAYLINK_DX12
+	RayLinkFsr::Allocate();
+#endif
 	Target = xr_new<CRenderTarget>(); // Main target
 
 	Models = xr_new<CModelPool>();
@@ -550,7 +554,10 @@ void CRender::create()
 	GMBase.initialize();
 	FluidManager.Initialize(70, 70, 70);
 	//	FluidManager.Initialize( 100, 100, 100 );
-	FluidManager.SetScreenSize(Device.dwWidth, Device.dwHeight);
+	FluidManager.SetScreenSize(RayLinkFsr::SceneWidth(), RayLinkFsr::SceneHeight());
+#ifdef RAYLINK_DX12
+	RayLinkFsr::FinishAllocation();
+#endif
 
 	Device.ModelDefferClear = xr_make_delegate(Models, &CModelPool::DeleteQueuedDeffer);
 }
@@ -588,6 +595,9 @@ void CRender::reset_end()
 {
 	HWOCC.occq_create(occq_size);
 
+#ifdef RAYLINK_DX12
+	RayLinkFsr::Allocate();
+#endif
 	Target = xr_new<CRenderTarget>();
 
 	//AVO: let's reload details while changed details options on vid_restart
@@ -599,7 +609,10 @@ void CRender::reset_end()
 	}
 	//-AVO
 
-	FluidManager.SetScreenSize(Device.dwWidth, Device.dwHeight);
+	FluidManager.SetScreenSize(RayLinkFsr::SceneWidth(), RayLinkFsr::SceneHeight());
+#ifdef RAYLINK_DX12
+	RayLinkFsr::FinishAllocation();
+#endif
 
 	// Set this flag true to skip the first render frame,
 	// that some data is not ready in the first frame (for example device camera position)

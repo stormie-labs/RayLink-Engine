@@ -188,6 +188,8 @@ inline bool scope_row(Msg type, Scope& out)
 	case Msg::OnlineSetComplete:
 	// Cars (docs/VEHICLES.md): a car and the bodies in it are objects of the sender's level; its authority seats, drives and tells
 	// the players of that level. Not every level's, not kept by the world server (reaches_every_level, kept_from_every_level)
+	case Msg::VoiceFrame:
+	case Msg::VoiceAudio:
 	case Msg::VehicleReq:
 	case Msg::VehicleSeat:
 	case Msg::VehicleInput:

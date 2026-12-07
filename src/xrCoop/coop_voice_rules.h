@@ -1,0 +1,303 @@
+// Proximity voice wire, capture gate, codec and bounded playback. Pure C++17, shared with native tests.
+#pragma once
+#include "coop_ids.h"
+#include "coop_protocol.h"
+#include "coop_wire.h"
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <deque>
+#include <map>
+#include <set>
+
+namespace coop
+{
+namespace voice
+{
+constexpr uint32_t kRate = 16000;
+constexpr size_t kSamples = 320; // 20 ms, mono
+constexpr size_t kMaxQueuedSamples = kSamples * 8;
+constexpr uint64_t kSpeakingHoldMs = 300;
+constexpr uint64_t kStreamIdleMs = 1500;
+constexpr float kRadius = 28.f;
+using Pcm = std::array<int16_t, kSamples>;
+using Encoded = std::array<uint8_t, kSamples>;
+
+inline uint8_t encode_mulaw(int16_t sample)
+{
+	int value = sample;
+	const int sign = value < 0 ? 0x80 : 0;
+	if (value < 0)
+	{
+		value = -value;
+	}
+	value = std::min(value, 32635) + 0x84;
+	int exponent = 7;
+	for (int mask = 0x4000; exponent > 0 && !(value & mask); mask >>= 1)
+	{
+		--exponent;
+	}
+	return uint8_t(~(sign | (exponent << 4) | ((value >> (exponent + 3)) & 0x0f)));
+}
+inline int16_t decode_mulaw(uint8_t byte)
+{
+	byte = uint8_t(~byte);
+	int value = (((int(byte) & 0x0f) << 3) + 0x84) << ((int(byte) & 0x70) >> 4);
+	value -= 0x84;
+	return int16_t((byte & 0x80) ? -value : value);
+}
+struct Frame
+{
+	uint32_t map = 0, sequence = 0;
+	Encoded audio{};
+	void write(Writer& w) const
+	{
+		w.u32(map);
+		w.u32(sequence);
+		w.bytes(audio.data(), audio.size());
+	}
+	bool read(Reader& r)
+	{
+		map = r.u32();
+		sequence = r.u32();
+		return r.bytes(audio.data(), audio.size()) && r.ok() && r.remaining() == 0;
+	}
+};
+struct Audio
+{
+	uint16_t speaker = kNoId;
+	float pos[3]{};
+	Frame frame;
+	void write(Writer& w) const
+	{
+		w.u16(speaker);
+		w.vec3(pos);
+		frame.write(w);
+	}
+	bool read(Reader& r)
+	{
+		speaker = r.u16();
+		r.vec3(pos);
+		return frame.read(r) && speaker != kNoId && std::isfinite(pos[0]) && std::isfinite(pos[1]) &&
+			   std::isfinite(pos[2]);
+	}
+};
+inline float distance_squared(const float* a, const float* b)
+{
+	const float x = a[0] - b[0], y = a[1] - b[1], z = a[2] - b[2];
+	return x * x + y * y + z * z;
+}
+inline bool nearby(const float* a, const float* b)
+{
+	const float d = distance_squared(a, b);
+	return std::isfinite(d) && d < kRadius * kRadius;
+}
+inline float gain_at(const float* source, const float* listener, int volume)
+{
+	if (!nearby(source, listener))
+	{
+		return 0.f;
+	}
+	return float(std::clamp(volume, 0, 100)) / 100.f * (1.f - std::sqrt(distance_squared(source, listener)) / kRadius);
+}
+inline bool capture_allowed(bool enabled, bool muted, bool live, bool player, bool focused, bool vad, bool key)
+{
+	return enabled && !muted && live && player && focused && (vad || key);
+}
+
+class Vad
+{
+  public:
+	bool accepts(const Pcm& samples, uint64_t now, int threshold)
+	{
+		uint64_t energy = 0;
+		for (int16_t sample : samples)
+		{
+			energy += uint64_t(sample < 0 ? -int(sample) : int(sample));
+		}
+		const uint64_t level = energy / kSamples;
+		const uint64_t start = uint64_t(std::clamp(threshold, 1, 10000));
+		const uint64_t stop = std::max(uint64_t(1), start * 6 / 10);
+		if (m_blocked)
+		{
+			if (level >= stop)
+			{
+				return false;
+			}
+			m_blocked = false;
+		}
+		if (m_active && now >= m_until)
+		{
+			m_active = false;
+		}
+		if (level >= (m_active ? stop : start))
+		{
+			if (!m_active)
+			{
+				m_started = now;
+			}
+			m_active = true;
+			m_until = now + 300;
+		}
+		if (m_active && now - m_started >= 30000)
+		{
+			m_active = false;
+			m_blocked = true;
+		}
+		return m_active;
+	}
+	void reset()
+	{
+		m_active = false;
+		m_blocked = false;
+		m_started = m_until = 0;
+	}
+
+  private:
+	bool m_active = false, m_blocked = false;
+	uint64_t m_started = 0, m_until = 0;
+};
+
+// Identity and locality are established before enqueue. Time and capacity bound both audio and the speaking list.
+class Mixer
+{
+	struct Stream
+	{
+		uint16_t local = kNoId;
+		uint32_t sequence = 0;
+		uint64_t received = 0;
+		std::deque<int16_t> pcm;
+	};
+
+  public:
+	bool enqueue(const Audio& a, uint16_t local, uint32_t map, uint64_t now, float gain, bool self, bool loopback)
+	{
+		if (a.frame.map != map || local == kNoId || (self && !loopback) || muted(local) || !std::isfinite(gain) ||
+			gain <= 0.f)
+		{
+			return false;
+		}
+		auto it = m_streams.find(a.speaker);
+		if (it != m_streams.end() && now - it->second.received <= kStreamIdleMs &&
+			(a.frame.sequence == it->second.sequence ||
+			 uint32_t(a.frame.sequence - it->second.sequence) >= 0x80000000u))
+		{
+			return false;
+		}
+		if (it == m_streams.end() && m_streams.size() >= kMaxPeerSlots)
+		{
+			return false;
+		}
+		Stream& s = m_streams[a.speaker];
+		s.local = local;
+		s.sequence = a.frame.sequence;
+		s.received = now;
+		for (uint8_t byte : a.frame.audio)
+		{
+			s.pcm.push_back(int16_t(std::clamp(float(decode_mulaw(byte)) * gain, -32768.f, 32767.f)));
+		}
+		while (s.pcm.size() > kMaxQueuedSamples)
+		{
+			s.pcm.pop_front();
+		}
+		return true;
+	}
+	bool mix(Pcm& out, uint64_t now)
+	{
+		expire(now);
+		std::array<int32_t, kSamples> sum{};
+		bool any = false;
+		for (auto& entry : m_streams)
+		{
+			auto& q = entry.second.pcm;
+			for (size_t i = 0; i < kSamples && !q.empty(); ++i)
+			{
+				sum[i] += q.front();
+				q.pop_front();
+				any = true;
+			}
+		}
+		for (size_t i = 0; i < kSamples; ++i)
+		{
+			out[i] = int16_t(std::clamp(sum[i], -32768, 32767));
+		}
+		return any;
+	}
+	bool speaking(uint16_t local, uint64_t now) const
+	{
+		if (muted(local))
+		{
+			return false;
+		}
+		for (const auto& entry : m_streams)
+		{
+			if (entry.second.local == local && now >= entry.second.received &&
+				now - entry.second.received < kSpeakingHoldMs)
+			{
+				return true;
+			}
+		}
+		return false;
+	}
+	template <class F> void for_each_speaking(uint64_t now, F fn) const
+	{
+		for (const auto& entry : m_streams)
+		{
+			if (!muted(entry.second.local) && now >= entry.second.received &&
+				now - entry.second.received < kSpeakingHoldMs)
+			{
+				fn(entry.second.local);
+			}
+		}
+	}
+	void expire(uint64_t now)
+	{
+		for (auto it = m_streams.begin(); it != m_streams.end();)
+		{
+			if (now < it->second.received || now - it->second.received > kStreamIdleMs)
+			{
+				it = m_streams.erase(it);
+			}
+			else
+			{
+				++it;
+			}
+		}
+	}
+	void mute(uint16_t local, bool on)
+	{
+		if (on)
+		{
+			m_muted.insert(local);
+		}
+		else
+		{
+			m_muted.erase(local);
+		}
+		for (auto it = m_streams.begin(); it != m_streams.end();)
+		{
+			if (it->second.local == local)
+			{
+				it = m_streams.erase(it);
+			}
+			else
+			{
+				++it;
+			}
+		}
+	}
+	bool muted(uint16_t local) const { return m_muted.count(local) != 0; }
+	void clear_audio() { m_streams.clear(); }
+	void reset()
+	{
+		m_streams.clear();
+		m_muted.clear();
+	}
+
+  private:
+	std::map<uint16_t, Stream> m_streams;
+	std::set<uint16_t> m_muted;
+};
+} // namespace voice
+} // namespace coop

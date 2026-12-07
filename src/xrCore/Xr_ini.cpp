@@ -245,70 +245,6 @@ CInifile::CInifile(IReader* F, LPCSTR path
 	LiveAdd();
 }
 
-CInifile::CInifile(LPCSTR szFileName,
-                   BOOL ReadOnly,
-                   BOOL bLoad,
-                   BOOL SaveAtEnd,
-                   u32 sect_count
-#ifndef _EDITOR
-                   , allow_include_func_t allow_include_func
-#endif
-)
-
-{
-	PROF_EVENT("CInifile::CInifile FileName");
-	if (szFileName && strstr(szFileName, "system"))
-		Msg("-----loading %s", szFileName);
-
-	m_file_name[0] = 0;
-	m_flags.zero();
-	if (szFileName)
-		xr_strcpy(m_file_name, sizeof(m_file_name), szFileName);
-
-	m_flags.set(eSaveAtEnd, SaveAtEnd);
-	m_flags.set(eReadOnly, ReadOnly);
-
-	if (bLoad)
-	{
-		// Find in cache and use it, skip initiating IReader
-		if (dltx_use_cache && IsValidFileNameForCache())
-		{
-			xr_string FileName(m_file_name);
-			toLowerCase(FileName);
-
-			xrCriticalSectionGuard g(CacheCS);
-			auto CachedDataIt = CachedData.find(FileName);
-			if (CachedDataIt != CachedData.end())
-			{
-				if (print_dltx_warnings)
-					Msg("[DLTX] [%s] Found data in cache", m_file_name);
-				// the cache's own root, shared (see m_shared): no copy
-				m_shared = CachedDataIt->second;
-				m_view.store(m_shared.get(), std::memory_order_release);
-				LiveAdd();
-				return;
-			}
-		}
-
-		string_path path, folder;
-		_splitpath(m_file_name, path, folder, 0, 0);
-		xr_strcat(path, sizeof(path), folder);
-		IReader* R = FS.r_open(szFileName);
-		if (R)
-		{
-			if (sect_count)
-				DATA.reserve(sect_count);
-			Load(R, path
-#ifndef _EDITOR
-			     , allow_include_func
-#endif
-			);
-			FS.r_close(R);
-		}
-	}
-	LiveAdd();
-}
-
 CInifile::~CInifile()
 {
 	LiveRemove();
@@ -1639,25 +1575,6 @@ void CInifile::save_as(IWriter& writer, bool bcheck) const
 	}
 }
 
-bool CInifile::save_as(LPCSTR new_fname)
-{
-	// save if needed
-	if (new_fname && new_fname[0])
-		xr_strcpy(m_file_name, sizeof(m_file_name), new_fname);
-
-	R_ASSERT(m_file_name&&m_file_name[0]);
-	IWriter* F = FS.w_open_ex(m_file_name);
-	if (!F)
-		return (false);
-
-	xr_string FileName(m_file_name);
-	toLowerCase(FileName);
-	InvalidateCache(FileName.c_str());
-	save_as(*F);
-	FS.w_close(F);
-	return (true);
-}
-
 BOOL CInifile::section_exist(LPCSTR S) const
 {
 	const Root& root = data();
@@ -1910,16 +1827,12 @@ int CInifile::r_token(LPCSTR S, LPCSTR L, const xr_token* token_list) const
 
 BOOL CInifile::r_line(LPCSTR S, int L, const char** N, const char** V) const
 {
-	Sect& SS = r_section(S);
-	if (L >= (int)SS.Data.size() || L < 0) return FALSE;
-	for (SectCIt I = SS.Data.begin(); I != SS.Data.end(); I++)
-		if (!(L--))
-		{
-			*N = *I->first;
-			*V = *I->second;
-			return TRUE;
-		}
-	return FALSE;
+	const Items& items = r_section(S).Data;
+	if (L < 0 || static_cast<size_t>(L) >= items.size()) return FALSE;
+	const Item& item = items[L];
+	*N = *item.first;
+	*V = *item.second;
+	return TRUE;
 }
 
 BOOL CInifile::r_line(const shared_str& S, int L, const char** N, const char** V) const

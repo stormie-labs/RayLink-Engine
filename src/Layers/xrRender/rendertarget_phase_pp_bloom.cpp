@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include "../RayLinkFsr/Scene.h"
 
 extern Fvector4 ps_pp_bloom_thresh;
 extern Fvector4 ps_pp_bloom_weight;
@@ -12,8 +13,8 @@ void CRenderTarget::phase_pp_bloom()
 	u32 C = color_rgba(0, 0, 0, 255);
 
 	//Full resolution
-	float w = float(Device.dwWidth);
-	float h = float(Device.dwHeight);	
+	float w = float(RayLinkFsr::SceneWidth());
+	float h = float(RayLinkFsr::SceneHeight());
 
 	Fvector2 p0, p1;
 #if defined(USE_DX10) || defined(USE_DX11)	

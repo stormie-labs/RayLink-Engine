@@ -1,6 +1,7 @@
 // Anomaly Coop — presence of other players. See coop_presence.h.
 #include "stdafx.h"
 #include "coop_presence.h"
+#include "coop_voice.h"
 #include "coop_survival.h"
 #include "coop_manager.h"
 #include "xrCoop/coop_mode.h"
@@ -948,6 +949,7 @@ void init() { items::set_weapon_fired_handler(&on_weapon_shot); }
 void install_server(Session& s)
 {
 	s.on(Msg::PlayerShot, &on_shot_msg);
+	voice::install_server(s);
 	sound::install_server(s); // NPC sounds and avatar steps ride on presence (no own line in coop_sync)
 	lamps::install_server(s);
 }
@@ -955,12 +957,14 @@ void install_server(Session& s)
 void install_client(Endpoint& e)
 {
 	e.on(Msg::PlayerShot, &on_shot_msg);
+	voice::install_client(e);
 	sound::install_client(e);
 	lamps::install_client(e);
 }
 
 void register_console()
 {
+	voice::register_console();
 	CMD4(CCC_Integer, "coop_nametags", &g_nametags, 0, 1);
 	CMD4(CCC_Integer, "coop_nametags_dist", &g_nametags_dist, 0, 1);
 	sound::register_console();
@@ -985,6 +989,7 @@ void reset()
 	g_tag_params_loaded = false; // the tag_* lines too
 	xr_delete(g_tag_icons);
 	xr_delete(g_cache);
+	voice::reset();
 	sound::reset();
 	lamps::reset();
 }
@@ -992,6 +997,7 @@ void reset()
 void frame()
 {
 	PROF_EVENT("coop/coop_presence/frame");
+	voice::frame();
 	sound::frame();
 	if (!world_up() || !live()) // world gate: no tags while the level is built or torn down
 	{
@@ -1029,6 +1035,7 @@ void print_status()
 	else
 		::Msg("[coop]   presence: npc weapon sounds in %llu, flinches %llu, helicopter events %llu", g_stat.npc_sounds_in,
 		    g_stat.flinches_in, g_stat.heli_events_in);
+	voice::print_status();
 	sound::print_status();
 	lamps::print_status();
 }

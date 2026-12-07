@@ -349,6 +349,7 @@ public:
 	void Clear();
 	void End();
 	void FrameMove();
+	u32 RenderedFrame() const;
 
 	void overdrawBegin();
 	void overdrawEnd();

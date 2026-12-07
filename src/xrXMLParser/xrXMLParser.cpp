@@ -18,6 +18,9 @@ XRXMLPARSER_API CXml::~CXml()
 
 void CXml::ClearInternal()
 {
+	m_canReuseParse = false;
+	m_root = nullptr;
+	m_pLocalRoot = nullptr;
 	m_Doc.Clear();
 }
 
@@ -131,6 +134,8 @@ void CXml::Load(LPCSTR path, LPCSTR xml_filename)
 	W.w_stringZ("");
 	FS.r_close(F);
 
+	// Parse appends to existing children. Only a fresh document represents these bytes alone.
+	m_canReuseParse = !m_Doc.FirstChild();
 	m_Doc.Parse(&m_Doc, (LPCSTR)W.pointer());
 	if (m_Doc.Error())
 	{
@@ -141,10 +146,15 @@ void CXml::Load(LPCSTR path, LPCSTR xml_filename)
 
 	m_root = m_Doc.FirstChildElement();
 	XMLLuaCallback(*this, (LPCSTR)W.pointer());
+	// A nested load on this object also disables reuse for the outer callback.
+	m_canReuseParse = false;
 }
 
-void CXml::LoadFromString(LPCSTR xml_string)
+void CXml::LoadFromString(LPCSTR xml_string, LPCSTR parsed_source)
 {
+	if (m_canReuseParse && parsed_source && xml_string && xr_strcmp(parsed_source, xml_string) == 0)
+		return;
+
 	ClearInternal();
 	m_Doc.Parse(&m_Doc, xml_string);
 	if (m_Doc.Error())

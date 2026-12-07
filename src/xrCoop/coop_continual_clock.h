@@ -15,4 +15,17 @@ inline uint32_t continual_ms(uint32_t timer, uint32_t inactive_total, uint32_t i
 {
 	return (active ? timer : inactive_start) - inactive_total;
 }
+
+// The main thread counts completed main passes. UI workers read only the snapshot
+// taken with continual_ms before dispatch. They finish before the next tick.
+class RenderedFrames
+{
+	uint32_t total_ = 0;
+	uint32_t snapshot_ = 0;
+
+public:
+	void completed() { ++total_; }
+	void begin_tick() { snapshot_ = total_; }
+	uint32_t read() const { return snapshot_; }
+};
 } // namespace coop

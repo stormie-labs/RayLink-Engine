@@ -1,6 +1,8 @@
 #include "stdafx.h"
 #include "pch_script.h"
 #include "coop_script.h"
+#include "coop_inventory_query.h"
+#include "coop_voice.h"
 
 #include "coop_manager.h"
 #include "coop_net.h"
@@ -886,7 +888,8 @@ int l_owners_known(lua_State* L)
 }
 
 // Ids on the wire are in host numbering; only the pair (0, my proxy) differs on a client.
-int l_to_host_id(lua_State* L)
+template <typename Translate>
+int translate_id(lua_State* L, Translate translate)
 {
 	lua_Number v = 0;
 	if (!arg_id(L, 1, v) || v > 0xffff)
@@ -894,21 +897,13 @@ int l_to_host_id(lua_State* L)
 		lua_pushnil(L);
 		return 1;
 	}
-	lua_pushnumber(L, lua_Number(net::client() ? join::to_host(u16(v)) : u16(v)));
+	const u16 id = u16(v);
+	lua_pushnumber(L, lua_Number(net::client() ? translate(id) : id));
 	return 1;
 }
 
-int l_to_local_id(lua_State* L)
-{
-	lua_Number v = 0;
-	if (!arg_id(L, 1, v) || v > 0xffff)
-	{
-		lua_pushnil(L);
-		return 1;
-	}
-	lua_pushnumber(L, lua_Number(net::client() ? join::to_local(u16(v)) : u16(v)));
-	return 1;
-}
+int l_to_host_id(lua_State* L) { return translate_id(L, join::to_host); }
+int l_to_local_id(lua_State* L) { return translate_id(L, join::to_local); }
 
 int send_fail(lua_State* L, const char* why, PeerId recent_departure = kHostPeer, const char* event = nullptr)
 {
@@ -1120,9 +1115,8 @@ int l_stash_get(lua_State* L)
 	return 1;
 }
 
-// coop.world_epoch() -> number, or nil outside a session. Build 56: the number of the world this machine is in (a client:
-// the one its session told the host; the world server: the one it runs). A load that continues a world keeps what a script
-// stashed for it under this number (coop_mods_pdata), and the script reads it back only in that world.
+// coop.world_epoch() -> the session's world number, or nil outside a session. A load that continues it keeps the stash
+// for that number; coop_mods_pdata reads it back only in that world.
 int l_world_epoch(lua_State* L)
 {
 	if (!mgr().active())
@@ -1135,9 +1129,8 @@ int l_world_epoch(lua_State* L)
 	return 1;
 }
 
-// coop.condition_carried() -> bool. Build 56: true on a client whose condition in this world (wounds, alcohol, boosters
-// with their seconds ...) is the one this process held through the load (players::condition_carry_take). The scripts'
-// own booster list is then not applied on top (coop_core_player): the engine's is the exact one.
+// coop.condition_carried() -> whether the engine kept the client's wounds, alcohol and timed boosters through this load.
+// Scripts must not reapply their booster list over the carried condition (players::condition_carry_take).
 int l_condition_carried(lua_State* L)
 {
 	lua_pushboolean(L, mgr().active() && players::condition_carried() ? 1 : 0);
@@ -2046,6 +2039,8 @@ void register_raw(lua_State* L)
 		{"event_tick", &l_event_tick}, // weapon riders bound to the instance (scripts\coop_mods_item_state)
 		{"released_after", &l_released_after},
 		{"release_serial", &l_release_serial},
+		{"inventory_item_names", &inventory_query::lua_item_names},
+		{"current_entity_name", &inventory_query::lua_current_name},
 		{"session_info", &l_session_info},
 		{"prepare_session", &l_prepare_session},
 		{"host", &l_host},
@@ -2094,6 +2089,7 @@ void register_raw(lua_State* L)
 	register_layers_lua(L); // the layers' own tables: the server's srv.* (srv/coop_srv_script.cpp)
 	debug::register_lua(L); // coop.debug.* (coop_debug.h)
 	objects::register_lua(L); // coop.loop_path, coop.loop_path_rule (coop_objects.h)
+	voice::register_lua(L);
 	vehicles::register_lua(L); // coop.vehicle.status / exit (coop_vehicles.h)
 	progress::register_lua(L); // coop.progress.* (coop_progress.h)
 	items::register_lua(L); // coop.items.set_initial(id, t) (coop_initial_state.h)

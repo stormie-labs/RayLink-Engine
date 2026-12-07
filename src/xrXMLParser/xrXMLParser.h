@@ -31,7 +31,7 @@ public:
 	void ClearInternal();
 
 	void Load(LPCSTR path_alias, LPCSTR path, LPCSTR xml_filename);
-	void LoadFromString(LPCSTR xml_string);
+	void LoadFromString(LPCSTR xml_string, LPCSTR parsed_source = nullptr);
 
 	//чтение элементов
 	LPCSTR Read(LPCSTR path, int index, LPCSTR default_str_val);
@@ -102,6 +102,7 @@ private:
 
 	typedef TiXmlElement XML_ELEM;
 	TiXmlDocument m_Doc;
+	bool m_canReuseParse = false;
 };
 
 #endif //xrXMLParserH

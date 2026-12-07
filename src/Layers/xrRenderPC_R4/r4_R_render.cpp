@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include "../RayLinkFsr/Scene.h"
 #include "../../xrEngine/igame_persistent.h"
 #include "../xrRender/FBasicVisual.h"
 #include "../../xrEngine/customhud.h"
@@ -33,15 +34,15 @@ void CRender::render_menu()
 	}
 
 	// Actual Display
-	Target->u_setrt(Device.dwWidth, Device.dwHeight, HW.pBaseRT,NULL,NULL, HW.pBaseZB);
+	Target->u_setrt(RayLinkFsr::SceneWidth(), RayLinkFsr::SceneHeight(), HW.pBaseRT,NULL,NULL, HW.pBaseZB);
 	RCache.set_Shader(Target->s_menu);
 	RCache.set_Geometry(Target->g_menu);
 
 	Fvector2 p0, p1;
 	u32 Offset;
 	auto C = color_rgba(255, 255, 255, 255);
-	float _w = float(Device.dwWidth);
-	float _h = float(Device.dwHeight);
+	float _w = float(RayLinkFsr::SceneWidth());
+	float _h = float(RayLinkFsr::SceneHeight());
 	float d_Z = EPS_S;
 	float d_W = 1.f;
 	p0.set(.5f / _w, .5f / _h);
@@ -72,7 +73,13 @@ void CRender::Render()
 	bool _menu_pp = g_pGamePersistent ? g_pGamePersistent->OnRenderPPUI_query() : false;
 	if (_menu_pp)
 	{
+#ifdef RAYLINK_DX12
+		RayLinkFsr::BeginScene(false);
+#endif
 		render_menu();
+#ifdef RAYLINK_DX12
+		RayLinkFsr::EndScene(false);
+#endif
 		return;
 	};
 
@@ -82,7 +89,7 @@ void CRender::Render()
 	if (!(g_pGameLevel && g_hud)
 		|| bMenu)
 	{
-		Target->u_setrt(Device.dwWidth, Device.dwHeight, HW.pBaseRT,NULL,NULL, HW.pBaseZB);
+		Target->u_setrt(RayLinkFsr::SceneWidth(), RayLinkFsr::SceneHeight(), HW.pBaseRT,NULL,NULL, HW.pBaseZB);
 		return;
 	}
 
@@ -99,6 +106,10 @@ void CRender::Render()
 		dxRenderDeviceRender::Instance().Resources->EvictStalledTextures();
 
 	//.	VERIFY					(g_pGameLevel && g_pGameLevel->pHUD);
+
+#ifdef RAYLINK_DX12
+	RayLinkFsr::BeginScene(true);
+#endif
 
 	// Configure
 	RImplementation.o.distortion = FALSE; // disable distorion
@@ -136,7 +147,7 @@ void CRender::Render()
 
     if (RImplementation.o.ssfx_motionvectors)
     {
-        Target->u_setrt(Device.dwWidth, Device.dwHeight, 0, 0, Target->rt_ssfx_motion_vectors->pRT, 0);
+        Target->u_setrt(RayLinkFsr::SceneWidth(), RayLinkFsr::SceneHeight(), 0, 0, Target->rt_ssfx_motion_vectors->pRT, 0);
 
         FLOAT ColorRGBA[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
         HW.pContext->ClearRenderTargetView(Target->rt_ssfx_motion_vectors->pRT, ColorRGBA);
@@ -152,7 +163,7 @@ void CRender::Render()
 
 	if (ps_r2_ls_flags.test(R2FLAG_TERRAIN_PREPASS))
 	{
-		Target->u_setrt(Device.dwWidth, Device.dwHeight, NULL, NULL, NULL, !RImplementation.o.dx10_msaa ? HW.pBaseZB : Target->rt_MSAADepth->pZRT);
+		Target->u_setrt(RayLinkFsr::SceneWidth(), RayLinkFsr::SceneHeight(), NULL, NULL, NULL, !RImplementation.o.dx10_msaa ? HW.pBaseZB : Target->rt_MSAADepth->pZRT);
 	}
 
 	//******* Main render :: PART-0	-- first
@@ -171,6 +182,7 @@ void CRender::Render()
 		ID3D11Resource* zbuffer_res;
 		HW.pBaseZB->GetResource(&zbuffer_res);
 		HW.pContext->CopyResource(RImplementation.Target->rt_tempzb->pSurface, zbuffer_res);
+		zbuffer_res->Release();
 	}
 
 	if (RImplementation.o.dx10_msaa)
@@ -338,6 +350,9 @@ void CRender::Render()
 	{
 		PIX_EVENT_C(DEFER_LIGHT_COMBINE, dx10_marker_lights);
 		Target->phase_combine();
+#ifdef RAYLINK_DX12
+		RayLinkFsr::EndScene(true);
+#endif
 	}
 
 	if (Details)
@@ -405,8 +420,13 @@ void CRender::RenderToTarget(RRT target)
 		break;
 	}
 
+#ifdef RAYLINK_DX12
+	ID3D11Resource* pBuffer = nullptr;
+	HW.pBaseRT->GetResource(&pBuffer);
+#else
 	ID3DTexture2D* pBuffer = nullptr;
 	HW.m_pSwapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), (LPVOID*)&pBuffer);
+#endif
 	HW.pContext->CopyResource((*RT)->pSurface, pBuffer);
 	pBuffer->Release();
 }

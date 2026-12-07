@@ -1,5 +1,7 @@
 #include "stdafx.h"
 #include "coop_entities.h"
+#include "coop_spawn_commit.h"
+#include "coop_alife.h"
 #include "coop_entities_impl.h"
 #include "coop_roster.h"
 #include "coop_manager.h"
@@ -45,6 +47,7 @@ xr_vector<RosterAsk> g_rc_asked; // host: rosters to send, after the frame's eve
 u8 g_rc_bucket = 0; // host: the next digest
 u64 g_rc_last_step = 0, g_rc_last_roster = 0;
 reconcile::Watch g_rc_watch; // client
+reconcile::Watch g_rc_body_watch; // client: confirming a local body never throttles a complete world repair
 reconcile::Queue g_rc_repairs; // client: asked for at the rate of StateDumpRequest
 limits::Pacer g_rc_pacer;
 mirror_repair::Book g_mirror_probes;
@@ -225,12 +228,21 @@ reconcile::Row mapless_row(CSE_ALifeDynamicObject* e, const reconcile::Row& here
 	return r;
 }
 
+struct MirrorBodyGap
+{
+	u16 id;
+	bool pending;
+};
+
 // The rows of one bucket; `mapless` (when given) gets the same rows as a copy that leads a map of its own compares them (mapless_row).
-void collect_rows(u8 bucket, std::vector<reconcile::Row>& rows, std::vector<reconcile::Row>* mapless = nullptr)
+void collect_rows(u8 bucket, std::vector<reconcile::Row>& rows, std::vector<reconcile::Row>* mapless = nullptr,
+                  std::vector<MirrorBodyGap>* body_gaps = nullptr)
 {
 	rows.clear();
 	if (mapless)
 		mapless->clear();
+	if (body_gaps)
+		body_gaps->clear();
 	for (u32 id = bucket; id < kNoId; id += xfer::kBuckets)
 	{
 		CSE_ALifeDynamicObject* e = ai().alife().objects().object(join::to_local(u16(id)), true);
@@ -240,6 +252,29 @@ void collect_rows(u8 bucket, std::vector<reconcile::Row>& rows, std::vector<reco
 		rows.push_back(r);
 		if (mapless)
 			mapless->push_back(mapless_row(e, r));
+		if (body_gaps && r.parent == kNoId && spawn_commit::mirror_body_missing(e) &&
+		    !writing::writes(e->ID) && !requests::client_lease_waiting(e->ID))
+		{
+			body_gaps->push_back({r.id, spawn_commit::mirror_spawn_pending(e)});
+		}
+	}
+}
+
+// The shared paced queue merges these confirmations with stronger repairs of the same ID.
+void queue_body_confirmations(const std::vector<MirrorBodyGap>& gaps, const std::vector<reconcile::Action>* repairs = nullptr)
+{
+	const u64 now = mgr().now_ms();
+	for (const auto& gap : gaps)
+	{
+		if (gap.pending)
+			continue;
+		if (repairs && std::any_of(repairs->begin(), repairs->end(), [&gap](const reconcile::Action& repair) {
+			return repair.id == gap.id && (repair.what & (reconcile::Spawn | reconcile::Replace | reconcile::Gone |
+			    reconcile::Switch | reconcile::Parent | reconcile::Died));
+		}))
+			continue; // This roster already supplied the operation that repairs the body or removes the obsolete record.
+		if (g_rc_body_watch.allow(gap.id, now))
+			g_rc_repairs.push(gap.id, reconcile::Switch);
 	}
 }
 
@@ -314,10 +349,17 @@ void client_on_hash(PeerId, Reader& r)
 	// A copy that leads its own map (Mode::leads_level: a map server, a client of its world) decides what is
 	// online there. It compares its world digest and roster without map data. A mirror shares its host's map and compares all fields.
 	const bool own_map = mode().leads_level();
-	collect_rows(host.bucket, rows, own_map ? &mapless : nullptr);
+	std::vector<MirrorBodyGap> body_gaps;
+	collect_rows(host.bucket, rows, own_map ? &mapless : nullptr,
+	    is_mirror() && mgr().is_live_client() ? &body_gaps : nullptr);
 	const bool same = reconcile::hash_bucket(host.bucket, own_map ? mapless : rows) == host;
 	++g_rc.compared;
 	g_rc.differed += same ? 0 : 1;
+	// Preserve confirmation backoff while a body is missing, including while its local packet is queued.
+	if (body_gaps.empty())
+		g_rc_body_watch.on_hash(host.bucket, true, mgr().now_ms());
+	if (same)
+		queue_body_confirmations(body_gaps);
 	if (g_rc_watch.on_hash(host.bucket, same, mgr().now_ms()))
 	{
 		Writer w(2);
@@ -336,12 +378,15 @@ void client_on_roster(PeerId, Reader& r)
 	++g_rc.rosters_in;
 	// A copy that leads its own map compares its world's rows without map data on either side.
 	const bool own_map = mode().leads_level();
-	collect_rows(bucket, local, own_map ? &mapless : nullptr);
+	std::vector<MirrorBodyGap> body_gaps;
+	collect_rows(bucket, local, own_map ? &mapless : nullptr,
+	    is_mirror() && mgr().is_live_client() ? &body_gaps : nullptr);
 	if (own_map)
 		for (reconcile::Row& h : host)
 			h = reconcile::mapless(h);
 	const u64 now = mgr().now_ms();
-	for (const reconcile::Action& a : reconcile::diff(host, own_map ? mapless : local))
+	const auto repairs = reconcile::diff(host, own_map ? mapless : local);
+	for (const reconcile::Action& a : repairs)
 	{
 		const u16 id = join::to_local(a.id);
 		if (writing::writes(id))
@@ -360,6 +405,9 @@ void client_on_roster(PeerId, Reader& r)
 			::Msg("[coop] roster: %u [%s] differs from the host: repair 0x%02x", a.id, e ? e->s_name.c_str() : "not here",
 			    u32(what));
 	}
+	if (body_gaps.empty())
+		g_rc_body_watch.on_hash(bucket, true, now);
+	queue_body_confirmations(body_gaps, &repairs);
 }
 
 namespace
@@ -512,7 +560,7 @@ void client_on_squad(PeerId, Reader& r)
 	for (u16 id : m.members)
 		wanted.insert(join::to_local(id));
 	// Before the list changes. An empty squad bound nobody: only ids, as a squad from the wire.
-	const bool bound = !g->squad_members().empty() && group_bound(*g);
+	const bool bound = !g->squad_members().empty() && squad::bound(*g);
 	xr_vector<u16> leaving;
 	for (const auto& member : g->squad_members())
 		if (!wanted.count(member.first))
@@ -641,6 +689,7 @@ void on_client_live()
 {
 	g_tracks.clear();
 	g_rc_watch.reset();
+	g_rc_body_watch.reset();
 	g_rc_repairs.clear();
 	g_mirror_probes.clear_pending();
 	g_id_retry.clear();
@@ -670,6 +719,7 @@ void reset_roster()
 	g_rc_bucket = 0;
 	g_rc_last_step = g_rc_last_roster = 0;
 	g_rc_watch.reset();
+	g_rc_body_watch.reset();
 	g_rc_repairs.clear();
 	g_mirror_probes.reset();
 	g_id_retry.clear();

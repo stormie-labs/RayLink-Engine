@@ -45,6 +45,10 @@ IC void MouseRayFromPoint(Fvector& direction, int x, int y, Fmatrix& m_CamMat)
 
 extern int ps_r4_hdr10_on;
 
+#ifdef RAYLINK_DX12
+#include "../xrRenderDX12/Readback.h"
+#endif
+
 #if defined(USE_DX10) || defined(USE_DX11)
 void CRender::ScreenshotImpl(ScreenshotMode mode, LPCSTR name, CMemoryWriter* memory_writer)
 {
@@ -191,10 +195,16 @@ void CRender::ScreenshotImpl(ScreenshotMode mode, LPCSTR name, CMemoryWriter* me
 		VERIFY(name);
 		strconcat(sizeof(buf), buf, name, ".tga");
 
-		// TODO: this won't work due to texture format incompat
 		ID3DTexture2D* pTex = Target->t_ss_async;
 		HW.pContext->CopyResource(pTex, pSrcTexture);
 
+#ifdef RAYLINK_DX12
+		D3D11_TEXTURE2D_DESC capture{};
+		xr_vector<unsigned> pixels;
+		if (!ReadCapture(pTex, true, capture, pixels)) break;
+		u32* data = (u32*)xr_malloc(size_t(capture.Height) * capture.Height * 4);
+		imf_Process(data, capture.Height, capture.Height, pixels.data(), capture.Width, capture.Height, imf_lanczos3);
+#else
 		D3D_MAPPED_TEXTURE2D MappedData;
 #ifdef USE_DX11
 		HW.pContext->Map(pTex, 0, D3D_MAP_READ, 0, &MappedData);
@@ -220,14 +230,20 @@ void CRender::ScreenshotImpl(ScreenshotMode mode, LPCSTR name, CMemoryWriter* me
 #else
 		pTex->Unmap(0);
 #endif
+#endif
 		IWriter* fs = FS.w_open("$screenshots$", buf);
 		R_ASSERT(fs);
 
 		TGAdesc p;
 		p.format = IMG_24B;
-		p.scanlenght = Device.dwHeight * 4;
-		p.width = Device.dwHeight;
-		p.height = Device.dwHeight;
+#ifdef RAYLINK_DX12
+		const u32 side = capture.Height;
+#else
+		const u32 side = Device.dwHeight;
+#endif
+		p.scanlenght = side * 4;
+		p.width = side;
+		p.height = side;
 		p.data = data;
 		p.maketga(*fs);
 		xr_free(data);
@@ -441,6 +457,14 @@ void CRender::ScreenshotAsyncEnd(CMemoryWriter& memory_writer)
 	//	Don't own. No need to release.
 	ID3DTexture2D* pTex = Target->t_ss_async;
 
+#ifdef RAYLINK_DX12
+	D3D11_TEXTURE2D_DESC capture{};
+	xr_vector<unsigned> pixels;
+	if (!ReadCapture(pTex, false, capture, pixels)) return;
+	memory_writer.w(&capture.Width, sizeof(capture.Width));
+	memory_writer.w(&capture.Height, sizeof(capture.Height));
+	memory_writer.w(pixels.data(), u32(pixels.size() * sizeof(unsigned)));
+#else
 	D3D_MAPPED_TEXTURE2D MappedData;
 
 #ifdef USE_DX11
@@ -473,6 +497,7 @@ void CRender::ScreenshotAsyncEnd(CMemoryWriter& memory_writer)
 	HW.pContext->Unmap(pTex, 0);
 #else
 	pTex->Unmap(0);
+#endif
 #endif
 }
 

@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include "../RayLinkFsr/Scene.h"
 
 
 void CRenderTarget::phase_smaa()
@@ -10,8 +11,8 @@ void CRenderTarget::phase_smaa()
 
 	float d_Z = EPS_S;
 	float d_W = 1.0f;
-	float w = float(Device.dwWidth);
-	float h = float(Device.dwHeight);
+	float w = float(RayLinkFsr::SceneWidth());
+	float h = float(RayLinkFsr::SceneHeight());
 
 	Fvector2 p0, p1;
 #if defined(USE_DX10) || defined(USE_DX11)	
@@ -108,8 +109,8 @@ void CRenderTarget::phase_ssfx_taa()
 	Fvector2 p0, p1;
 
 	u32 C = color_rgba(255, 255, 255, 255);
-	float w = float(Device.dwWidth);
-	float h = float(Device.dwHeight);
+	float w = float(RayLinkFsr::SceneWidth());
+	float h = float(RayLinkFsr::SceneHeight());
 	float d_Z = EPS_S;
 	float d_W = 1.f;
 

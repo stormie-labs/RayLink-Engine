@@ -1,0 +1,14 @@
+{
+  "version": "1.1.4",
+  "commit": "c6efa6bf7f2027b3ec94f28578bb5965eabb9e55",
+  "files": {
+    "LICENSE.txt": "82cf74fc23885107c7f69249ac3f1dac55898ff68320eb2c753984cae6b2d78a",
+    "ffx-api/include/ffx_api/ffx_api_types.h": "dee2782813d22047c068e0fb27d1347324f8ce79d280a4672848b3b294cb12fe",
+    "ffx-api/include/ffx_api/ffx_api.h": "408b4203545e8299ed188fbb1d9ddfe0932b73ea6e8b14fe10edcf1f45771561",
+    "ffx-api/include/ffx_api/ffx_framegeneration.h": "344936dccf49267d4421d1d74dc6db617d0a83c5a9f5991841325e812a38f127",
+    "ffx-api/include/ffx_api/ffx_upscale.h": "1155bcdcea9c10e6a95507bc9422ca062a853ac84250f0b09a637a66836b3ac1",
+    "ffx-api/include/ffx_api/dx12/ffx_api_dx12.h": "215804fba316acb81d2c463b6bbce36c53cc63465c15b8c9858554c8111fae24",
+    "PrebuiltSignedDLL/amd_fidelityfx_dx12.dll": "12a5081257ec95b0b53ad51b4a87fb3c03f97fe0bbb59f9496968f8d50ef93a6",
+    "sdk/include/FidelityFX/host/backends/dx12/license.txt": "19eadab1b941e9b7d0e72c83f47e747ffb6f1097b9b91320156300e024181ef7"
+  }
+}

@@ -186,6 +186,8 @@ const char* msg_name(Msg type)
 	case Msg::StateDump: return "StateDump";
 	case Msg::OnlineSetComplete: return "OnlineSetComplete";
 
+	case Msg::VoiceFrame: return "VoiceFrame";
+	case Msg::VoiceAudio: return "VoiceAudio";
 	case Msg::VehicleReq: return "VehicleReq";
 	case Msg::VehicleSeat: return "VehicleSeat";
 	case Msg::VehicleInput: return "VehicleInput";
@@ -306,6 +308,7 @@ MsgSender msg_sender(Msg type)
 	case Msg::EntityResync: // a client's digest of a bucket differs
 	case Msg::VehicleReq: // a player asks for a seat or out
 	case Msg::VehicleInput: // the driver's keys, the decider applies them
+	case Msg::VoiceFrame:
 	case Msg::StateDumpRequest: return MsgSender::ClientOnly;
 
 	// both: an owner's change the host relays, a client's request the host answers in kind; handlers check the sender
@@ -337,6 +340,7 @@ MsgSender msg_sender(Msg type)
 	case Msg::LevelJournal: // the map server's facts, in order
 	case Msg::MapServerState: return MsgSender::TrunkOnly;
 
+	case Msg::VoiceAudio:
 	case Msg::ContentRules: return MsgSender::HostOnly;
 	case Msg::ContentFp: return MsgSender::ClientOnly;
 	// core messages: the Session's own dispatch checks them

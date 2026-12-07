@@ -3,6 +3,9 @@
 
 #include "dx10BufferUtils.h"
 #include "../xrRender/dxRenderDeviceRender.h"
+#ifdef RAYLINK_DX12
+#include "../xrRenderDX12/ConstantUpload.h" // coop: DX12 upload policy
+#endif
 
 dx10ConstantBuffer::~dx10ConstantBuffer()
 {
@@ -46,10 +49,17 @@ dx10ConstantBuffer::dx10ConstantBuffer(ID3DShaderReflectionConstantBuffer* pTabl
 
 	m_uiMembersCRC = crc32(&m_MembersList[0], Desc.Variables * sizeof(m_MembersList[0]));
 
-	R_CHK(dx10BufferUtils::CreateConstantBuffer(&m_pBuffer, Desc.Size));
+#ifdef RAYLINK_DX12
+    dx12::Require(dx10BufferUtils::CreateConstantBuffer(&m_pBuffer, Desc.Size), "CreateConstantBuffer"); // coop: fail before using an invalid fallback
+#else
+    R_CHK(dx10BufferUtils::CreateConstantBuffer(&m_pBuffer, Desc.Size));
+#endif
 	VERIFY(m_pBuffer);
 	m_pBufferData = xr_malloc(Desc.Size);
 	VERIFY(m_pBufferData);
+#ifdef RAYLINK_DX12
+    std::memset(m_pBufferData, 0, Desc.Size); // coop: define untouched bytes before the first partial update
+#endif
 }
 
 bool dx10ConstantBuffer::Similar(dx10ConstantBuffer& _in)
@@ -83,12 +93,19 @@ bool dx10ConstantBuffer::Similar(dx10ConstantBuffer& _in)
 
 void dx10ConstantBuffer::Flush()
 {
+#ifdef RAYLINK_DX12
+    if (dx12::PrepareConstant(m_range, m_pBufferData, m_uiBufferSize, m_bChanged)) return; // coop: immutable DX12 snapshot
+#endif
     if (m_bChanged)
     {
         void    *pData;
 #ifdef USE_DX11
         D3D11_MAPPED_SUBRESOURCE    pSubRes;
+#ifdef RAYLINK_DX12
+        dx12::Require(HW.pContext->Map(m_pBuffer, 0, D3D_MAP_WRITE_DISCARD, 0, &pSubRes), "Map fallback constants"); // coop: never copy through a failed map
+#else
         CHK_DX(HW.pContext->Map(m_pBuffer, 0, D3D_MAP_WRITE_DISCARD, 0, &pSubRes));
+#endif
         pData = pSubRes.pData;
 #else
         CHK_DX(m_pBuffer->Map(D3D_MAP_WRITE_DISCARD, 0, &pData));

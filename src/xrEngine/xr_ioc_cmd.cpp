@@ -789,6 +789,10 @@ u32 renderer_value = 3;
 //void fill_render_mode_list();
 //void free_render_mode_list();
 
+#ifdef STATIC_RENDERER_R4
+#include "../Layers/xrRenderDX12/GraphicsCommands.h"
+#endif
+
 class CCC_r2 : public CCC_Token
 {
 	typedef CCC_Token inherited;
@@ -1290,6 +1294,9 @@ void CCC_Register()
 	CMD2(CCC_Float, "cam_slide_inert", &psCamSlideInert);
 
 	CMD1(CCC_r2, "renderer");
+#ifdef STATIC_RENDERER_R4
+	RegisterGraphicsCommands();
+#endif
 
 #ifndef DEDICATED_SERVER
 	CMD1(CCC_soundDevice, "snd_device");

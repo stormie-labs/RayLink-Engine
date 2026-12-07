@@ -40,28 +40,21 @@ void _attach_child(CUIWindow* _child, CUIWindow* _parent)
 // demonized
 // Clear XML from BOM
 LPCSTR clearBOM(LPCSTR s) {
-    if (xr_strlen(s) >= 3)
-    {
-        if (s[0] == (char)0xEF && s[1] == (char)0xBB && s[2] == (char)0xBF) {
-            LPCSTR new_s = s + 3;
-            return new_s;
-        }
-    }
+	if (s[0] == (char)0xEF && s[1] == (char)0xBB && s[2] == (char)0xBF)
+		return s + 3;
 	return s;
 }
 
 // demonized
 // Send XML file contents to Lua for edit
 void XMLLuaCallback(CXml &m_xml, LPCSTR xml_string) {
-    if (!xml_string) return;
-    if (xr_strlen(xml_string) == 0) return;
-	xml_string = clearBOM(xml_string);
+	if (!xml_string || !*xml_string) return;
 	::luabind::functor<LPCSTR> funct;
 	if (ai().script_engine().functor("_G.COnXmlRead", funct))
 	{
-		LPCSTR res = funct(m_xml.m_xml_file_name, xml_string);
-		//Msg("XMLLuaCallback, xml %s, contents %s", m_xml.m_xml_file_name, res);
-		m_xml.LoadFromString(res);
+		LPCSTR res = funct(m_xml.m_xml_file_name, clearBOM(xml_string));
+		// Compare with the original bytes. A BOM changes TinyXML's encoding detection.
+		m_xml.LoadFromString(res, xml_string);
 	}
 }
 

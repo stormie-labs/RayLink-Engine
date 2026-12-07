@@ -150,6 +150,9 @@
     <ClCompile Include="Xr_ini.cpp">
       <Filter>FS</Filter>
     </ClCompile>
+    <ClCompile Include="xr_ini_file.cpp">
+      <Filter>FS</Filter>
+    </ClCompile>
     <ClCompile Include="stream_reader.cpp">
       <Filter>FS\stream_reader</Filter>
     </ClCompile>

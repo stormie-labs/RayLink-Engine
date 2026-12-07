@@ -232,8 +232,12 @@ void CEffect_Rain::OnFrame()
 		if (rain_volume_mult > EPS_S)
 		{
 			snd_Ambient.play(0, sm_Looped);
-			snd_Ambient.set_position(Fvector().set(0, 0, 0));
-			snd_Ambient.set_range(source_offset, source_offset * 2.f);
+			// coop: playback can leave no emitter when audio is unavailable.
+			if (snd_Ambient._feedback())
+			{
+				snd_Ambient.set_position(Fvector().set(0, 0, 0));
+				snd_Ambient.set_range(source_offset, source_offset * 2.f);
+			}
 		}
 		break;
 	case stWorking:

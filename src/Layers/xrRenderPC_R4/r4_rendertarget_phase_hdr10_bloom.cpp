@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include "../RayLinkFsr/Scene.h"
 
 static void PushFSQ(FVF::TL* pv, float w, float h)
 {
@@ -24,11 +25,11 @@ void CRenderTarget::phase_hdr10_bloom()
 {
     RCache.set_Z(FALSE);
 
-    float orig_w = float(Device.dwWidth);
-    float orig_h = float(Device.dwHeight);
+    float orig_w = float(RayLinkFsr::SceneWidth());
+    float orig_h = float(RayLinkFsr::SceneHeight());
 
-    float bloom_w = floor(float(Device.dwWidth)  / 2.0f);
-    float bloom_h = floor(float(Device.dwHeight) / 2.0f);
+    float bloom_w = floor(float(RayLinkFsr::SceneWidth())  / 2.0f);
+    float bloom_h = floor(float(RayLinkFsr::SceneHeight()) / 2.0f);
 
     u32 Offset = 0;
 

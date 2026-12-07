@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include "../RayLinkFsr/Scene.h"
 #include "../../xrEngine/cl_intersect.h"
 #include "../xrRender/du_cone.h"
 
@@ -99,11 +100,11 @@ BOOL CRenderTarget::enable_scissor(light* L) // true if intersects near plane
 	CSector*	S	= (CSector*)L->spatial.sector;
 	_scissor	bb	= S->r_scissor_merged;
 	Irect		R;
-	R.x1		= clampr	(iFloor	(bb.min.x*Device.dwWidth),	int(0),int(Device.dwWidth));
-	R.x2		= clampr	(iCeil	(bb.max.x*Device.dwWidth),	int(0),int(Device.dwWidth));
-	R.y1		= clampr	(iFloor	(bb.min.y*Device.dwHeight),	int(0),int(Device.dwHeight));
-	R.y2		= clampr	(iCeil	(bb.max.y*Device.dwHeight),	int(0),int(Device.dwHeight));
-	if	( (Device.dwWidth==u32(R.right - R.left)) && (Device.dwHeight==u32(R.bottom-R.top)) )
+	R.x1		= clampr	(iFloor	(bb.min.x*RayLinkFsr::SceneWidth()),	int(0),int(RayLinkFsr::SceneWidth()));
+	R.x2		= clampr	(iCeil	(bb.max.x*RayLinkFsr::SceneWidth()),	int(0),int(RayLinkFsr::SceneWidth()));
+	R.y1		= clampr	(iFloor	(bb.min.y*RayLinkFsr::SceneHeight()),	int(0),int(RayLinkFsr::SceneHeight()));
+	R.y2		= clampr	(iCeil	(bb.max.y*RayLinkFsr::SceneHeight()),	int(0),int(RayLinkFsr::SceneHeight()));
+	if	( (RayLinkFsr::SceneWidth()==u32(R.right - R.left)) && (RayLinkFsr::SceneHeight()==u32(R.bottom-R.top)) )
 	{
 		// full-screen -> do nothing
 	} else {

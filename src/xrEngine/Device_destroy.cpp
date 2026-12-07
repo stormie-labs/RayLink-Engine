@@ -62,7 +62,7 @@ void CRenderDevice::Destroy(void)
 #include "IGame_Level.h"
 #include "CustomHUD.h"
 extern bool use_reshade;
-extern bool init_reshade();
+#include "../Layers/xrRenderDX12/ReShade.h"
 extern void unregister_reshade();
 extern u32 g_screenmode;
 extern void GetMonitorResolution(u32& horizontal, u32& vertical);
@@ -130,7 +130,7 @@ void CRenderDevice::Reset(bool precache)
 #endif
 
 	m_imgui.OnDeviceResetEnd();
-	use_reshade = init_reshade();
+	use_reshade = EnableManualReShade();
 }
 
 bool CRenderDevice::ChangeOutputMonitor(HMONITOR hTargetMon)
@@ -189,7 +189,7 @@ bool CRenderDevice::ChangeOutputMonitor(HMONITOR hTargetMon)
 	{
 		m_imgui.OnDeviceResetEnd();
 		ShowCursor(FALSE);
-		use_reshade = init_reshade();
+		use_reshade = EnableManualReShade();
 		return false;
 	}
 
@@ -216,7 +216,7 @@ bool CRenderDevice::ChangeOutputMonitor(HMONITOR hTargetMon)
 #endif
 
 	m_imgui.OnDeviceResetEnd();
-	use_reshade = init_reshade();
+	use_reshade = EnableManualReShade();
 
 	Msg("* vid_monitor: live switch succeeded");
 	return true;

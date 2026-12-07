@@ -106,10 +106,12 @@ bool passes_to(Msg type, PeerId peer)
 }
 
 // Queue a broadcast for a player while he loads his world.
-void to_players(Msg type, const Writer& payload, Lane lane, PeerId except)
+void to_players(Msg type, const Writer& payload, Lane lane, PeerId except,
+    const std::function<bool(PeerId)>& accepts = nullptr)
 {
 	mgr().session().for_each_joined([&](const PeerInfo& p) {
-		if (p.id != except && p.state == PeerState::Joined && passes_to(type, p.id))
+		if (p.id != except && p.state == PeerState::Joined && passes_to(type, p.id) &&
+		    (!accepts || (p.plays && accepts(p.id))))
 			net::to_peer(p.id, type, payload, lane);
 	});
 }
@@ -375,6 +377,11 @@ public:
 		to_players(type, payload, lane, except); // no host player: the link was detached at the start (install)
 		to_bridges(type, payload, lane, except);
 	}
+	void deliver_filtered(Msg type, const Writer& payload, Lane lane, PeerId except,
+	    const std::function<bool(PeerId)>& accepts) override
+	{
+		to_players(type, payload, lane, except, accepts);
+	}
 	void stream(Msg type, const Writer& payload, PeerId except) override { stream_to_players(type, payload, except); }
 	void up(Msg, const Writer&, Lane) override {} // it decides the world: nobody to ask (no host player here)
 
@@ -495,6 +502,11 @@ public:
 	// (Session::host_carried); sent up the bridge, a HostOnly message (EntitySpawn ...) would get it kicked by its world as a client's
 	// malformed one (review A-REV-E-1, finding 2). What the world server hears of its map goes up through up().
 	void deliver(Msg type, const Writer& payload, Lane lane, PeerId except) override { to_players(type, payload, lane, except); }
+	void deliver_filtered(Msg type, const Writer& payload, Lane lane, PeerId except,
+	    const std::function<bool(PeerId)>& accepts) override
+	{
+		to_players(type, payload, lane, except, accepts);
+	}
 	void stream(Msg type, const Writer& payload, PeerId except) override { stream_to_players(type, payload, except); }
 	void up(Msg type, const Writer& payload, Lane lane) override
 	{

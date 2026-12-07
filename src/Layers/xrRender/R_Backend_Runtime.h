@@ -2,6 +2,9 @@
 #define R_BACKEND_RUNTIMEH
 #pragma once
 
+#ifdef RAYLINK_DX12
+#include "../RayLinkFsr/Scene.h"
+#endif
 #include "sh_texture.h"
 #include "sh_matrix.h"
 #include "sh_constant.h"
@@ -98,6 +101,14 @@ IC void CBackend::set_xform_view(const Fmatrix& M)
 
 IC void CBackend::set_xform_project(const Fmatrix& M)
 {
+#ifdef RAYLINK_DX12
+	Fmatrix projection = M;
+	if (RayLinkFsr::JitterProjection(projection))
+	{
+		xforms.set_P(projection);
+		return;
+	}
+#endif
 	xforms.set_P(M);
 }
 

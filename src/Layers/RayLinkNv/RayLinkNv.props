@@ -1,0 +1,26 @@
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup>
+    <NvDir>$(MSBuildThisFileDirectory)</NvDir>
+    <NvCache>$(NvDir)..\..\..\_build\vendor\Streamline\</NvCache>
+  </PropertyGroup>
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <PreprocessorDefinitions>RAYLINK_NVIDIA;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ClCompile Include="$(NvDir)Nvidia.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <AdditionalIncludeDirectories>$(NvCache)include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
+  </ItemGroup>
+  <Target Name="VerifyRayLinkNv" BeforeTargets="ClCompile">
+    <Exec Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(NvDir)Acquire.ps1&quot;" />
+  </Target>
+  <Target Name="StageRayLinkNv" AfterTargets="Build" DependsOnTargets="VerifyRayLinkNv">
+    <ReadLinesFromFile File="$(NvCache)verified-files.txt">
+      <Output TaskParameter="Lines" ItemName="NvRuntime" />
+    </ReadLinesFromFile>
+    <Copy SourceFiles="@(NvRuntime)" DestinationFolder="$(xrGameDir)bin_dbg\RayLinkNv" SkipUnchangedFiles="true" />
+  </Target>
+</Project>

@@ -69,6 +69,9 @@ void dx10SamplerStateCache::ClearStateArray()
 	for (u32 i = 0; i < m_StateArray.size(); ++i)
 	{
 		_RELEASE(m_StateArray[i].m_pState);
+#ifdef RAYLINK_DX12
+		m_StateArray[i].geometry.Reset(); // coop: release the variant with its base sampler
+#endif
 	}
 
 	m_StateArray.clear_not_free();
@@ -113,6 +116,9 @@ void dx10SamplerStateCache::PSApplySamplers(HArray& samplers)
 	u32 uiMin;
 	u32 uiMax;
 	PrepareSamplerStates(samplers, pSS, m_aPSSamplers, uiMin, uiMax);
+#ifdef RAYLINK_DX12
+	RayLinkFsr::ApplyGeometrySamplers(HW.pDevice, m_StateArray, samplers, pSS, m_uiMipLODBias, dx10_state_create_failed); // coop: select geometry variants
+#endif
 	HW.pContext->PSSetSamplers(uiMin, uiMax - uiMin + 1, &pSS[uiMin]);
 }
 
@@ -172,6 +178,9 @@ void dx10SamplerStateCache::SetMaxAnisotropy(u32 uiMaxAniso)
 		if (!rec.m_pState)
 			continue;
 
+#ifdef RAYLINK_DX12
+		rec.geometry.Reset(); // coop: invalidate before replacing the base sampler
+#endif
 		rec.m_pState->GetDesc(&desc);
 
 		//	MaxAnisitropy is reset by ValidateState if not aplicable
@@ -204,6 +213,9 @@ void dx10SamplerStateCache::SetMipLODBias(float uiMipLODBias)
         if (!rec.m_pState) // coop: its create failed (as in SetMaxAnisotropy)
             continue;
 
+#ifdef RAYLINK_DX12
+		rec.geometry.Reset(); // coop: invalidate before replacing the base sampler
+#endif
         rec.m_pState->GetDesc(&desc);
 
         desc.MipLODBias = m_uiMipLODBias;

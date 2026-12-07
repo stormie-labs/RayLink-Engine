@@ -67,6 +67,7 @@ inline constexpr Msg kLinkMessages[] = {
 	Msg::TransitionVote, Msg::TransitionState, // coop_join: the waiting point
 	Msg::LoadWait, Msg::LoadReady, // coop_join: the simultaneous load
 	// The server's debug reaches the host player as every client (docs/DEBUG_DESIGN.md §B.3); his half sets his flags
+	Msg::VoiceFrame, Msg::VoiceAudio, // the host player uses the same voice handlers as every player
 	Msg::DebugState, // coop_debug
 };
 

@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include "../RayLinkFsr/Scene.h"
 
 void CRenderTarget::accum_reflected(light* L)
 {
@@ -26,8 +27,8 @@ void CRenderTarget::accum_reflected(light* L)
 	// 2D texgen (texture adjustment matrix)
 	Fmatrix m_Texgen;
 	{
-		float _w = float(Device.dwWidth);
-		float _h = float(Device.dwHeight);
+		float _w = float(RayLinkFsr::SceneWidth());
+		float _h = float(RayLinkFsr::SceneHeight());
 		float o_w = (.5f / _w);
 		float o_h = (.5f / _h);
 		Fmatrix m_TexelAdjust =

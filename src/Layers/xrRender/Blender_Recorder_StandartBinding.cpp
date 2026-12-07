@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include "../RayLinkFsr/Scene.h"
 #pragma hdrstop
 
 #pragma warning(push)
@@ -83,8 +84,8 @@ class cl_texgen : public R_constant_setup
 			0.5f, 0.5f, 0.0f, 1.0f
 		};
 #else	//	USE_DX10
-		float _w = float(RDEVICE.dwWidth);
-		float _h = float(RDEVICE.dwHeight);
+		float _w = float(RayLinkFsr::SceneWidth());
+		float _h = float(RayLinkFsr::SceneHeight());
 		float o_w = (.5f / _w);
 		float o_h = (.5f / _h);
 		Fmatrix mTexelAdjust =
@@ -119,8 +120,8 @@ class cl_VPtexgen : public R_constant_setup
 			0.5f, 0.5f, 0.0f, 1.0f
 		};
 #else	//	USE_DX10
-		float _w = float(RDEVICE.dwWidth);
-		float _h = float(RDEVICE.dwHeight);
+		float _w = float(RayLinkFsr::SceneWidth());
+		float _h = float(RayLinkFsr::SceneHeight());
 		float o_w = (.5f / _w);
 		float o_h = (.5f / _h);
 		Fmatrix mTexelAdjust =
@@ -612,8 +613,8 @@ static class cl_screen_res : public R_constant_setup
 {
 	virtual void setup(R_constant* C)
 	{
-		RCache.set_c(C, (float)RDEVICE.dwWidth, (float)RDEVICE.dwHeight, 1.0f / (float)RDEVICE.dwWidth,
-		             1.0f / (float)RDEVICE.dwHeight);
+		RCache.set_c(C, (float)RayLinkFsr::SceneWidth(), (float)RayLinkFsr::SceneHeight(), 1.0f / (float)RayLinkFsr::SceneWidth(),
+		             1.0f / (float)RayLinkFsr::SceneHeight());
 	}
 } binder_screen_res;
 
@@ -1163,7 +1164,7 @@ static class ssfx_jitter : public R_constant_setup
 		float JitterY = 0;
 
 #if defined(USE_DX11)
-		if (ps_ssfx_taa.x > 0 && RImplementation.o.ssfx_taa)
+		if (!RayLinkFsr::Temporal() && ps_ssfx_taa.x > 0 && RImplementation.o.ssfx_taa)
 		{
 			static Fvector2 TAA_Offset[4] = 
 			{
@@ -1173,8 +1174,8 @@ static class ssfx_jitter : public R_constant_setup
 				{  0.0f,  1.0f }
 			};
 
-			JitterX = TAA_Offset[ Device.dwFrame % 4 ].x / Device.dwWidth;
-			JitterY = TAA_Offset[ Device.dwFrame % 4 ].y / Device.dwHeight;
+			JitterX = TAA_Offset[ Device.dwFrame % 4 ].x / RayLinkFsr::SceneWidth();
+			JitterY = TAA_Offset[ Device.dwFrame % 4 ].y / RayLinkFsr::SceneHeight();
 		}
 #endif
 

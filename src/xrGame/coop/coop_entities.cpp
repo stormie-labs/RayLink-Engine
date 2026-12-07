@@ -269,19 +269,6 @@ void apply_update(CSE_ALifeDynamicObject* e, NET_Packet& update)
 
 } // namespace
 
-// A squad lists its members by id. A squad from the save has them bound by the engine
-// (on_after_game_load); a squad that came over the wire has null member pointers, which
-// switch_online/offline and on_failed_switch_online dereference. Its members are ordinary
-// objects here (m_group_id free), so the stock on_unregister never takes them out of it:
-// unregister_member only forgets such an id (alife_online_offline_group.cpp).
-bool group_bound(const CSE_ALifeOnlineOfflineGroup& g)
-{
-	for (const auto& m : g.squad_members())
-		if (!m.second)
-			return false;
-	return true;
-}
-
 namespace
 {
 // Client: forget `id` in every squad that lists it unbound. On the host the creature has left its
@@ -369,7 +356,18 @@ void apply_switch(CSE_ALifeDynamicObject* e, bool online, const Fvector& pos, co
 	if (online)
 	{
 		if (e->m_bOnline)
+		{
+			if (is_mirror())
+			{
+				const auto* creature = smart_cast<const CSE_ALifeCreatureAbstract*>(e);
+				if (creature && !creature->g_Alive())
+					return; // A repeated positive switch cannot undo this instance's death.
+				if (update && !world::object_here(e->ID))
+					apply_update(e, *update);
+				spawn_commit::repair_mirror(e, true);
+			}
 			return;
+		}
 		place_offline(e, pos, ang, node, graph_id);
 		if (update)
 			apply_update(e, *update);
@@ -386,7 +384,7 @@ void apply_switch(CSE_ALifeDynamicObject* e, bool online, const Fvector& pos, co
 void apply_group_switch(CSE_ALifeOnlineOfflineGroup& g, bool online, const Fvector& pos, const Fvector& ang,
                         u32 node, u16 graph_id, NET_Packet& update)
 {
-	const bool bound = group_bound(g);
+	const bool bound = squad::bound(g);
 	if (!bound)
 		drop_dead_unbound(g); // before the votes: a body's own vote is the host's (EntitySwitch of its own)
 	xr_vector<u16> members;
@@ -420,6 +418,18 @@ void apply_group_switch(CSE_ALifeOnlineOfflineGroup& g, bool online, const Fvect
 				m.second->m_tGraphID = graph_id;
 			}
 			alife_rw().switch_online(&g);
+		}
+		else if (online && is_mirror())
+		{
+			const u16 group_id = g.ID;
+			for (const u16 id : members)
+			{
+				if (world::alife_entity(group_id) != &g)
+					break; // A local spawn callback may remove the squad.
+				auto* member = smart_cast<CSE_ALifeMonsterAbstract*>(world::alife_entity(id));
+				if (member && member->m_group_id == group_id)
+					spawn_commit::repair_mirror(member, true);
+			}
 		}
 		else if (!online)
 		{
@@ -990,24 +1000,30 @@ void host_send_online_to(PeerId to)
 	complete.level = levels::my_level();
 	if (complete.level == kNoLevel)
 		return;
+	u32 sent = 0;
 	for (const auto& it : ai().alife().objects().objects())
 	{
 		CSE_ALifeDynamicObject* e = it.second;
 		if (!e || !online_here(e) || e->ID_Parent != kNoId || e->ID == 0)
 			continue; // the host's actor is the client's proxy of him: no switch ever (host_on_switch skips 0)
+		complete.ids.push_back(e->ID);
+		const auto* member = smart_cast<const CSE_ALifeMonsterAbstract*>(e);
+		const auto* squad = member && member->m_group_id != kNoId ?
+		    ai().alife().objects().object(member->m_group_id, true) : nullptr;
+		if (squad && online_here(squad))
+			continue; // Its squad's switch brings it online without falsely telling the mirror that it left the squad.
 		Writer w(256);
 		write_switch(w, e, true);
 		net::host_send(to, Msg::EntitySwitch, w, Lane::Reliable);
-		complete.ids.push_back(e->ID);
+		++sent;
 	}
 	Writer w;
 	if (complete.write(w))
 		net::host_send(to, Msg::OnlineSetComplete, w, Lane::Reliable);
 	else
 		::Msg("! [coop] online set completion for #%u did not encode", to);
-	const u32 sent = u32(complete.ids.size());
 	g_host_switches += sent;
-	::Msg("[coop] online set of the new world -> #%u: %u object(s)", to, sent);
+	::Msg("[coop] online set of the new world -> #%u: %u object(s)", to, u32(complete.ids.size()));
 }
 
 bool write_entity(Writer& w, CSE_ALifeDynamicObject* e)
@@ -1202,6 +1218,8 @@ ClientApply::~ClientApply() { --g_applying; }
 void frame()
 {
 	PROF_EVENT("coop/coop_entities/frame");
+	if (is_mirror() && world_up())
+		spawn_commit::frame();
 	if (mode().decides_here())
 	{
 		// Level-change review: what the engine recorded while the world was not up belongs to a world that is gone, or is

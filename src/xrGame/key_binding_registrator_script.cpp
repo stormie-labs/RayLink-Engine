@@ -121,6 +121,7 @@ void key_binding_registrator::script_register(lua_State* L)
 			value("kCUSTOM23", int(kCUSTOM23)),
 			value("kCUSTOM24", int(kCUSTOM24)),
 			value("kCUSTOM25", int(kCUSTOM25)),
+			value("kCOOP_VOICE", int(kCOOP_VOICE)),
 			value("kSAFEMODE", int(kSAFEMODE)),
 			value("kFREELOOK", int(kFREELOOK)),
 			value("kCAM_AUTOAIM", int(kCAM_AUTOAIM))

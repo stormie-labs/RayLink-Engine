@@ -4641,4 +4641,9 @@
       <UserProperties DevPartner_IsInstrumented="1" />
     </VisualStudio>
   </ProjectExtensions>
+  <ItemGroup>
+    <ClCompile Include="coop\coop_voice.cpp" />
+    <ClCompile Include="coop\coop_voice_lua.cpp" />
+    <ClInclude Include="coop\coop_voice.h" />
+  </ItemGroup>
 </Project>

@@ -1,5 +1,8 @@
 #include "stdafx.h"
 #include "dxImGuiRender.h"
+#ifdef RAYLINK_DX12
+#include "../xrRenderDX12/ConstantBindings.h" // coop: preserve the DX12 vertex range
+#endif
 
 #include <imgui.h>
 
@@ -67,6 +70,9 @@ void dxImGuiRender::Frame()
 void dxImGuiRender::Render(ImDrawData* data)
 {
 #if defined(USE_DX11)
+#ifdef RAYLINK_DX12
+    dx12::ScopedVertexConstants restore(HW.pContext); // coop: UI restores the buffer but loses its offset
+#endif
     ImGui_ImplDX11_RenderDrawData(data);
 #elif defined(USE_DX10)
     ImGui_ImplDX10_RenderDrawData(data);

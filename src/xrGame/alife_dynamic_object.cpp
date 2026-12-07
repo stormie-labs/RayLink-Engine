@@ -169,7 +169,7 @@ void CSE_ALifeDynamicObject::try_switch_online()
 		return;
 	}
 
-	if (coop::observer_distance(o_Position) > alife().online_distance()) // coop: nearest player
+	if (coop::switch_distance(this) > alife().online_distance()) // coop: nearest player
 	{
 		on_failed_switch_online();
 		return;

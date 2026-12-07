@@ -1,6 +1,9 @@
 #ifndef	dx10ConstantBuffer_included
 #define	dx10ConstantBuffer_included
 #pragma once
+#ifdef RAYLINK_DX12
+#include "../xrRenderDX12/ConstantBindings.h" // coop: DX12 snapshot type
+#endif
 
 struct R_constant;
 struct R_constant_load;
@@ -15,6 +18,9 @@ public:
 	ID3DBuffer* GetBuffer() { return m_pBuffer; }
 
 	void Flush();
+#ifdef RAYLINK_DX12
+    dx12::ConstantRange Binding() const { return m_range.binding(m_pBuffer); } // coop: use after Flush
+#endif
 
 	//	Set copy data into constant buffer
 	//	Plain buffer member
@@ -44,6 +50,9 @@ private:
 	u32 m_uiBufferSize; //	Cache buffer size for debug validation
 	void* m_pBufferData;
 	bool m_bChanged;
+#ifdef RAYLINK_DX12
+    dx12::ConstantRange m_range; // coop: snapshot belongs to this logical buffer
+#endif
 
 	static const u32 lineSize = sizeof(Fvector4);
 

@@ -7,6 +7,7 @@
 //-----------------------------------------------------------------------------
 #include "stdafx.h"
 #include "igame_level.h"
+#include "../Layers/xrRenderDX12/Startup.h"
 #include "igame_persistent.h"
 
 #include "dedicated_server_only.h"
@@ -78,7 +79,7 @@ float discord_update_rate = .5f;
 //Reshade
 #pragma comment(lib, "reshadecompat.lib")
 bool use_reshade = false;
-extern bool init_reshade();
+#include "../Layers/xrRenderDX12/ReShade.h"
 extern void unregister_reshade();
 extern void GetMonitorResolution(u32& horizontal, u32& vertical);
 extern void GetMonitorPosition(int& x, int& y);
@@ -668,11 +669,15 @@ void Startup()
 		Init_Discord();
 
 	//Reshade
-	use_reshade = !g_dedicated_server && init_reshade();
+	use_reshade = !g_dedicated_server && EnableManualReShade();
+#ifdef RAYLINK_DX12
+	Msg("[ReShade] DX12 uses standard effects at Present, including the HUD");
+#else
 	if (use_reshade)
 		Msg("[ReShade]: Loaded compatibility addon");
 	else
 		Msg("[ReShade]: ReShade not installed or version too old - didn't load compatibility addon");
+#endif
 
 	// Main cycle
 	Msg("* [x-ray]: Starting Main Loop");
@@ -1074,6 +1079,9 @@ int APIENTRY WinMain_impl(HINSTANCE hInstance,
 		GetWindowRect(logoPicture, &logoRect);
 		int splashW = logoRect.right - logoRect.left;
 		int splashH = logoRect.bottom - logoRect.top;
+#ifdef RAYLINK_NVIDIA
+		AddGraphicsAttribution(logoWindow, splashW, splashH);
+#endif
 
 		u32 screenW, screenH;
 		int monX, monY;
@@ -1301,6 +1309,9 @@ int APIENTRY WinMain(HINSTANCE hInstance,
                      char* lpCmdLine,
                      int nCmdShow)
 {
+	const int probe = GraphicsProbeResult();
+	if (probe >= 0) return probe;
+
   // Initialize LuaJIT low-memory pool FIRST, before any DLLs load and fragment
 	// the lower 2GB address space.
 	XR_EARLY_INIT();

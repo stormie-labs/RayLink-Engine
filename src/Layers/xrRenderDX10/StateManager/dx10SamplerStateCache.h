@@ -1,6 +1,9 @@
 #ifndef	dx10SamplerStateCache_included
 #define	dx10SamplerStateCache_included
 #pragma once
+#ifdef RAYLINK_DX12
+#include "../../RayLinkFsr/GeometrySampler.h" // coop: DX12 geometry samplers
+#endif
 
 
 class dx10SamplerStateCache
@@ -46,6 +49,9 @@ private:
 	{
 		u32 m_crc;
 		IDeviceState* m_pState;
+#ifdef RAYLINK_DX12
+		RayLinkFsr::GeometrySampler geometry; // coop: variant follows its base sampler
+#endif
 	};
 
 private:

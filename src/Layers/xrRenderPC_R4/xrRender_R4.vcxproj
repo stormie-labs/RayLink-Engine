@@ -817,6 +817,28 @@
       <ReferenceOutputAssembly>false</ReferenceOutputAssembly>
     </ProjectReference>
   </ItemGroup>
+  <PropertyGroup Condition="'$(RayLinkDX12)'=='true' and '$(Configuration)|$(Platform)'=='Release-AVX|x64'">
+    <TargetName>xrRender_R4_DX12</TargetName>
+    <IntDir>$(xrIntDir)$(ProjectName)\DX12\</IntDir>
+  </PropertyGroup>
+  <ItemDefinitionGroup Condition="'$(RayLinkDX12)'=='true' and '$(Configuration)|$(Platform)'=='Release-AVX|x64'">
+    <ClCompile>
+      <PreprocessorDefinitions>RAYLINK_DX12;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+  </ItemDefinitionGroup>
+  <ItemGroup Condition="'$(RayLinkDX12)'=='true' and '$(Configuration)|$(Platform)'=='Release-AVX|x64'">
+    <ClCompile Include="..\xrRenderDX12\Device.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <ObjectFileName>$(IntDir)RayLinkDevice12.obj</ObjectFileName>
+    </ClCompile>
+    <ClInclude Include="..\xrRenderDX12\Device.h" />
+  </ItemGroup>
+  <Import Project="..\RayLinkFsr\RayLinkFsr.props" Condition="'$(RayLinkDX12)'=='true' and '$(Configuration)|$(Platform)'=='Release-AVX|x64'" />
+  <PropertyGroup Condition="'$(RayLinkDX12)'=='true' and '$(RayLinkNvidia)'=='true' and '$(Configuration)|$(Platform)'=='Release-AVX|x64'">
+    <TargetName>xrRender_R4_DX12_NV</TargetName>
+    <IntDir>$(xrIntDir)$(ProjectName)\DX12_NV\</IntDir>
+  </PropertyGroup>
+  <Import Project="..\RayLinkNv\RayLinkNv.props" Condition="'$(RayLinkDX12)'=='true' and '$(RayLinkNvidia)'=='true' and '$(Configuration)|$(Platform)'=='Release-AVX|x64'" />
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">
   </ImportGroup>
