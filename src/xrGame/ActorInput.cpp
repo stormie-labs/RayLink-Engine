@@ -545,7 +545,9 @@ void CActor::ActorUse()
 		return;
 	}
 
-	if (m_pPersonWeLookingAt && coop::survival::on_use_person(m_pPersonWeLookingAt)) // coop: revive a wounded teammate
+	if (coop::survival::on_use_rescue_in_progress())
+		return;
+	if (m_pPersonWeLookingAt && coop::survival::on_use_person(m_pPersonWeLookingAt)) // coop: teammate interaction wheel
 		return;
 	if (coop::survival::on_use_nearby()) // coop: ... in front of me, the crosshair on a corpse or an item beside him
 		return;

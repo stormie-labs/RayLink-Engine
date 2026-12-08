@@ -12,6 +12,11 @@
 #include "coop_requests.h"
 #include "coop_money.h"
 #include "coop_items.h"
+#include "coop_survival_state.h"
+#include "coop_script.h"
+#include "xrCoop/coop_consent.h"
+#include "UIGameCustom.h"
+#include "ui/UIActorMenu.h"
 #include "xrCoop/coop_talks.h"
 #include "xrCoop/coop_reconcile.h"
 
@@ -60,6 +65,14 @@ enum class Op : u8
 	Result = 2,
 	TraderMoney = 3,
 	Deal = 4,
+	Invite = 5,
+	Answer = 6,
+	Cancel = 7,
+	Offer = 8,
+	Confirm = 9,
+	Invitation = 10,
+	PlayerState = 11,
+	PlayerClosed = 12,
 };
 
 const char* container_name(u8 k)
@@ -412,7 +425,7 @@ bool transfer_ready(u16 item_id, u16 from, CInventoryOwner* to)
 	    local_parent(item_id) == from && to->inventory().CanTakeItem(item);
 }
 
-bool transfer_deal(const Deal& d, CInventoryOwner* proxy, CInventoryOwner* trader)
+bool transfer_deal(const Deal& d, CInventoryOwner* proxy, CInventoryOwner* trader, bool npc_trade = true)
 {
 	struct Move { u16 item, from, to; };
 	xr_vector<Move> moved;
@@ -420,8 +433,11 @@ bool transfer_deal(const Deal& d, CInventoryOwner* proxy, CInventoryOwner* trade
 	const auto transfer = [&](u16 id, CInventoryOwner* from, CInventoryOwner* to)
 	{
 		CInventoryItem* item = smart_cast<CInventoryItem*>(find_object(id));
-		from->on_before_sell(item);
-		to->on_before_buy(item);
+		if (npc_trade)
+		{
+			from->on_before_sell(item);
+			to->on_before_buy(item);
+		}
 		moved.push_back({id, id_of(from), id_of(to)});
 		move_item(id_of(from), id_of(to), id);
 		// Local-server ownership is synchronous; the inventory events follow next frame.
@@ -924,6 +940,409 @@ void client_on_trader_money(Reader& r)
 		g_view.labels = true;
 }
 
+constexpr u64 kInviteTimeMs = 20000;
+constexpr u64 kPlayerTradeTimeMs = 180000;
+constexpr u8 kPlayerOfferLimit = 32;
+enum class PlayerClose : u8 { Done, Declined, Cancelled, Unavailable, Expired, Failed };
+
+struct PlayerDeal
+{
+	consent::Invitation invitation;
+	u16 characters[2];
+	u32 revision = 1;
+	xr_vector<u16> offers[2];
+	bool confirmed[2] = {};
+};
+
+xr_map<u32, PlayerDeal> g_player_deals;
+u32 g_invitation_serial = 0;
+u64 g_next_player_check = 0;
+PlayerTradeView g_player_view;
+u32 g_pending_invitation = 0;
+PeerId g_inviter = kInvalidPeer;
+bool g_show_invitation = false;
+u32 g_open_player_deal = 0;
+u64 g_trade_request_deadline = 0;
+int g_player_trade_notice = -1;
+
+u16 player_character(PeerId peer)
+{
+	if (peer == kHostPeer)
+		return mode().actor_is_player() && mgr().session().local() ? u16(0) : kNoId;
+	const PeerInfo* info = mgr().session().peer(peer);
+	return info && info->plays && info->state == PeerState::Joined && !sync::host_peer_joining(peer) ? join::proxy_of_peer(peer) : kNoId;
+}
+
+bool player_deal_reachable(const PlayerDeal& deal)
+{
+	if (Device.dwPrecacheFrame || player_character(deal.invitation.sender) != deal.characters[0] ||
+	    player_character(deal.invitation.recipient) != deal.characters[1])
+		return false;
+	for (u16 character : deal.characters)
+		if (survival::life_by_host_id(character) != survival::Life::Alive || !alive(find_owner(character)))
+			return false;
+	return within_reach(find_owner(deal.characters[0]), find_owner(deal.characters[1]), kTradeReach);
+}
+
+bool player_offer_item(u16 id, const PlayerDeal& deal, int seat)
+{
+	auto* item = smart_cast<CInventoryItem*>(find_object(id));
+	if (!item || item->m_ItemCurrPlace.type != eItemPlaceRuck || !item->CanTrade() ||
+	    !READ_IF_EXISTS(pSettings, r_bool, item->object().cNameSect(), "can_trade", TRUE))
+		return false;
+	const auto grid = item->GetInvGridRect();
+	return grid.x2 > 0 && grid.x2 <= 11 && grid.y2 > 0 && grid.y2 <= 32 &&
+	    transfer_ready(id, deal.characters[seat], find_owner(deal.characters[1 - seat]));
+}
+
+void player_closed(PeerId peer, u32 id, PlayerClose reason)
+{
+	Writer w;
+	w.u8(u8(Op::PlayerClosed));
+	w.u32(id);
+	w.u8(u8(reason));
+	net::host_send(peer, Msg::TradeOp, w);
+}
+
+void close_player_deal(u32 id, PlayerClose reason)
+{
+	auto it = g_player_deals.find(id);
+	if (it == g_player_deals.end())
+		return;
+	const auto invitation = it->second.invitation;
+	g_player_deals.erase(it);
+	player_closed(invitation.sender, id, reason);
+	player_closed(invitation.recipient, id, reason);
+}
+
+void send_player_state(const PlayerDeal& deal)
+{
+	for (int seat = 0; seat < 2; ++seat)
+	{
+		Writer w;
+		w.u8(u8(Op::PlayerState));
+		w.u32(deal.invitation.id);
+		w.u32(deal.revision);
+		w.boolean(deal.confirmed[seat]);
+		w.boolean(deal.confirmed[1 - seat]);
+		w.u8(u8(deal.offers[seat].size()));
+		for (u16 item : deal.offers[seat])
+			w.u16(item);
+		w.u8(u8(deal.offers[1 - seat].size()));
+		for (u16 item : deal.offers[1 - seat])
+		{
+			auto* offer = smart_cast<CInventoryItem*>(find_object(item));
+			const auto grid = offer->GetInvGridRect();
+			w.str(offer->object().cNameSect().c_str());
+			w.u16(u16(grid.x1));
+			w.u16(u16(grid.y1));
+			w.u8(u8(grid.x2));
+			w.u8(u8(grid.y2));
+		}
+		net::host_send(seat == 0 ? deal.invitation.sender : deal.invitation.recipient, Msg::TradeOp, w);
+	}
+}
+
+void invalidate_confirmations(PlayerDeal& deal)
+{
+	++deal.revision;
+	deal.confirmed[0] = deal.confirmed[1] = false;
+}
+
+bool remove_stale_offers(PlayerDeal& deal)
+{
+	bool changed = false;
+	for (int seat = 0; seat < 2; ++seat)
+	{
+		auto& items = deal.offers[seat];
+		const auto end = std::remove_if(items.begin(), items.end(), [&](u16 item) { return !player_offer_item(item, deal, seat); });
+		changed |= end != items.end();
+		items.erase(end, items.end());
+	}
+	if (changed)
+		invalidate_confirmations(deal);
+	return changed;
+}
+
+void invite_on_server(PeerId from, Reader& r)
+{
+	const auto kind = consent::Kind(r.u8());
+	const PeerId to = r.u32();
+	if (!r.ok() || r.remaining() || kind != consent::Kind::Trade)
+		return;
+	const u16 sender = player_character(from);
+	const u16 recipient = player_character(to);
+	const bool busy = std::any_of(g_player_deals.begin(), g_player_deals.end(), [&](const auto& entry)
+	{
+		return entry.second.invitation.seat(from) >= 0 || entry.second.invitation.seat(to) >= 0;
+	});
+	PlayerDeal deal{{0, kind, from, to, mgr().now_ms() + kInviteTimeMs}, {sender, recipient}};
+	if (busy || from == to || sender == kNoId || recipient == kNoId || sender == recipient || !player_deal_reachable(deal))
+	{
+		player_closed(from, 0, PlayerClose::Unavailable);
+		return;
+	}
+	if (++g_invitation_serial == 0)
+		++g_invitation_serial;
+	deal.invitation.id = g_invitation_serial;
+	g_player_deals.emplace(deal.invitation.id, deal);
+
+	Writer w;
+	w.u8(u8(Op::Invitation));
+	w.u32(deal.invitation.id);
+	w.u8(u8(kind));
+	w.u32(from);
+	net::host_send(to, Msg::TradeOp, w);
+}
+
+bool player_trade_fits(const PlayerDeal& deal, int seat)
+{
+	CInventoryOwner* owner = find_owner(deal.characters[seat]);
+	if (smart_cast<CActor*>(owner) || deal.offers[1 - seat].empty())
+		return true; // CInventory::CanTakeItem has no upper weight bound for CActor
+	float weight = owner->inventory().TotalWeight();
+	for (u16 id : deal.offers[1 - seat])
+		weight += smart_cast<CInventoryItem*>(find_object(id))->Weight();
+	// The engine queues SELL/BUY events. Count the incoming batch against current
+	// weight because an incoming BUY may run before this player's outgoing SELL.
+	return weight <= owner->MaxCarryWeight();
+}
+
+void player_trade_on_server(Op op, PeerId from, Reader& r)
+{
+	if (op == Op::Invite)
+	{
+		invite_on_server(from, r);
+		return;
+	}
+	const u32 id = r.u32();
+	auto it = g_player_deals.find(id);
+	if (!r.ok() || it == g_player_deals.end())
+		return;
+	auto& deal = it->second;
+	const int seat = deal.invitation.seat(from);
+	if (seat < 0)
+		return;
+	const u64 now = mgr().now_ms();
+	if (now >= deal.invitation.deadline || !player_deal_reachable(deal))
+	{
+		close_player_deal(id, now >= deal.invitation.deadline ? PlayerClose::Expired : PlayerClose::Unavailable);
+		return;
+	}
+	if (op == Op::Cancel && !r.remaining())
+	{
+		close_player_deal(id, PlayerClose::Cancelled);
+		return;
+	}
+	if (op == Op::Answer)
+	{
+		const u8 answer = r.u8();
+		if (!r.ok() || r.remaining() || answer > 1 || !deal.invitation.answer(from, answer != 0, now))
+			return;
+		if (!answer)
+			close_player_deal(id, PlayerClose::Declined);
+		else
+		{
+			deal.invitation.deadline = now + kPlayerTradeTimeMs;
+			send_player_state(deal);
+		}
+		return;
+	}
+	if (deal.invitation.state != consent::State::Accepted)
+		return;
+	if (op == Op::Offer)
+	{
+		const u16 item = r.u16();
+		const u8 add = r.u8();
+		if (!r.ok() || r.remaining() || add > 1)
+			return;
+		remove_stale_offers(deal);
+		auto& items = deal.offers[seat];
+		const auto pos = std::find(items.begin(), items.end(), item);
+		if (add && pos == items.end() && items.size() < kPlayerOfferLimit && player_offer_item(item, deal, seat))
+		{
+			items.push_back(item);
+			invalidate_confirmations(deal);
+		}
+		else if (!add && pos != items.end())
+		{
+			items.erase(pos);
+			invalidate_confirmations(deal);
+		}
+		send_player_state(deal);
+		return;
+	}
+	if (op != Op::Confirm)
+		return;
+	const u32 revision = r.u32();
+	if (!r.ok() || r.remaining())
+		return;
+	if (remove_stale_offers(deal) || revision != deal.revision || (deal.offers[0].empty() && deal.offers[1].empty()))
+	{
+		send_player_state(deal);
+		return;
+	}
+	deal.confirmed[seat] = true;
+	if (!deal.confirmed[1 - seat])
+	{
+		send_player_state(deal);
+		return;
+	}
+	if (!player_trade_fits(deal, 0) || !player_trade_fits(deal, 1))
+	{
+		close_player_deal(id, PlayerClose::Failed);
+		return;
+	}
+	Deal transfer;
+	transfer.seq = id;
+	transfer.sell = deal.offers[0];
+	transfer.buy = deal.offers[1];
+	const bool complete = transfer_deal(transfer, find_owner(deal.characters[0]), find_owner(deal.characters[1]), false);
+	::Msg("[coop] player trade #%u %s: peer %u offered %u items, peer %u offered %u items", id,
+	    complete ? "committed" : "failed", deal.invitation.sender, u32(transfer.sell.size()),
+	    deal.invitation.recipient, u32(transfer.buy.size()));
+	close_player_deal(id, complete ? PlayerClose::Done : PlayerClose::Failed);
+}
+
+void player_trade_server_frame()
+{
+	const u64 now = mgr().now_ms();
+	if (!mode().leads_level() || g_player_deals.empty() || now < g_next_player_check)
+		return;
+	g_next_player_check = now + 250;
+	for (auto it = g_player_deals.begin(); it != g_player_deals.end();)
+	{
+		auto& deal = (it++)->second;
+		if (now >= deal.invitation.deadline)
+			close_player_deal(deal.invitation.id, PlayerClose::Expired);
+		else if (!player_deal_reachable(deal))
+			close_player_deal(deal.invitation.id, PlayerClose::Unavailable);
+		else if (deal.invitation.state == consent::State::Accepted && remove_stale_offers(deal))
+			send_player_state(deal);
+	}
+}
+
+void player_trade_on_client(Op op, Reader& r)
+{
+	const u32 id = r.u32();
+	if (op == Op::Invitation)
+	{
+		const auto kind = consent::Kind(r.u8());
+		const PeerId sender = r.u32();
+		if (r.ok() && !r.remaining() && id && kind == consent::Kind::Trade && sender != kInvalidPeer)
+		{
+			g_pending_invitation = id;
+			g_inviter = sender;
+			g_show_invitation = true;
+		}
+		return;
+	}
+	if (op == Op::PlayerClosed)
+	{
+		const u8 reason = r.u8();
+		if (!r.ok() || r.remaining() || reason > u8(PlayerClose::Failed))
+			return;
+		if (!id)
+		{
+			if (g_trade_request_deadline)
+			{
+				g_trade_request_deadline = 0;
+				if (!g_pending_invitation)
+					g_player_trade_notice = reason;
+			}
+			return;
+		}
+		if (id != g_player_view.id && id != g_pending_invitation && !g_trade_request_deadline)
+			return;
+		g_trade_request_deadline = 0;
+		g_pending_invitation = 0;
+		g_show_invitation = false;
+		g_player_view = {};
+		g_open_player_deal = 0;
+		g_player_trade_notice = reason;
+		return;
+	}
+	if (op != Op::PlayerState || !id || (id != g_player_view.id && id != g_pending_invitation && !g_trade_request_deadline))
+		return;
+	PlayerTradeView view;
+	view.id = id;
+	view.revision = r.u32();
+	view.ready = r.boolean();
+	view.other_ready = r.boolean();
+	const u8 own = r.u8();
+	if (own > kPlayerOfferLimit) return;
+	for (u8 i = 0; i < own; ++i)
+		view.own.push_back(r.u16());
+	const u8 other = r.u8();
+	if (other > kPlayerOfferLimit) return;
+	for (u8 i = 0; i < other; ++i)
+	{
+		const auto section = r.str();
+		OfferedIcon icon{section.c_str(), r.u16(), r.u16(), r.u8(), r.u8()};
+		if (!r.ok() || section.empty() || !icon.width || icon.width > 11 || !icon.height || icon.height > 32)
+			return;
+		view.other.push_back(std::move(icon));
+	}
+	if (!r.ok() || r.remaining())
+		return;
+	if (g_player_view.id != id)
+		g_open_player_deal = id;
+	g_player_view = std::move(view);
+	g_pending_invitation = 0;
+	g_show_invitation = false;
+	g_trade_request_deadline = 0;
+}
+
+void player_trade_client_frame()
+{
+	if (!mode().actor_is_player())
+		return;
+	if (g_trade_request_deadline && mgr().now_ms() >= g_trade_request_deadline)
+	{
+		g_trade_request_deadline = 0;
+		g_player_trade_notice = int(PlayerClose::Expired);
+	}
+	if (g_show_invitation && CurrentGameUI() && !CurrentGameUI()->TopInputReceiver())
+	{
+		g_show_invitation = false;
+		const PeerInfo* sender = mgr().session().peer(g_inviter);
+		struct Args { u32 id; const char* nick; };
+		const Args args{g_pending_invitation, sender ? sender->nick.c_str() : ""};
+		if (script::call_now("coop_player_interaction", "invite", [](lua_State* L, const void* context)
+		    {
+			    const auto& a = *static_cast<const Args*>(context);
+			    lua_pushnumber(L, a.id);
+			    lua_pushstring(L, a.nick);
+			    return 2;
+		    }, &args) != script::CallResult::Done)
+			answer_invitation(args.id, false);
+	}
+	if (g_open_player_deal && CurrentGameUI())
+	{
+		const u32 id = g_open_player_deal;
+		g_open_player_deal = 0;
+		script::call_now("coop_player_interaction", "dismiss_invite", [](lua_State*, const void*) { return 0; }, nullptr);
+		auto& menu = CurrentGameUI()->GetActorMenu();
+		if (!Actor() || !Actor()->g_Alive() || CurrentGameUI()->TopInputReceiver() || menu.IsShown())
+			cancel_player_trade(id);
+		else
+		{
+			menu.SetActor(Actor());
+			menu.OpenPlayerTrade(id);
+		}
+	}
+	if (g_player_trade_notice >= 0)
+	{
+		const int reason = g_player_trade_notice;
+		g_player_trade_notice = -1;
+		script::call_now("coop_player_interaction", "trade_closed", [](lua_State* L, const void* context)
+		{
+			lua_pushinteger(L, *static_cast<const int*>(context));
+			return 1;
+		}, &reason);
+	}
+}
+
 void on_trade_op(PeerId from, Reader& r)
 {
 	const Op op = Op(r.u8());
@@ -935,13 +1354,13 @@ void on_trade_op(PeerId from, Reader& r)
 		if (mode().leads_level() && from != kHostPeer)
 			host_on_deal(from, r);
 		break;
-	case Op::Result:
-		if (is_mirror())
-			client_on_result(r);
-		break;
-	case Op::TraderMoney:
-		if (is_mirror())
-			client_on_trader_money(r);
+	case Op::Invite:
+	case Op::Answer:
+	case Op::Cancel:
+	case Op::Offer:
+	case Op::Confirm:
+		if (mode().leads_level())
+			player_trade_on_server(op, from, r);
 		break;
 	default:
 		break;
@@ -962,10 +1381,107 @@ void install_server(Session& s)
 	});
 }
 
-void install_client(Endpoint& e) { e.on(Msg::TradeOp, &on_trade_op); }
+void install_client(Endpoint& e)
+{
+	e.on(Msg::TradeOp, [](PeerId from, Reader& r)
+	{
+		if (from != kHostPeer)
+			return;
+		const Op op = Op(r.u8());
+		if (!r.ok())
+			return;
+		switch (op)
+		{
+		case Op::Invitation:
+		case Op::PlayerState:
+		case Op::PlayerClosed:
+			player_trade_on_client(op, r);
+			break;
+		case Op::Result:
+			if (is_mirror()) client_on_result(r);
+			break;
+		case Op::TraderMoney:
+			if (is_mirror()) client_on_trader_money(r);
+			break;
+		default:
+			break;
+		}
+	});
+}
+
+bool invite_player(PeerId to)
+{
+	if (to == kInvalidPeer || !mgr().active() || !mode().actor_is_player() ||
+	    g_trade_request_deadline || g_pending_invitation || g_player_view.id)
+		return false;
+	Writer w;
+	w.u8(u8(Op::Invite));
+	w.u8(u8(consent::Kind::Trade));
+	w.u32(to);
+	g_trade_request_deadline = mgr().now_ms() + kInviteTimeMs + 5000;
+	net::client_send(Msg::TradeOp, w);
+	return true;
+}
+
+bool answer_invitation(u32 id, bool accept)
+{
+	if (!id || id != g_pending_invitation)
+		return false;
+	Writer w;
+	w.u8(u8(Op::Answer));
+	w.u32(id);
+	w.boolean(accept);
+	net::client_send(Msg::TradeOp, w);
+	return true;
+}
+
+void cancel_player_trade(u32 id)
+{
+	if (!player_trade_view(id))
+		return;
+	Writer w;
+	w.u8(u8(Op::Cancel));
+	w.u32(id);
+	net::client_send(Msg::TradeOp, w);
+}
+
+const PlayerTradeView* player_trade_view(u32 id)
+{
+	return id != 0 && id == g_player_view.id ? &g_player_view : nullptr;
+}
+
+bool change_player_offer(u32 id, u16 local_item, bool add)
+{
+	const u16 item = join::to_host(local_item);
+	if (!player_trade_view(id) || g_player_view.awaiting_update || item == kNoId)
+		return false;
+	Writer w;
+	w.u8(u8(Op::Offer));
+	w.u32(id);
+	w.u16(item);
+	w.boolean(add);
+	g_player_view.awaiting_update = true;
+	net::client_send(Msg::TradeOp, w);
+	return true;
+}
+
+bool confirm_player_trade(u32 id)
+{
+	if (!player_trade_view(id) || g_player_view.awaiting_update || g_player_view.ready)
+		return false;
+	Writer w;
+	w.u8(u8(Op::Confirm));
+	w.u32(id);
+	w.u32(g_player_view.revision);
+	g_player_view.awaiting_update = true;
+	net::client_send(Msg::TradeOp, w);
+	return true;
+}
 
 void frame()
 {
+	player_trade_server_frame();
+	player_trade_client_frame();
 	search_frame();
 	if (g_have_queued.load()) // the Lua window's deals, sent on the main thread
 	{
@@ -1021,6 +1537,13 @@ void frame()
 
 void reset()
 {
+	g_player_deals.clear();
+	g_next_player_check = 0;
+	g_player_view = {};
+	g_pending_invitation = g_open_player_deal = 0;
+	g_show_invitation = false;
+	g_trade_request_deadline = 0;
+	g_player_trade_notice = -1;
 	g_peers.clear();
 	g_open.clear();
 	g_permits.clear();
@@ -1040,6 +1563,12 @@ void reset()
 
 void on_peer_left(PeerId id)
 {
+	for (auto it = g_player_deals.begin(); it != g_player_deals.end();)
+	{
+		const auto invitation = (it++)->second.invitation;
+		if (invitation.seat(id) >= 0)
+			close_player_deal(invitation.id, PlayerClose::Unavailable);
+	}
 	g_peers.erase(id); // his money stays on his character (P4, coop_money)
 	g_open.erase(id);
 	g_permits.revoke(id);

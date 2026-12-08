@@ -235,6 +235,12 @@ bool on_use_person(CInventoryOwner* person);
 // CActor::ActorUse after on_use_person: a wounded teammate in reach and in front of the camera, when the
 // crosshair is on something else (a corpse, an item beside him). True = consumed as on_use_person.
 bool on_use_nearby();
+bool on_use_rescue_in_progress();
+bool select_interaction(u32 ticket, const char* action);
+void close_interaction(u32 ticket);
+PeerId interaction_peer(u32 ticket);
+bool request_player_trade(u32 ticket);
+bool carrying(const CActor* actor);
 // players::drive_avatar (lead hook): a wounded / dead player's avatar plays a lying pose instead of the
 // owner's motions. True = pose handled, skip the snapshot motions.
 bool avatar_pose_override(CAI_Stalker* avatar);

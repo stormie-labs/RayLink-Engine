@@ -61,6 +61,7 @@ inline constexpr Msg kLinkMessages[] = {
 	Msg::PlayerWounded, Msg::PlayerRevive, Msg::PlayerRules, Msg::NewCharacter, // coop_survival
 	Msg::DeathMarker, // coop_death
 	Msg::ReqMoney, Msg::MoneyBalance, // coop_money
+	Msg::TradeOp, // player invitations and exchange
 	Msg::SyncRequest, Msg::SyncResult, // coop_sync_api
 	Msg::ScriptEvent, // coop_script: coop.send_event to peer 0 in the host's process
 	// The board (the host player's vote, his placard) and the simultaneous load (his LoadWait, his LoadReady)

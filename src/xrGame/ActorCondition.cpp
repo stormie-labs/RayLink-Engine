@@ -1,4 +1,5 @@
 #include "pch_script.h"
+#include "coop/coop_survival.h"
 #include "actorcondition.h"
 #include "actor.h"
 #include "actorEffector.h"
@@ -557,6 +558,8 @@ void CActorCondition::ConditionWalk(float weight, bool accel, bool sprint)
 		power += m_fWalkWeightPower * weight * (weight > 1.f ? m_fOverweightWalkK : 1.f);
 
 	power *= m_fDeltaTime * (accel ? (sprint ? m_fSprintK : m_fAccelK) : 1.f);
+	if (sprint && coop::survival::carrying(&object()))
+		power *= 2.f;
 	m_fPower -= HitPowerEffect(power);
 	clamp(m_fPower, 0.f, 1.f);
 }

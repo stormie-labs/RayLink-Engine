@@ -35,10 +35,81 @@
 #include "../PDA.h"
 #include "../ActorBackpack.h"
 #include "../actor_defs.h"
+#include "../coop/coop_trade.h"
+#include "../coop/coop_join.h"
+#include "UI3tButton.h"
 
  //Alundaio
 
 void move_item_from_to(u16 from_id, u16 to_id, u16 what_id);
+bool FindItemInList(CUIDragDropListEx* lst, PIItem pItem, CUICellItem*& ci_res);
+
+namespace
+{
+class CUIPlayerTradeIcon final : public CUICellItem
+{
+public:
+	explicit CUIPlayerTradeIcon(const coop::trade::OfferedIcon& icon)
+	{
+		m_pData = nullptr;
+		m_grid_size.set(icon.width, icon.height);
+		const float x = 50.f * icon.x;
+		const float y = 50.f * icon.y;
+		const char* section = icon.section.c_str();
+		SetTextureRect(Frect().set(x, y, x + 50.f * m_grid_size.x, y + 50.f * m_grid_size.y));
+		SetStretchTexture(true);
+		if (pSettings->line_exist(section, "icons_texture"))
+			SetShader(InventoryUtilities::GetCustomIconTextureShader(pSettings->r_string(section, "icons_texture")));
+		else
+			SetShader(InventoryUtilities::GetEquipmentIconsShader());
+	}
+
+	bool OnMouseAction(float, float, EUIMessages) override { return false; }
+	bool OnKeyboardAction(int, EUIMessages) override { return false; }
+};
+}
+
+void CUIActorMenu::OpenPlayerTrade(u32 id)
+{
+	m_playerTradeId = id;
+	m_playerTradeRevision = 0;
+	SetMenuMode(mmInventory);
+	ShowDialog(true);
+}
+
+void CUIActorMenu::ConfirmPlayerTrade(CUIWindow*, void*)
+{
+	const auto* view = coop::trade::player_trade_view(m_playerTradeId);
+	if (view && m_playerTradeRevision == view->revision && !CUIDragDropListEx::m_drag_item)
+		coop::trade::confirm_player_trade(m_playerTradeId);
+}
+
+void CUIActorMenu::RefreshPlayerTrade()
+{
+	const auto* view = coop::trade::player_trade_view(m_playerTradeId);
+	if (!view)
+		return;
+	const bool dragging = CUIDragDropListEx::m_drag_item != nullptr;
+	m_playerTradeConfirm->Enable(!dragging && m_playerTradeRevision == view->revision && !view->awaiting_update &&
+	    !view->ready && (!view->own.empty() || !view->other.empty()));
+	m_playerTradeStatus->SetTextST(view->ready ? "st_coop_interaction_trade_wait" :
+	    view->other_ready ? "st_coop_interaction_trade_other_ready" : "st_coop_interaction_trade_hint");
+	if (view->revision == m_playerTradeRevision || dragging)
+		return;
+
+	// Use a clean inventory snapshot so each server-accepted id has exactly one local cell.
+	InitInventoryContents(m_pInventoryBagList);
+	m_playerTradeRevision = view->revision;
+	for (u16 id : view->own)
+	{
+		auto* item = smart_cast<CInventoryItem*>(Level().Objects.net_Find(coop::join::to_local(id)));
+		CUICellItem* cell = nullptr;
+		if (item && FindItemInList(m_pInventoryBagList, item, cell))
+			m_playerTradeOwn->SetItem(m_pInventoryBagList->RemoveItem(cell, false));
+	}
+	for (const auto& icon : view->other)
+		m_playerTradeOther->SetItem(xr_new<CUIPlayerTradeIcon>(icon));
+}
 
 void CUIActorMenu::InitInventoryMode()
 {
@@ -56,6 +127,21 @@ void CUIActorMenu::InitInventoryMode()
 	m_RightDelimiter->Show(false);
 
 	InitInventoryContents(m_pInventoryBagList);
+	if (m_playerTradeId)
+	{
+		m_pTrashList->Show(false);
+		m_LeftBackground->Show(true);
+		m_playerTradeOwnFrame->Show(true);
+		m_playerTradeOtherFrame->Show(true);
+		m_playerTradeOwn->Show(true);
+		m_playerTradeOther->Show(true);
+		m_playerTradeConfirm->Show(true);
+		m_playerTradeConfirm->Enable(false);
+		RefreshPlayerTrade();
+		m_playerTradeOwnLabel->Show(true);
+		m_playerTradeOtherLabel->Show(true);
+		m_playerTradeStatus->Show(true);
+	}
 
 	VERIFY(CurrentGameUI());
 	CurrentGameUI()->UIMainIngameWnd->ShowZoneMap(true);
@@ -65,6 +151,21 @@ void CUIActorMenu::InitInventoryMode()
 void CUIActorMenu::DeInitInventoryMode()
 {
 	m_pTrashList->Show(false);
+	if (m_playerTradeId)
+	{
+		coop::trade::cancel_player_trade(m_playerTradeId);
+		m_playerTradeId = 0;
+		m_playerTradeRevision = 0;
+		m_LeftBackground->Show(false);
+		m_playerTradeOwnFrame->Show(false);
+		m_playerTradeOtherFrame->Show(false);
+		m_playerTradeOwn->Show(false);
+		m_playerTradeOther->Show(false);
+		m_playerTradeConfirm->Show(false);
+		m_playerTradeOwnLabel->Show(false);
+		m_playerTradeOtherLabel->Show(false);
+		m_playerTradeStatus->Show(false);
+	}
 	//	m_clock_value->Show					(false);
 }
 
@@ -245,6 +346,7 @@ void CUIActorMenu::OnInventoryAction(PIItem pItem, u16 action_type)
 		m_pInventoryBagList,
 		m_pTradeActorBagList,
 		m_pTradeActorList,
+		m_playerTradeOwn,
 		NULL
 	};
 
@@ -501,7 +603,7 @@ void CUIActorMenu::InitInventoryContents(CUIDragDropListEx* pBagList)
 
 	for (int i = 0; i < m_sort_kinds.size(); i++)
 	{
-		if (0 == xr_strcmp(m_sort_kinds[i], "s_all"))
+		if (m_playerTradeId || 0 == xr_strcmp(m_sort_kinds[i], "s_all"))
 			m_sort_buttons.at(i)->Enable(false);
 		else
 			m_sort_buttons.at(i)->Enable(true);
@@ -514,6 +616,9 @@ void CUIActorMenu::InitInventoryContents(CUIDragDropListEx* pBagList)
 
 void CUIActorMenu::FilterActorBagList(int mode)
 {
+	if (m_playerTradeId)
+		return;
+
 	m_pInventoryBagList->ClearAll(true);
 
 	CUIDragDropListEx* templist = NULL;

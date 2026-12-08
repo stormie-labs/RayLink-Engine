@@ -6,6 +6,7 @@
 ////////////////////////////////////////////////////////////////////////////
 
 #include "stdafx.h"
+#include "../coop/coop_trade.h"
 #include "UIActorMenu.h"
 #include "UIActorStateInfo.h"
 #include "../actor.h"
@@ -82,6 +83,15 @@ bool CUIActorMenu::OnItemDrop(CUICellItem* itm)
 	if (!old_owner || !new_owner)
 	{
 		return false;
+	}
+	if (m_playerTradeId)
+	{
+		auto* item = static_cast<PIItem>(itm->m_pData);
+		const bool stage = old_owner == m_pInventoryBagList && new_owner == m_playerTradeOwn;
+		const bool unstage = old_owner == m_playerTradeOwn && new_owner == m_pInventoryBagList;
+		if (item && !item->IsQuestItem() && (stage || unstage))
+			coop::trade::change_player_offer(m_playerTradeId, item->object().ID(), stage);
+		return true;
 	}
 	EDDListType t_new = GetListType(new_owner);
 	EDDListType t_old = GetListType(old_owner);
@@ -233,6 +243,8 @@ bool CUIActorMenu::OnItemStartDrag(CUICellItem* itm)
 
 bool CUIActorMenu::OnItemDbClick(CUICellItem* itm)
 {
+	if (m_playerTradeId)
+		return true;
 	SetCurrentItem(itm);
 	InfoCurItem(NULL);
 	CUIDragDropListEx* old_owner = itm->OwnerList();
@@ -335,6 +347,8 @@ bool CUIActorMenu::OnItemSelected(CUICellItem* itm)
 
 bool CUIActorMenu::OnItemRButtonClick(CUICellItem* itm)
 {
+	if (m_playerTradeId)
+		return true;
 	SetCurrentItem(itm);
 	InfoCurItem(NULL);
 	ActivatePropertiesBox();
@@ -420,7 +434,7 @@ bool CUIActorMenu::OnKeyboardAction(int dik, EUIMessages keyboard_action)
 	InfoCurItem(NULL);
 	if (is_binded(kDROP, dik))
 	{
-		if (WINDOW_KEY_PRESSED == keyboard_action && CurrentIItem() && !CurrentIItem()->IsQuestItem()
+		if (!m_playerTradeId && WINDOW_KEY_PRESSED == keyboard_action && CurrentIItem() && !CurrentIItem()->IsQuestItem()
 			&& CurrentIItem()->parent_id() == m_pActorInvOwner->object_id())
 		{
 			SendEvent_Item_Drop(CurrentIItem(), m_pActorInvOwner->object_id());

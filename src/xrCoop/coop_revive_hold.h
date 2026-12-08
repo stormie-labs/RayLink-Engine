@@ -51,10 +51,17 @@ enum Op : uint8_t
 	OpDone = 10,
 	OpLosses = 11, // world server -> the map server of the body: u16 character, u16 seq, u8 drop mode, u8 share
 	OpStash = 12, // world server -> the map server of the body: u16 character, all he has goes into a stash there (a hardcore retirement)
+	OpCarryStart = 13, // carrier -> map authority: u16 target, u16 wound sequence
+	OpCarryStop = 14, // carrier -> map authority
+	OpCarryMove = 15, // map authority -> wounded owner: u16 target, u16 wound sequence, vec3 position
+	OpCarryState = 16, // map authority -> carrier: u16 carrier, u16 reserved, u8 active
 };
 
 // What a client may send under this message: the others are the host's orders.
-inline bool is_client_op(uint8_t op) { return op == OpRequest || op == OpBegin || op == OpCancel; }
+inline bool is_client_op(uint8_t op)
+{
+	return op == OpRequest || op == OpBegin || op == OpCancel || op == OpCarryStart || op == OpCarryStop;
+}
 
 enum Refusal : uint8_t
 {

@@ -110,6 +110,18 @@ protected:
 	CUIDragDropListEx* m_pTradePartnerList;
 	CUIDragDropListEx* m_pDeadBodyBagList;
 	CUIDragDropListEx* m_pTrashList;
+	CUIWindow* m_playerTradeOwnFrame;
+	CUIWindow* m_playerTradeOtherFrame;
+	CUIDragDropListEx* m_playerTradeOwn;
+	CUIDragDropListEx* m_playerTradeOther;
+	CUI3tButton* m_playerTradeConfirm;
+	CUITextWnd* m_playerTradeOwnLabel;
+	CUITextWnd* m_playerTradeOtherLabel;
+	CUITextWnd* m_playerTradeStatus;
+	u32 m_playerTradeId = 0;
+	u32 m_playerTradeRevision = 0;
+	void RefreshPlayerTrade();
+	void xr_stdcall ConfirmPlayerTrade(CUIWindow*, void*);
 
 	enum { e_af_count = 5 };
 
@@ -185,6 +197,7 @@ public:
 
 public:
 	void SetMenuMode(EMenuMode mode);
+	void OpenPlayerTrade(u32 id);
 	EMenuMode GetMenuMode() { return m_currMenuMode; };
 	void SetActor(CInventoryOwner* io);
 	void SetPartner(CInventoryOwner* io);

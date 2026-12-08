@@ -1,0 +1,231 @@
+local window
+local WINDOW_NAME = "UICoopPlayerInteraction"
+local function tr(key)
+	return game.translate_string("st_coop_interaction_" .. key)
+end
+
+local function notify(key)
+	if db.actor then
+		news_manager.send_tip(db.actor, tr(key), nil, nil, 4000)
+	end
+end
+
+-- Positions on the three sectors of the stock ammo wheel, in 1024x768 UI space.
+local sector_positions = { { 421, 318 }, { 603, 318 }, { 512, 502 } }
+local action_spacing = { [1] = { 3 }, [2] = { 1, 2 }, [3] = { 1, 2, 3 } }
+
+local actions = {
+	alive = {
+		{ id = "trade", label = "trade" },
+		{ id = "money", label = "money" },
+	},
+	wounded = {
+		{ id = "heal", label = "heal", needs_medkit = true },
+		{ id = "carry", label = "carry" },
+	},
+	carrying = {
+		{ id = "put_down", label = "put_down" },
+	},
+}
+
+class "UICoopPlayerInteraction" (CUIScriptWnd)
+
+function UICoopPlayerInteraction:__init() super()
+	self:SetWndRect(Frect():set(0, 0, 1024, 768))
+	self:AllowMovement(false)
+
+	local ammo = CScriptXmlInit()
+	ammo:ParseFile("ui_wheel_ammo.xml")
+	self.wheel = ammo:InitStatic("wheel", self)
+	self.background = ammo:InitStatic("wheel:background", self.wheel)
+
+	local xml = CScriptXmlInit()
+	xml:ParseFile("ui_coop_player_interaction.xml")
+	self.title = xml:InitTextWnd("title", self)
+	self.money_panel = xml:InitFrame("money_panel", self)
+	self.money_title = xml:InitTextWnd("money_title", self)
+	self.amount = xml:InitEditBox("money_amount", self)
+	self.money_status = xml:InitTextWnd("money_status", self)
+	self.send = xml:Init3tButton("money_send", self)
+	self.cancel = xml:Init3tButton("money_cancel", self)
+	self.money_controls = { self.money_panel, self.money_title, self.amount, self.money_status, self.send, self.cancel }
+	self.money_title:SetText(tr("money"))
+	self.send:TextControl():SetText(tr("send"))
+	self.cancel:TextControl():SetText(tr("cancel"))
+	self:Register(self.send, "money_send")
+	self:Register(self.cancel, "money_cancel")
+	self:AddCallback("money_send", ui_events.BUTTON_CLICKED, function() self:Submit() end, self)
+	self:AddCallback("money_cancel", ui_events.BUTTON_CLICKED, function() self:Close() end, self)
+
+	self.buttons = {}
+	for i = 1, #sector_positions do
+		local index = i
+		local name = "action_" .. index
+		local button = xml:Init3tButton("action", self)
+		self.buttons[index] = button
+		self:Register(button, name)
+		self:AddCallback(name, ui_events.BUTTON_CLICKED, function() self:Choose(index) end, self)
+	end
+end
+
+function UICoopPlayerInteraction:Open(ticket, state, can_heal)
+	self.ticket = ticket
+	self.money_open = false
+	for _, control in ipairs(self.money_controls) do control:Show(false) end
+	self.wheel:Show(true)
+	self.title:Show(true)
+	self.actions = actions[state] or {}
+	self.can_heal = can_heal
+	local count = #self.actions
+	self.title:SetText(tr(count > 0 and "title" or "no_actions"))
+	for index, button in ipairs(self.buttons) do
+		local action = self.actions[index]
+		button:Show(action ~= nil)
+		if action then
+			local position = sector_positions[action_spacing[count][index]]
+			button:SetWndPos(vector2():set(position[1] - 56, position[2] - 23))
+			local available = not action.needs_medkit or can_heal
+			button:TextControl():SetText(tr(available and action.label or "need_medkit"))
+			button:Enable(available)
+		end
+	end
+	self:ShowDialog(true)
+	Register_UI(WINDOW_NAME, "coop_player_interaction")
+end
+
+function UICoopPlayerInteraction:Close()
+	if self.invite_id then
+		coop.player_invitation_answer(self.invite_id, false)
+		self.invite_id = nil
+	end
+	if self.money_open then self.amount:CaptureFocus(false) end
+	self.money_open = false
+	if self.ticket then
+		coop.player_interaction_close(self.ticket)
+		self.ticket = nil
+	end
+	if self:IsShown() then self:HideDialog() end
+	Unregister_UI(WINDOW_NAME)
+end
+
+function UICoopPlayerInteraction:Choose(index)
+	local action = self.actions[index]
+	if not self.ticket or not action or (action.needs_medkit and not self.can_heal) then return end
+	if action.id == "money" then
+		if not coop.player_interaction_peer(self.ticket) then self:Close() return end
+		self.money_open = true
+		self:ShowPrompt(tr("money"), tr("amount"), tr("send"), tr("cancel"))
+		self.amount:SetText("")
+		self.amount:CaptureFocus(true)
+		return
+	end
+	if action.id == "trade" then
+		local ticket = self.ticket
+		self.ticket = nil
+		self:Close()
+		if coop.player_interaction_trade(ticket) then
+			notify("trade_requested")
+		else
+			notify("trade_unavailable")
+		end
+		return
+	end
+	coop.player_interaction_select(self.ticket, action.id)
+	self:Close()
+end
+
+function UICoopPlayerInteraction:ShowPrompt(title, status, accept, decline)
+	self.wheel:Show(false)
+	self.title:Show(false)
+	for _, button in ipairs(self.buttons) do button:Show(false) end
+	for _, control in ipairs(self.money_controls) do control:Show(true) end
+	self.amount:Show(self.money_open)
+	self.money_title:SetText(title)
+	self.money_status:SetText(status)
+	self.send:TextControl():SetText(accept)
+	self.cancel:TextControl():SetText(decline)
+end
+
+function UICoopPlayerInteraction:Submit()
+	if self.invite_id then
+		coop.player_invitation_answer(self.invite_id, true)
+		self.invite_id = nil
+		self:Close()
+	else
+		self:SendMoney()
+	end
+end
+
+function UICoopPlayerInteraction:SendMoney()
+	if not self.money_open or not self.ticket then return end
+	local peer = coop.player_interaction_peer(self.ticket)
+	if not peer then
+		self.money_status:SetText(tr("target_unavailable"))
+		return
+	end
+	local raw = self.amount:GetText()
+	local amount = raw:match("^%d+$") and tonumber(raw)
+	if not amount or amount < 1 or amount > 4294967295 then
+		self.money_status:SetText(tr("amount"))
+		return
+	end
+	local ok, reason = coop.money_give(peer, amount)
+	if ok then
+		self:Close()
+	else
+		local key = reason == "not enough money" and "insufficient" or "money_failed"
+		self.money_status:SetText(tr(key))
+	end
+end
+
+function UICoopPlayerInteraction:OnKeyboard(dik, keyboard_action)
+	if keyboard_action == ui_events.WINDOW_KEY_PRESSED then
+		if dik == DIK_keys.DIK_ESCAPE or (not self.money_open and not self.invite_id and dik_to_bind(dik) == key_bindings.kUSE) then
+			self:Close()
+			return true
+		end
+		if self.money_open or self.invite_id then
+			if dik == DIK_keys.DIK_RETURN or dik == DIK_keys.DIK_NUMPADENTER then
+				self:Submit()
+				return true
+			end
+			return CUIScriptWnd.OnKeyboard(self, dik, keyboard_action)
+		end
+		for i = 1, #self.actions do
+			if dik == DIK_keys["DIK_" .. i] then
+				self:Choose(i)
+				return true
+			end
+		end
+	end
+	return CUIScriptWnd.OnKeyboard(self, dik, keyboard_action)
+end
+
+function open(ticket, state, can_heal)
+	if not window then window = UICoopPlayerInteraction() end
+	if window.ticket then window:Close() end
+	window:Open(ticket, state, can_heal)
+end
+
+function invite(id, sender)
+	if not window then window = UICoopPlayerInteraction() end
+	if window.ticket or window.invite_id then window:Close() end
+	window.invite_id = id
+	window:ShowPrompt(tr("trade_invite"), sender, tr("accept"), tr("decline"))
+	window:ShowDialog(true)
+	Register_UI(WINDOW_NAME, "coop_player_interaction")
+end
+
+function dismiss_invite()
+	if window and window.invite_id then
+		window.invite_id = nil
+		window:Close()
+	end
+end
+
+function trade_closed(reason)
+	dismiss_invite()
+	local labels = { "trade_done", "trade_declined", "trade_cancelled", "trade_unavailable", "trade_expired", "trade_failed" }
+	local key = labels[reason + 1]
+	if key then notify(key) end
+end

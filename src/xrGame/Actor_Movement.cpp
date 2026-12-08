@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include "coop/coop_survival.h"
 
 #include "actor.h"
 #include "inventory.h"
@@ -312,6 +313,13 @@ void CActor::g_cl_CheckControls(u32 mstate_wf, Fvector& vControlAccel, float& Ju
 						scale *= m_fWalk_StrafeFactor;
 				}
 
+				if (coop::survival::carrying(this))
+				{
+					if (mstate_real & mcSprint)
+						scale *= 0.80f;
+					else if (bAccelerated && !IsZoomAimingMode())
+						scale *= 0.75f;
+				}
 				vControlAccel.mul(scale);
 				cam_eff_factor = scale;
 			} //scale>EPS

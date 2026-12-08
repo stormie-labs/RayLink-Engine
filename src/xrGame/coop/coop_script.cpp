@@ -1919,6 +1919,50 @@ int l_bleed_left(lua_State* L)
 	return 1;
 }
 
+int l_player_interaction_select(lua_State* L)
+{
+	u32 ticket = 0;
+	const char* action = lua_type(L, 2) == LUA_TSTRING ? lua_tostring(L, 2) : nullptr;
+	lua_pushboolean(L, lua_api::arg_whole_u32(L, 1, 0xffffffffu, ticket) && survival::select_interaction(ticket, action));
+	return 1;
+}
+
+int l_player_interaction_close(lua_State* L)
+{
+	u32 ticket = 0;
+	if (lua_api::arg_whole_u32(L, 1, 0xffffffffu, ticket))
+		survival::close_interaction(ticket);
+	return 0;
+}
+
+int l_player_interaction_peer(lua_State* L)
+{
+	u32 ticket = 0;
+	const PeerId peer = lua_api::arg_whole_u32(L, 1, 0xffffffffu, ticket)
+	    ? survival::interaction_peer(ticket) : kInvalidPeer;
+	if (peer == kInvalidPeer)
+		lua_pushnil(L);
+	else
+		lua_pushnumber(L, peer);
+	return 1;
+}
+
+int l_player_interaction_trade(lua_State* L)
+{
+	u32 ticket = 0;
+	lua_pushboolean(L, lua_api::arg_whole_u32(L, 1, 0xffffffffu, ticket) &&
+	    survival::request_player_trade(ticket));
+	return 1;
+}
+
+int l_player_invitation_answer(lua_State* L)
+{
+	u32 id = 0;
+	lua_pushboolean(L, lua_type(L, 2) == LUA_TBOOLEAN && lua_api::arg_whole_u32(L, 1, 0xffffffffu, id) &&
+	    trade::answer_invitation(id, lua_toboolean(L, 2) != 0));
+	return 1;
+}
+
 // coop.revive_progress() (docs/HUD_V2.md, scripts\coop_hud_revive.script) -> nil | table; nil without a session
 // or when I neither hold USE on a wounded teammate nor lie wounded myself. A table has only the parts that apply:
 //   reviving   = { peer, avatar_id, nick, progress 0..1, ms_left, item = "medkit"|"stimpack", section, sent }  I revive
@@ -2583,6 +2627,11 @@ void register_raw(lua_State* L)
 		{"rollback_pending", &l_rollback_pending},
 		{"saves_open", &l_saves_open},
 		{"bleed_left", &l_bleed_left},
+		{"player_interaction_select", &l_player_interaction_select},
+		{"player_interaction_close", &l_player_interaction_close},
+		{"player_interaction_peer", &l_player_interaction_peer},
+		{"player_interaction_trade", &l_player_interaction_trade},
+		{"player_invitation_answer", &l_player_invitation_answer},
 		{"revive_progress", &l_revive_progress}, // the revive / give-up holds for scripts\coop_hud_revive
 		{"player_safemode", &l_player_safemode},
 		{"avatar_headlamp", &l_avatar_headlamp}, // scripts\coop_hud_glare

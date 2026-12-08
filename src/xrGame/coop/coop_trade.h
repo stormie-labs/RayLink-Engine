@@ -89,6 +89,32 @@ void frame(); // main thread, every frame
 void reset(); // session started / ended / world replaced
 void on_peer_left(PeerId id);
 void print_status();
+// Player exchange. Item ids in snapshots use the level authority's numbering.
+struct OfferedIcon
+{
+	xr_string section;
+	u16 x, y;
+	u8 width, height;
+};
+
+struct PlayerTradeView
+{
+	u32 id = 0;
+	u32 revision = 0;
+	xr_vector<u16> own;
+	xr_vector<OfferedIcon> other;
+	bool ready = false;
+	bool other_ready = false;
+	bool awaiting_update = false;
+};
+
+bool invite_player(PeerId to);
+bool answer_invitation(u32 id, bool accept);
+void cancel_player_trade(u32 id);
+bool change_player_offer(u32 id, u16 local_item, bool add);
+bool confirm_player_trade(u32 id);
+const PlayerTradeView* player_trade_view(u32 id);
+
 
 // --- engine hooks: trade window (ui/UIActorMenuTrade.cpp) ---
 // CUIActorMenu::TransferItems. Client in a session: sends the deal to the host, moves the cells

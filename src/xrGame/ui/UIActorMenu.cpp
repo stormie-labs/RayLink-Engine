@@ -209,6 +209,15 @@ void CUIActorMenu::Draw()
 
 void CUIActorMenu::Update()
 {
+	if (m_playerTradeId)
+	{
+		if (!coop::trade::player_trade_view(m_playerTradeId))
+		{
+			HideDialog();
+			return;
+		}
+		RefreshPlayerTrade();
+	}
 	if (coop::trade::refresh_actor_menu(*this)) // coop: content changed elsewhere, lists rebuilt
 		UpdateItemsPlace();
 	{
@@ -310,9 +319,9 @@ EDDListType CUIActorMenu::GetListType(CUIDragDropListEx* l)
 	}
 
 	if (l == m_pTradeActorBagList) return iActorBag;
-	if (l == m_pTradeActorList) return iActorTrade;
+	if (l == m_pTradeActorList || l == m_playerTradeOwn) return iActorTrade;
 	if (l == m_pTradePartnerBagList) return iPartnerTradeBag;
-	if (l == m_pTradePartnerList) return iPartnerTrade;
+	if (l == m_pTradePartnerList || l == m_playerTradeOther) return iPartnerTrade;
 	if (l == m_pDeadBodyBagList) return iDeadBodyBag;
 
 	if (l == m_pQuickSlot) return iQuickSlot;
@@ -836,6 +845,8 @@ void CUIActorMenu::ClearAllLists()
 	m_pTradeActorList->ClearAll(true);
 	m_pTradePartnerBagList->ClearAll(true);
 	m_pTradePartnerList->ClearAll(true);
+	m_playerTradeOwn->ClearAll(true);
+	m_playerTradeOther->ClearAll(true);
 	m_pDeadBodyBagList->ClearAll(true);
 }
 

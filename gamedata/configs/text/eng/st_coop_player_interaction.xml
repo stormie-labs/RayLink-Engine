@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<string_table>
+	<string id="st_coop_interaction_title"><text>Teammate</text></string>
+	<string id="st_coop_interaction_no_actions"><text>No actions available</text></string>
+	<string id="st_coop_interaction_trade"><text>Trade</text></string>
+	<string id="st_coop_interaction_money"><text>Send money</text></string>
+	<string id="st_coop_interaction_heal"><text>Heal</text></string>
+	<string id="st_coop_interaction_carry"><text>Carry</text></string>
+	<string id="st_coop_interaction_put_down"><text>Put down</text></string>
+	<string id="st_coop_interaction_need_medkit"><text>Need medkit</text></string>
+	<string id="st_coop_interaction_send"><text>Send</text></string>
+	<string id="st_coop_interaction_cancel"><text>Cancel</text></string>
+	<string id="st_coop_interaction_amount"><text>Enter the amount in rubles</text></string>
+	<string id="st_coop_interaction_insufficient"><text>Not enough money</text></string>
+	<string id="st_coop_interaction_money_failed"><text>Transfer unavailable</text></string>
+	<string id="st_coop_interaction_target_unavailable"><text>Player is out of reach</text></string>
+	<string id="st_coop_interaction_trade_own"><text>Your offer</text></string>
+	<string id="st_coop_interaction_trade_other"><text>Other player's offer</text></string>
+	<string id="st_coop_interaction_trade_invite"><text>Trade invitation</text></string>
+	<string id="st_coop_interaction_accept"><text>Accept</text></string>
+	<string id="st_coop_interaction_decline"><text>Decline</text></string>
+	<string id="st_coop_interaction_trade_hint"><text>Drag items into your offer</text></string>
+	<string id="st_coop_interaction_trade_wait"><text>Waiting for confirmation</text></string>
+	<string id="st_coop_interaction_trade_other_ready"><text>Other player is ready</text></string>
+	<string id="st_coop_interaction_trade_done"><text>Trade completed</text></string>
+	<string id="st_coop_interaction_trade_declined"><text>Trade declined</text></string>
+	<string id="st_coop_interaction_trade_cancelled"><text>Trade cancelled</text></string>
+	<string id="st_coop_interaction_trade_unavailable"><text>Player or trade unavailable</text></string>
+	<string id="st_coop_interaction_trade_expired"><text>Trade timed out</text></string>
+	<string id="st_coop_interaction_trade_failed"><text>The server could not complete the trade</text></string>
+	<string id="st_coop_interaction_trade_requested"><text>Waiting for the player to accept the trade</text></string>
+</string_table>

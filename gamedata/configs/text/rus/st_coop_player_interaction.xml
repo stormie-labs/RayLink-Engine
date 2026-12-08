@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="windows-1251"?>
+<string_table>
+	<string id="st_coop_interaction_title"><text>Напарник</text></string>
+	<string id="st_coop_interaction_no_actions"><text>Нет доступных действий</text></string>
+	<string id="st_coop_interaction_trade"><text>Обмен</text></string>
+	<string id="st_coop_interaction_money"><text>Передать деньги</text></string>
+	<string id="st_coop_interaction_heal"><text>Лечить</text></string>
+	<string id="st_coop_interaction_carry"><text>Тащить</text></string>
+	<string id="st_coop_interaction_put_down"><text>Опустить</text></string>
+	<string id="st_coop_interaction_need_medkit"><text>Нужна аптечка</text></string>
+	<string id="st_coop_interaction_send"><text>Передать</text></string>
+	<string id="st_coop_interaction_cancel"><text>Отмена</text></string>
+	<string id="st_coop_interaction_amount"><text>Введите сумму в рублях</text></string>
+	<string id="st_coop_interaction_insufficient"><text>Недостаточно денег</text></string>
+	<string id="st_coop_interaction_money_failed"><text>Перевод недоступен</text></string>
+	<string id="st_coop_interaction_target_unavailable"><text>Игрок вне зоны взаимодействия</text></string>
+	<string id="st_coop_interaction_trade_own"><text>Ваше предложение</text></string>
+	<string id="st_coop_interaction_trade_other"><text>Предложение игрока</text></string>
+	<string id="st_coop_interaction_trade_invite"><text>Приглашение к обмену</text></string>
+	<string id="st_coop_interaction_accept"><text>Принять</text></string>
+	<string id="st_coop_interaction_decline"><text>Отказаться</text></string>
+	<string id="st_coop_interaction_trade_hint"><text>Перетащите предметы в свою сетку</text></string>
+	<string id="st_coop_interaction_trade_wait"><text>Ждём подтверждения игрока</text></string>
+	<string id="st_coop_interaction_trade_other_ready"><text>Второй игрок подтвердил</text></string>
+	<string id="st_coop_interaction_trade_done"><text>Обмен завершён</text></string>
+	<string id="st_coop_interaction_trade_declined"><text>Обмен отклонён</text></string>
+	<string id="st_coop_interaction_trade_cancelled"><text>Обмен отменён</text></string>
+	<string id="st_coop_interaction_trade_unavailable"><text>Игрок или обмен недоступен</text></string>
+	<string id="st_coop_interaction_trade_expired"><text>Время на обмен истекло</text></string>
+	<string id="st_coop_interaction_trade_failed"><text>Сервер не смог завершить обмен</text></string>
+	<string id="st_coop_interaction_trade_requested"><text>Ждём ответа на приглашение к обмену</text></string>
+</string_table>

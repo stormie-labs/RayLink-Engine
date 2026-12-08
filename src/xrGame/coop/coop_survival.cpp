@@ -2,6 +2,7 @@
 // coop_survival.h for the life cycle and the wire layouts; the cameras, the HUD and the new character are coop_survival_cam.cpp,
 // coop_survival_hud.cpp and coop_survival_newchar.cpp.
 #include "stdafx.h"
+#include "pch_script.h"
 #include "coop_survival_state.h"
 #include "coop_levels.h"
 #include "coop_net.h"
@@ -13,6 +14,7 @@
 #include "coop_wire_vec.h"
 #include "coop_health_ledger.h" // the co-op's writes of the own actor's health
 #include "coop_ground.h" // ground::under: a respawn point on this machine's AI map (finish_respawn)
+#include "coop_hud_text.h"
 #include "xrCoop/coop_checkpoint_store.h"
 
 #include "../../xrEngine/XR_IOConsole.h"
@@ -24,6 +26,7 @@
 #include "Inventory.h"
 #include "inventory_item.h"
 #include "InventoryOwner.h"
+#include "coop_trade.h"
 #include "ai_space.h"
 #include "level_graph.h"
 #include "ai_object_location.h"
@@ -162,6 +165,54 @@ void flag_write(u16 character, const char* key, bool on)
 namespace
 {
 constexpr float kReviveRange = 2.5f; // reviver side
+constexpr u64 kCarryStepMs = 250;
+struct Carry
+{
+	u16 target;
+	u16 seq;
+	Fvector position;
+	u64 next_step;
+	bool blocked = false;
+};
+xr_map<u16, Carry> g_carries; // carrier character -> wounded character
+bool g_carry_active = false;
+struct Interaction
+{
+	u32 ticket = 0;
+	u16 local_id = kNoId;
+	u16 host_id = kNoId;
+	u16 seq = 0;
+	bool put_down = false;
+};
+Interaction g_interaction;
+u32 g_interaction_serial = 0;
+
+void send_carry_request(u16 target = kNoId, u16 seq = 0)
+{
+	Writer w;
+	w.u8(target == kNoId ? revive::OpCarryStop : revive::OpCarryStart);
+	if (target != kNoId)
+	{
+		w.u16(target);
+		w.u16(seq);
+	}
+	net::client_send(Msg::PlayerRevive, w);
+}
+
+void send_carry_state(u16 carrier, bool active)
+{
+	Writer w;
+	w.u8(revive::OpCarryState);
+	w.u16(carrier);
+	w.u16(0);
+	w.u8(active ? 1 : 0);
+	host_send_order(carrier, w);
+}
+
+bool being_carried(u16 target)
+{
+	return std::any_of(g_carries.begin(), g_carries.end(), [target](const auto& pair) { return pair.second.target == target; });
+}
 constexpr float kHostReviveRange = 4.5f; // host check (avatars are rendered 100 ms in the past)
 constexpr u32 kStateRefreshMs = 5000; // own life state and (host) rules / roster resend: late joiners
 constexpr u32 kRaisedRefreshMs = 1000; // own life state while a teammate raises me (my time stands still)
@@ -748,6 +799,35 @@ void apply_order(u8 op, Reader& r)
 		return;
 	switch (op)
 	{
+	case revive::OpCarryState:
+	{
+		const u8 active = r.u8();
+		if (r.ok() && active <= 1)
+		{
+			g_carry_active = active && g_me.life == Life::Alive;
+			if (g_carry_active)
+			{
+				string128 binding;
+				GetActionAllBinding("use", binding, sizeof(binding));
+				string256 prompt;
+				xr_sprintf(prompt, "Carrying teammate. [%s] Interact", binding);
+				hud_text::toast(prompt);
+			}
+		}
+		break;
+	}
+	case revive::OpCarryMove:
+	{
+		const Fvector at = get_vec(r);
+		CActor* actor = local_actor();
+		if (actor && r.ok() && _valid(at.x) && _valid(at.y) && _valid(at.z) && g_me.life == Life::Wounded && g_me.seq == seq)
+		{
+			Fmatrix transform = actor->XFORM();
+			transform.c = at;
+			actor->ForceTransform(transform);
+		}
+		break;
+	}
 	case OpRevive:
 	{
 		const u16 reviver = r.u16();
@@ -1044,7 +1124,7 @@ Refusal host_revive_verdict(u16 reviver, u16 target, u16 seq, u16 item, bool bus
 	f.self = reviver == target;
 	f.target_wounded = life_by_host_id(target) == Life::Wounded && seq_by_host_id(target) == seq;
 	f.reviver_down = is_down(life_by_host_id(reviver));
-	f.busy = busy;
+	f.busy = busy || being_carried(target);
 	f.in_range = r_obj && t_obj && r_obj->Position().distance_to(t_obj->Position()) <= kHostReviveRange;
 	f.has_item = item_obj && item_obj->H_Parent() && item_obj->H_Parent()->ID() == reviver &&
 	    revive_rank(item_obj->cNameSect().c_str()) >= 0;
@@ -1398,6 +1478,97 @@ void map_on_state_relay(PeerId from, Reader& r)
 }
 
 // The world server: a reviver's request, hold or cancel (the host player's over the internal channel).
+bool carry_path_clear(const Fvector& from, const Fvector& to)
+{
+	Fvector dir;
+	dir.sub(to, from);
+	const float distance = dir.magnitude();
+	if (distance < 0.05f)
+		return true;
+	dir.div(distance);
+	Fvector start = from;
+	start.y += 0.55f;
+	collide::rq_result result;
+	return !Level().ObjectSpace.RayPick(start, dir, distance, collide::rqtStatic, result, nullptr);
+}
+
+bool carry_point(const CGameObject& carrier, const Fvector& previous, Fvector& at)
+{
+	const Fvector& feet = carrier.Position();
+	Fvector forward = carrier.XFORM().k;
+	forward.y = 0.f;
+	forward.normalize_safe();
+	const Fvector side = {forward.z, 0.f, -forward.x};
+	for (const Fvector& direction : {Fvector().mul(forward, -1.f), side, Fvector().mul(side, -1.f)})
+	{
+		Fvector top;
+		top.mad(feet, direction, 1.f);
+		top.y += 0.7f;
+		collide::rq_result result;
+		if (!Level().ObjectSpace.RayPick(top, Fvector().set(0.f, -1.f, 0.f), 1.4f, collide::rqtStatic, result, nullptr))
+			continue;
+		at = top;
+		at.y -= result.range - 0.05f;
+		if (previous.distance_to(at) <= 3.f && carry_path_clear(previous, at) && carry_path_clear(feet, at))
+			return true;
+	}
+	return false;
+}
+
+void carry_frame(u64 now)
+{
+	for (auto it = g_carries.begin(); it != g_carries.end();)
+	{
+		const u16 carrier = it->first;
+		Carry& carry = it->second;
+		CGameObject* body = object_here(carrier);
+		CGameObject* target = object_here(carry.target);
+		if (!body || !target || peer_of_character(carrier) == kInvalidPeer || peer_of_character(carry.target) == kInvalidPeer ||
+		    life_by_host_id(carrier) != Life::Alive || life_by_host_id(carry.target) != Life::Wounded ||
+		    seq_by_host_id(carry.target) != carry.seq)
+		{
+			::Msg("[coop] carry %u -> %u ended: player or wound no longer valid", u32(carrier), u32(carry.target));
+			send_carry_state(carrier, false);
+			it = g_carries.erase(it);
+			continue;
+		}
+		if (now >= carry.next_step)
+		{
+			carry.next_step = now + kCarryStepMs;
+			if (body->Position().distance_to(carry.position) > 5.f)
+			{
+				::Msg("[coop] carry %u -> %u ended: carrier too far", u32(carrier), u32(carry.target));
+				send_carry_state(carrier, false);
+				it = g_carries.erase(it);
+				continue;
+			}
+			Fvector at;
+			if (!carry_point(*body, carry.position, at))
+			{
+				if (!carry.blocked)
+					::Msg("[coop] carry %u -> %u waiting for clear ground", u32(carrier), u32(carry.target));
+				carry.blocked = true;
+				++it;
+				continue;
+			}
+			if (carry.blocked)
+				::Msg("[coop] carry %u -> %u resumed", u32(carrier), u32(carry.target));
+			carry.blocked = false;
+			if (carry.position.distance_to(at) > 0.08f)
+			{
+				Writer w;
+				w.u8(revive::OpCarryMove);
+				w.u16(carry.target);
+				w.u16(carry.seq);
+				put_vec(w, at);
+				host_send_order(carry.target, w);
+				carry.position = at;
+			}
+		}
+		++it;
+	}
+}
+
 void server_on_revive(PeerId from, Reader& r)
 {
 	const u8 op = r.u8();
@@ -1411,6 +1582,28 @@ void server_on_revive(PeerId from, Reader& r)
 		return;
 	switch (op)
 	{
+	case revive::OpCarryStart:
+	{
+		const u16 target = r.u16();
+		const u16 seq = r.u16();
+		if (!r.ok() || reviver == target || g_carries.find(reviver) != g_carries.end() || being_carried(target) ||
+		    life_by_host_id(reviver) != Life::Alive || life_by_host_id(target) != Life::Wounded || seq_by_host_id(target) != seq ||
+		    peer_of_character(target) == kInvalidPeer)
+			break;
+		CGameObject* carrier = object_here(reviver);
+		CGameObject* wounded = object_here(target);
+		if (!carrier || !wounded || carrier->Position().distance_to(wounded->Position()) > kReviveRange ||
+		    !carry_path_clear(carrier->Position(), wounded->Position()))
+			break;
+		g_carries.emplace(reviver, Carry{target, seq, wounded->Position(), mgr().now_ms()});
+		send_carry_state(reviver, true);
+		::Msg("[coop] carry %u -> %u started", u32(reviver), u32(target));
+		break;
+	}
+	case revive::OpCarryStop:
+		if (g_carries.erase(reviver))
+			send_carry_state(reviver, false);
+		break;
 	case OpRequest:
 	{
 		const u16 target = r.u16();
@@ -1584,11 +1777,6 @@ void reviver_frame(CActor* a, u64 t)
 		cancel = "too far";
 		cancel_id = "st_coop_cancel_too_far";
 	}
-	else if (!action_down(kUSE))
-	{
-		cancel = "released";
-		cancel_id = "st_coop_cancel_released";
-	}
 	if (cancel)
 	{
 		if (*cancel)
@@ -1699,6 +1887,8 @@ void guard_frame(u64 t)
 
 void forget_local(CActor* next = nullptr)
 {
+	g_carry_active = false;
+	g_interaction = {};
 	// The old actor is gone (level change, load): never call into it.
 	g_input.reinit();
 	g_me = Local();
@@ -1722,6 +1912,7 @@ void forget_local(CActor* next = nullptr)
 
 void leave_session()
 {
+	g_carries.clear();
 	CActor* a = local_actor();
 	if (a && a == g_me.actor && is_down(g_me.life))
 		stand_up(a, kDownHealth * 5.f, false, mgr().now_ms(), false); // session over: back on its feet, barely alive
@@ -1760,6 +1951,48 @@ public:
 	void Info(TInfo& I) override
 	{
 		xr_strcpy(I, "hardcore, out of the run: start a new character (as holding USE for 3 s)");
+	}
+};
+
+class CCC_CoopCarry : public IConsole_Command
+{
+public:
+	CCC_CoopCarry(LPCSTR name) : IConsole_Command(name) { bEmptyArgsHandled = true; }
+	void Execute(LPCSTR args) override
+	{
+		CActor* actor = local_actor();
+		if (!actor || !live() || !mode().actor_is_player())
+			return;
+		if (args && xr_strcmp(args, "stop") == 0)
+		{
+			send_carry_request();
+			return;
+		}
+		if ((args && *args) || g_me.life != Life::Alive)
+		{
+			::Msg("! [coop] use coop_carry or coop_carry stop while standing");
+			return;
+		}
+		u16 nearest = kNoId;
+		float range = kReviveRange;
+		each_player([&](PeerId, u16 host_id, u16 local_id, const char*)
+		{
+			CGameObject* body = object_here(local_id);
+			if (!body || body == actor || life_by_host_id(host_id) != Life::Wounded)
+				return;
+			const float distance = actor->Position().distance_to(body->Position());
+			if (distance <= range)
+			{
+				range = distance;
+				nearest = host_id;
+			}
+		});
+		if (nearest == kNoId)
+		{
+			::Msg("! [coop] no wounded teammate nearby");
+			return;
+		}
+		send_carry_request(nearest, seq_by_host_id(nearest));
 	}
 };
 
@@ -1960,6 +2193,7 @@ void install_client(Endpoint& e)
 
 void register_console()
 {
+	CMD1(CCC_CoopCarry, "coop_carry");
 	CMD3(CCC_Token, "coop_death_mode", &g_cv_death_mode, g_death_mode_tokens);
 	CMD3(CCC_Token, "coop_death_drop", &g_cv_death_drop, g_death_drop_tokens);
 	CMD4(CCC_Float, "coop_bleedout", &g_cv_bleedout_s, 10.f, 600.f);
@@ -2002,6 +2236,8 @@ void frame()
 		return;
 	}
 	const u64 t = mgr().now_ms();
+	if (mode().decides_here())
+		carry_frame(t);
 	if (mode().decides_world())
 		host_frame(t);
 	else if (mode().level())
@@ -2162,6 +2398,24 @@ bool intercept_actor_kill(CEntity* victim, u16 killer_id)
 	return true;
 }
 
+static bool open_interaction(Interaction interaction, const char* state, bool can_heal)
+{
+	interaction.ticket = ++g_interaction_serial;
+	g_interaction = interaction;
+	struct Args { u32 ticket; const char* state; bool can_heal; };
+	const Args args{interaction.ticket, state, can_heal};
+	if (script::call_now("coop_player_interaction", "open", [](lua_State* L, const void* context)
+	    {
+		    const auto& value = *static_cast<const Args*>(context);
+		    lua_pushnumber(L, value.ticket);
+		    lua_pushstring(L, value.state);
+		    lua_pushboolean(L, value.can_heal);
+		    return 3;
+	    }, &args) != script::CallResult::Done)
+		g_interaction = {};
+	return true;
+}
+
 bool on_use_person(CInventoryOwner* person)
 {
 	if (!person || !live())
@@ -2170,20 +2424,109 @@ bool on_use_person(CInventoryOwner* person)
 	if (!o || !world::is_player_proxy(o->ID()))
 		return false;
 	const Life l = life_of(o->ID());
-	if (l != Life::Wounded)
-		return is_down(l); // a dead teammate: nothing to talk to or loot
+	if (l != Life::Wounded && l != Life::Alive)
+		return is_down(l);
 	CActor* a = local_actor();
 	if (!a || is_down(g_me.life))
 		return true;
-	const xr_string who = nick_of(join::to_host(o->ID()));
+	if (o->Position().distance_to(a->Position()) > kReviveRange)
+		return true;
+	const u16 host_id = join::to_host(o->ID());
+	if (host_id == kNoId)
+		return true;
+	return open_interaction({0, o->ID(), host_id, seq_by_host_id(host_id), false}, life_name(l),
+	    l == Life::Wounded && find_revive_item(a) != nullptr);
+}
+
+bool carrying(const CActor* actor)
+{
+	return g_carry_active && g_me.actor == actor && g_me.life == Life::Alive;
+}
+
+bool on_use_rescue_in_progress()
+{
+	CActor* a = local_actor();
+	if (!a || !live() || !mode().actor_is_player() || g_me.life != Life::Alive)
+		return false;
+	if (carrying(a))
+		return open_interaction({0, kNoId, kNoId, 0, true}, "carrying", false);
+	if (g_me.revive_target == kNoId)
+		return false;
+	stop_revive_hold(true);
+	return true;
+}
+
+void close_interaction(u32 ticket)
+{
+	if (ticket == g_interaction.ticket)
+		g_interaction = {};
+}
+
+PeerId interaction_peer(u32 ticket)
+{
+	const auto& selected = g_interaction;
+	CActor* actor = local_actor();
+	if (!ticket || ticket != selected.ticket || selected.put_down || !actor || !live() ||
+	    !mode().actor_is_player() || g_me.life != Life::Alive || carrying(actor))
+		return kInvalidPeer;
+
+	CGameObject* target = object_here(selected.local_id);
+	if (!target || !world::is_player_proxy(selected.local_id) ||
+	    join::to_host(selected.local_id) != selected.host_id ||
+	    seq_by_host_id(selected.host_id) != selected.seq || life_of(selected.local_id) != Life::Alive ||
+	    actor->Position().distance_to(target->Position()) > kReviveRange)
+		return kInvalidPeer;
+
+	return peer_of_host_id(selected.host_id);
+}
+
+bool request_player_trade(u32 ticket)
+{
+	const PeerId peer = interaction_peer(ticket);
+	close_interaction(ticket);
+	return trade::invite_player(peer);
+}
+
+bool select_interaction(u32 ticket, const char* action)
+{
+	if (!ticket || ticket != g_interaction.ticket)
+		return false;
+	const Interaction selected = g_interaction;
+	g_interaction = {};
+	CActor* a = local_actor();
+	if (!action || !a || !live() || !mode().actor_is_player() || g_me.life != Life::Alive)
+		return false;
+	if (selected.put_down)
+	{
+		if (!carrying(a) || xr_strcmp(action, "put_down") != 0)
+			return false;
+		send_carry_request();
+		return true;
+	}
+	CGameObject* target = object_here(selected.local_id);
+	if (carrying(a) || !target || !world::is_player_proxy(selected.local_id) ||
+	    join::to_host(selected.local_id) != selected.host_id || life_of(selected.local_id) != Life::Wounded ||
+	    seq_by_host_id(selected.host_id) != selected.seq || a->Position().distance_to(target->Position()) > kReviveRange)
+		return false;
+	if (xr_strcmp(action, "carry") == 0)
+	{
+		stop_revive_hold(true);
+		send_carry_request(selected.host_id, selected.seq);
+		return true;
+	}
+	if (xr_strcmp(action, "heal") != 0)
+		return false;
+
+	const xr_string who = nick_of(selected.host_id);
 	PIItem medkit = find_revive_item(a);
 	if (!medkit)
 	{
 		feed_tr_s("st_coop_feed_need_medkit", "You need a medkit to revive %s.", who.c_str());
 		return true;
 	}
-	g_me.revive_target = o->ID();
-	g_me.revive_seq = seq_by_host_id(join::to_host(o->ID()));
+	stop_revive_hold(true);
+	g_me.revive_target = selected.local_id;
+	g_me.revive_seq = selected.seq;
 	g_me.revive_item = join::to_host(medkit->object().ID());
 	g_me.revive_item_sect = medkit->object().cNameSect().c_str();
 	g_me.revive_start = mgr().now_ms();
@@ -2191,28 +2534,31 @@ bool on_use_person(CInventoryOwner* person)
 	return true;
 }
 
-bool on_use_nearby()
+static u16 pick_wounded_teammate(const CActor& actor)
 {
-	if (!live())
-		return false;
-	CActor* a = local_actor();
-	if (!a || is_down(g_me.life))
-		return false;
 	static_assert(revive::kPickRange == kReviveRange, "the pick reaches as far as the hold keeps going");
 	std::vector<revive::ReviveCandidate> candidates;
-	each_player([a, &candidates](PeerId, u16 host_id, u16 local_id, const char*)
+	each_player([&](PeerId, u16 host_id, u16 local_id, const char*)
 	{
 		CGameObject* o = object_here(local_id);
-		if (!o || o == a)
+		if (!o || o == &actor)
 			return;
 		const Fvector& pos = o->Position();
 		candidates.push_back({local_id, {pos.x, pos.y, pos.z}, life_by_host_id(host_id) == Life::Wounded});
 	});
 	const Fvector& eye = Device.vCameraPosition;
 	const Fvector& dir = Device.vCameraDirection;
-	const Fvector& feet = a->Position();
-	const u16 target = revive::pick_revive_target({eye.x, eye.y, eye.z}, {dir.x, dir.y, dir.z}, {feet.x, feet.y, feet.z},
+	const Fvector& feet = actor.Position();
+	return revive::pick_revive_target({eye.x, eye.y, eye.z}, {dir.x, dir.y, dir.z}, {feet.x, feet.y, feet.z},
 	    candidates);
+}
+
+bool on_use_nearby()
+{
+	CActor* a = local_actor();
+	if (!live() || !a || is_down(g_me.life))
+		return false;
+	const u16 target = pick_wounded_teammate(*a);
 	if (target == revive::kNoTarget)
 		return false;
 	CInventoryOwner* person = smart_cast<CInventoryOwner*>(object_here(target));

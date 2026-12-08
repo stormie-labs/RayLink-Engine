@@ -8,6 +8,7 @@
 #include "UIActorStateInfo.h"
 #include "UIItemInfo.h"
 #include "UIFrameLineWnd.h"
+#include "UIFrameWindow.h"
 #include "UIMessageBoxEx.h"
 #include "UIPropertiesBox.h"
 #include "UI3tButton.h"
@@ -128,6 +129,29 @@ void CUIActorMenu::Construct()
 	m_pDeadBodyBagList = UIHelper::CreateDragDropListEx(uiXml, "dragdrop_deadbody_bag", this);
 	m_pQuickSlot = UIHelper::CreateDragDropReferenceList(uiXml, "dragdrop_quick_slots", this);
 	m_pQuickSlot->Initialize();
+
+	CUIXml playerTradeXml;
+	playerTradeXml.Load(CONFIG_PATH, UI_PATH, "ui_coop_player_interaction.xml");
+	m_playerTradeOwnFrame = UIHelper::CreateFrameWindow(playerTradeXml, "trade_own_frame", this);
+	m_playerTradeOtherFrame = UIHelper::CreateFrameWindow(playerTradeXml, "trade_other_frame", this);
+	m_playerTradeOwn = UIHelper::CreateDragDropListEx(playerTradeXml, "trade_own", this);
+	m_playerTradeOther = UIHelper::CreateDragDropListEx(playerTradeXml, "trade_other", this);
+	m_playerTradeConfirm = UIHelper::Create3tButton(playerTradeXml, "trade_confirm", this);
+	m_playerTradeOwnLabel = UIHelper::CreateTextWnd(playerTradeXml, "trade_own_label", this);
+	m_playerTradeOtherLabel = UIHelper::CreateTextWnd(playerTradeXml, "trade_other_label", this);
+	m_playerTradeStatus = UIHelper::CreateTextWnd(playerTradeXml, "trade_status", this);
+	BindDragDropListEvents(m_playerTradeOwn);
+	Register(m_playerTradeConfirm);
+	AddCallback(m_playerTradeConfirm, BUTTON_CLICKED,
+	            CUIWndCallback::void_function(this, &CUIActorMenu::ConfirmPlayerTrade));
+	m_playerTradeOwnFrame->Show(false);
+	m_playerTradeOtherFrame->Show(false);
+	m_playerTradeOwn->Show(false);
+	m_playerTradeOther->Show(false);
+	m_playerTradeConfirm->Show(false);
+	m_playerTradeOwnLabel->Show(false);
+	m_playerTradeOtherLabel->Show(false);
+	m_playerTradeStatus->Show(false);
 
 	m_pTrashList = UIHelper::CreateDragDropListEx(uiXml, "dragdrop_trash", this);
 	m_pTrashList->m_f_item_drop = CUIDragDropListEx::DRAG_CELL_EVENT(this, &CUIActorMenu::OnItemDrop);
