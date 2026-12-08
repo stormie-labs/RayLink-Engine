@@ -25,6 +25,7 @@
 #include "../../xrCoop/coop_protocol.h"
 #include "../../xrServerEntities/script_export_space.h"
 
+
 struct lua_State;
 
 namespace coop
@@ -154,6 +155,11 @@ CallResult call_now(const char* module, const char* fn, int (*push)(lua_State* L
 // server; Lua shows a line of a world server's own seat from "World" by this, never by a nick a player could take); 0xffffffff
 // (kInvalidPeer): not known, Lua gets nil.
 void on_chat(const char* nick, const char* text, uint32_t from = 0xffffffffu);
+void clear_plugin_chat_history();
+u32 plugin_command_token(const std::string& name, bool& operator_only);
+void clear_plugin_commands();
+void clear_plugin_rewards();
+void plugin_save_result(const char* reason, const char* slot, const char* error, bool immediate, u32 request_id = 0);
 // Client: the host refused the handshake. Keeps the reason, the host's text and the mod-list diff; a frame
 // pump shows them through coop_ui.on_rejected as soon as a dialog can be opened (main menu or in game).
 // Main thread (Session callback). Survives reset(); a newer refusal replaces an unshown one.

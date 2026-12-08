@@ -49,6 +49,7 @@ void host_frame(); // levels::frame
 bool host_serves(u16 level);
 // It loaded its world: a player may enter.
 bool host_ready(u16 level);
+bool host_metrics(u16 level, levels::wire::MapServerStateMsg& out);
 // The life of the server of `level` as the writer rule reads it (writer::lead_of); Off when it has none.
 levels::ServerState host_life_of(u16 level);
 // A player may stand on `level`: it has a server, or one can be started under `cap`, if need be after the

@@ -2,6 +2,7 @@
 #include "pch_script.h"
 #include "coop_script.h"
 
+
 #include "coop_manager.h"
 #include "coop_net.h"
 #include "coop_join.h"
@@ -40,6 +41,8 @@
 #include "xrCoop/srv/coop_operator.h" // op::kMaxLine, op::allowed: coop.operator_command
 #include "xrCoop/coop_task_audience.h" // task_audience::kMaxMembers: coop.story_task_audience
 #include "xrCoop/coop_item_rider_rules.h" // riders::ReleaseBook behind coop.event_tick / coop.released_after
+#include "srv/coop_dedicated.h"
+#include "srv/coop_mapserver.h"
 
 #include "ai_space.h"
 #include "script_engine.h"
@@ -57,6 +60,9 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <cstring>
+#include <algorithm>
+#include <chrono>
 #include <vector>
 
 using namespace luabind;
@@ -206,6 +212,26 @@ std::mutex g_release_lock;
 riders::ReleaseBook g_releases; // under g_release_lock
 u64 g_release_serial = 0; // the releases noted in g_releases, never reset (under g_release_lock): coop.release_serial
 std::deque<ChatLine> g_chat;
+constexpr size_t kPluginChatHistoryCapacity = 128;
+std::deque<ChatLine> g_plugin_chat_history;
+struct PluginCommand
+{
+	u32 token;
+	bool operator_only;
+};
+std::map<std::string, PluginCommand> g_plugin_commands;
+u32 g_plugin_command_serial = 0;
+
+struct PluginReward
+{
+	std::string player_digest;
+	u32 amount;
+	u32 added;
+};
+std::map<std::string, PluginReward> g_plugin_rewards;
+bool g_plugin_timer_tick = false;
+
+bool plugin_server_active() { return dedicated::on() && net::host() && mgr().session().is_active(); }
 std::deque<EngineEvent> g_engine;
 Rejection g_reject;
 UiStats g_ui;
@@ -1020,6 +1046,125 @@ int l_send_chat(lua_State* L)
 	lua_pushboolean(L, 1);
 	return 1;
 }
+
+int l_plugin_chat_broadcast(lua_State* L)
+{
+    const char* error = nullptr;
+    size_t size = 0;
+    const char* text = lua_type(L, 1) == LUA_TSTRING
+        ? lua_tolstring(L, 1, &size)
+        : nullptr;
+
+    constexpr size_t kMaxPluginChatBytes = 512;
+
+    if (!dedicated::on() || !net::host() || !mgr().session().is_active())
+        error = "server_inactive";
+    else if (!text || size == 0 || std::memchr(text, '\0', size))
+        error = "invalid_text";
+    else if (size > kMaxPluginChatBytes)
+        error = "text_too_long";
+
+    if (error)
+    {
+        lua_pushboolean(L, 0);
+        lua_pushstring(L, error);
+        return 2;
+    }
+
+    mgr().send_chat(text);
+    lua_pushboolean(L, 1);
+    return 1;
+}
+
+int l_plugin_register_command(lua_State* L)
+{
+	size_t size = 0;
+	const char* text = lua_type(L, 1) == LUA_TSTRING ? lua_tolstring(L, 1, &size) : nullptr;
+	if (!dedicated::on() || !net::host() || !mgr().session().is_active() || !text || size == 0 || size > 32)
+	{
+		lua_pushboolean(L, 0);
+		return 1;
+	}
+	const char* access = lua_isnoneornil(L, 2) ? "player" : lua_type(L, 2) == LUA_TSTRING ? lua_tostring(L, 2) : "";
+	const bool operator_only = std::strcmp(access, "operator") == 0;
+	const std::string name(text, size);
+	const bool valid = std::all_of(name.begin(), name.end(), [](char ch)
+	{
+		return (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_';
+	});
+	if (!valid || (!operator_only && std::strcmp(access, "player") != 0) ||
+	    g_plugin_command_serial == 0xffffffffu || g_plugin_commands.count(name))
+		lua_pushboolean(L, 0);
+	else
+	{
+		const u32 token = ++g_plugin_command_serial;
+		g_plugin_commands.emplace(name, PluginCommand{token, operator_only});
+		lua_pushnumber(L, token);
+	}
+	return 1;
+}
+
+int l_plugin_unregister_command(lua_State* L)
+{
+	size_t size = 0;
+	const char* name = lua_type(L, 1) == LUA_TSTRING ? lua_tolstring(L, 1, &size) : nullptr;
+	u32 token = 0;
+	if (dedicated::on() && net::host() && mgr().session().is_active() && name && size > 0 && size <= 32 &&
+	    lua_api::arg_whole_u32(L, 2, 0xffffffffu, token))
+	{
+		const auto it = g_plugin_commands.find(std::string(name, size));
+		if (it != g_plugin_commands.end() && it->second.token == token)
+		{
+			g_plugin_commands.erase(it);
+			lua_pushboolean(L, 1);
+			return 1;
+		}
+	}
+	lua_pushboolean(L, 0);
+	return 1;
+}
+
+int l_plugin_chat_history(lua_State* L)
+{
+    size_t limit = kPluginChatHistoryCapacity;
+
+    if (!lua_isnoneornil(L, 1))
+    {
+        if (lua_type(L, 1) != LUA_TNUMBER)
+            return luaL_argerror(L, 1, "expected an integer from 0 to 128");
+
+        const lua_Number requested = lua_tonumber(L, 1);
+        if (!(requested >= 0 && requested <= kPluginChatHistoryCapacity))
+            return luaL_argerror(L, 1, "expected an integer from 0 to 128");
+
+        limit = static_cast<size_t>(requested);
+        if (requested != static_cast<lua_Number>(limit))
+            return luaL_argerror(L, 1, "expected an integer from 0 to 128");
+    }
+
+    lua_newtable(L);
+
+    if (!dedicated::on() || !net::host() || !mgr().session().is_active())
+        return 1;
+
+    const size_t count = std::min(limit, g_plugin_chat_history.size());
+    const size_t first = g_plugin_chat_history.size() - count;
+
+    for (size_t i = 0; i < count; ++i)
+    {
+        const ChatLine& line = g_plugin_chat_history[first + i];
+
+        lua_newtable(L);
+        lua_api::set_str(L, "nick", line.nick);
+        lua_api::set_str(L, "text", line.text);
+        lua_api::set_num(L, "time_ms", static_cast<lua_Number>(line.t_ms));
+        lua_rawseti(L, -2, static_cast<int>(i + 1));
+    }
+
+    return 1;
+}
+
+
 
 // --- session stash and the refusal window -------------------------------------------------------
 
@@ -2000,7 +2145,365 @@ int l_join_generation(lua_State* L)
 	return 1;
 }
 
-// coop.session_identity() -> host session-start serial, world generation; compare both to detect a restart or world replacement.
+int l_plugin_players(lua_State* L)
+{
+    lua_newtable(L);
+
+    const auto& session = mgr().session();
+    if (!dedicated::on() || !net::host() || !session.is_active())
+        return 1;
+
+    int index = 0;
+    session.for_each_joined([L, &index](const PeerInfo& player)
+    {
+        if (player.id == kHostPeer || player.id >= kMaxPeerSlots ||
+            player.state != PeerState::Joined)
+            return;
+
+        const u64 generation = join::join_generation(player.id);
+
+        lua_newtable(L);
+        lua_api::set_num(L, "session_slot", static_cast<lua_Number>(player.id));
+        lua_api::set_str(L, "nick", player.nick);
+        if (player.connection_id != 0)
+            lua_api::set_str(L, "connection_id", std::to_string(player.connection_id));
+        lua_api::set_bool(L, "ready", generation != 0);
+        lua_api::set_num(L, "join_generation", static_cast<lua_Number>(generation));
+
+        if (generation != 0)
+        {
+            const levels::LevelId level = levels::level_of_player(player.id);
+            if (level != levels::wire::kNoLevel)
+            {
+                lua_api::set_num(L, "level_id", static_cast<lua_Number>(level));
+                if (const char* name = levels::level_name(level))
+                    lua_api::set_str(L, "level_name", name);
+            }
+        }
+
+        lua_rawseti(L, -2, ++index);
+    });
+
+    return 1;
+}
+
+const char* plugin_map_state(levels::ServerState state)
+{
+    switch (state)
+    {
+    case levels::ServerState::Off:      return "off";
+    case levels::ServerState::Starting: return "starting";
+    case levels::ServerState::Ready:    return "ready";
+    case levels::ServerState::Serving:  return "serving";
+    case levels::ServerState::Draining: return "draining";
+    case levels::ServerState::Stopping: return "stopping";
+    case levels::ServerState::Lost:     return "lost";
+    }
+    return "unknown";
+}
+
+int l_plugin_maps(lua_State* L)
+{
+    lua_newtable(L);
+
+    if (!dedicated::on() || !net::host() || !mgr().session().is_active())
+        return 1;
+
+    int index = 0;
+    for (const levels::MapSlot& slot : mapserver::host_slots())
+    {
+        lua_newtable(L);
+        lua_api::set_num(L, "level_id", static_cast<lua_Number>(slot.level));
+        if (const char* name = levels::level_name(slot.level))
+            lua_api::set_str(L, "level_name", name);
+
+        lua_api::set_str(L, "state", plugin_map_state(mapserver::host_life_of(slot.level)));
+        lua_api::set_bool(L, "ready", mapserver::host_ready(slot.level));
+        lua_api::set_num(L, "assigned_players",
+            static_cast<lua_Number>(levels::host_map_players(slot.level)));
+		levels::wire::MapServerStateMsg metrics;
+		if (mapserver::host_metrics(slot.level, metrics))
+		{
+			lua_api::set_num(L, "frame_interval_avg_ms", metrics.frame_avg_ms);
+			lua_api::set_num(L, "frame_interval_max_ms", metrics.frame_max_ms);
+			lua_api::set_num(L, "online_objects", metrics.online);
+			lua_api::set_num(L, "private_memory_mb", metrics.mem_mb);
+		}
+
+        lua_rawseti(L, -2, ++index);
+    }
+
+    return 1;
+}
+
+int plugin_chat_tell(lua_State* L, bool by_connection)
+{
+    const auto fail = [L](const char* reason)
+    {
+        lua_pushboolean(L, 0);
+        lua_pushstring(L, reason);
+        return 2;
+    };
+
+    auto& session = mgr().session();
+    if (!dedicated::on() || !net::host() || !session.is_active())
+        return fail("server_inactive");
+
+    PeerId peer = kInvalidPeer;
+    if (!arg_peer_id(L, 1, peer) || peer == kHostPeer || peer >= kMaxPeerSlots)
+        return fail("invalid_player");
+
+    const PeerInfo* player = session.peer(peer);
+    if (!player || player->state != PeerState::Joined)
+        return fail("player_not_connected");
+
+    if (by_connection)
+    {
+        size_t size = 0;
+        const char* id = lua_type(L, 2) == LUA_TSTRING ? lua_tolstring(L, 2, &size) : nullptr;
+        if (!id || size == 0 || size > 20 || !std::all_of(id, id + size, [](char ch) { return ch >= '0' && ch <= '9'; }))
+            return fail("invalid_connection");
+        if (player->connection_id == 0 || std::to_string(player->connection_id).compare(0, std::string::npos, id, size) != 0)
+            return fail("stale_connection");
+    }
+    else
+    {
+        if (lua_type(L, 2) != LUA_TNUMBER)
+            return fail("invalid_generation");
+        const u64 generation = join::join_generation(peer);
+        if (generation == 0)
+            return fail("player_not_ready");
+        if (lua_tonumber(L, 2) != static_cast<lua_Number>(generation))
+            return fail("stale_player");
+    }
+
+    size_t size = 0;
+    const char* text = lua_type(L, 3) == LUA_TSTRING
+        ? lua_tolstring(L, 3, &size)
+        : nullptr;
+
+    if (!text || size == 0)
+        return fail("invalid_text");
+    if (size > 512)
+        return fail("text_too_long");
+    if (std::memchr(text, '\0', size))
+        return fail("invalid_text");
+
+    if (by_connection)
+    {
+        if (!session.send_connection_chat(peer, player->connection_id, text))
+            return fail("send_failed");
+    }
+    else
+    {
+        Writer payload;
+        payload.u32(kHostPeer);
+        payload.str(text);
+        session.send(peer, Lane::Reliable, Msg::Chat, payload);
+    }
+
+    lua_pushboolean(L, 1);
+    return 1;
+}
+
+int l_plugin_chat_tell(lua_State* L) { return plugin_chat_tell(L, false); }
+int l_plugin_chat_tell_connection(lua_State* L) { return plugin_chat_tell(L, true); }
+
+const PeerInfo* plugin_connection_arg(lua_State* L, int slot_index, int id_index)
+{
+	PeerId slot = kInvalidPeer;
+	if (!arg_peer_id(L, slot_index, slot) || slot == kHostPeer || slot >= kMaxPeerSlots || lua_type(L, id_index) != LUA_TSTRING)
+		return nullptr;
+	const PeerInfo* peer = mgr().session().peer(slot);
+	size_t size = 0;
+	const char* id = lua_tolstring(L, id_index, &size);
+	return peer && peer->state == PeerState::Joined && peer->connection_id != 0 &&
+	    std::to_string(peer->connection_id).compare(0, std::string::npos, id, size) == 0 ? peer : nullptr;
+}
+
+int l_plugin_is_operator(lua_State* L)
+{
+	const PeerInfo* peer = plugin_server_active() ? plugin_connection_arg(L, 1, 2) : nullptr;
+	lua_pushboolean(L, peer && peer->host_rights);
+	return 1;
+}
+
+int l_plugin_kick(lua_State* L)
+{
+	const auto fail = [L](const char* reason) { lua_pushboolean(L, 0); lua_pushstring(L, reason); return 2; };
+	if (!plugin_server_active()) return fail("server_inactive");
+	const PeerInfo* actor = plugin_connection_arg(L, 1, 2);
+	if (!actor || !actor->host_rights) return fail("not_operator");
+	const PeerInfo* target = plugin_connection_arg(L, 3, 4);
+	if (!target) return fail("stale_connection");
+	if (target->host_rights) return fail("protected_player");
+	size_t size = 0;
+	const char* reason = lua_type(L, 5) == LUA_TSTRING ? lua_tolstring(L, 5, &size) : nullptr;
+	if (!reason || size == 0 || size > 256 || std::memchr(reason, '\0', size)) return fail("invalid_reason");
+	mgr().session().kick(target->id, RejectReason::Kicked, std::string(reason, size));
+	lua_pushboolean(L, 1);
+	return 1;
+}
+
+int l_plugin_request_save(lua_State* L)
+{
+	const u32 id = plugin_server_active() ? autosave::request_plugin_save() : 0;
+	if (id == 0)
+	{
+		lua_pushnil(L);
+		lua_pushstring(L, plugin_server_active() ? "save_busy" : "server_inactive");
+		return 2;
+	}
+	lua_pushnumber(L, id);
+	return 1;
+}
+
+int l_plugin_timer_enable(lua_State* L)
+{
+	g_plugin_timer_tick = plugin_server_active() && lua_toboolean(L, 1) != 0;
+	return 0;
+}
+
+int l_plugin_clock_us(lua_State* L)
+{
+	using namespace std::chrono;
+	static const auto start = steady_clock::now();
+	lua_pushnumber(L, static_cast<lua_Number>(duration_cast<microseconds>(steady_clock::now() - start).count()));
+	return 1;
+}
+
+int l_plugin_server_status(lua_State* L)
+{
+	lua_newtable(L);
+	const auto& session = mgr().session();
+	const bool active = dedicated::on() && net::host() && session.is_active();
+	lua_api::set_bool(L, "active", active);
+	if (!active)
+		return 1;
+
+	u32 connected = 0;
+	u32 ready = 0;
+	session.for_each_joined([&](const PeerInfo& player)
+	{
+		if (player.id == kHostPeer || player.id >= kMaxPeerSlots || player.state != PeerState::Joined)
+			return;
+		++connected;
+		if (join::join_generation(player.id) != 0)
+			++ready;
+	});
+	lua_api::set_num(L, "connected_players", connected);
+	lua_api::set_num(L, "ready_players", ready);
+	lua_api::set_num(L, "max_players", session.max_players());
+	lua_api::set_num(L, "running_maps", mapserver::host_running());
+	lua_api::set_num(L, "session_serial", static_cast<lua_Number>(join::host_session_serial()));
+	lua_api::set_num(L, "world_epoch", join::host_world_epoch());
+	return 1;
+}
+
+int l_plugin_grant_money(lua_State* L)
+{
+	const auto fail = [L](const char* reason)
+	{
+		lua_pushnil(L);
+		lua_pushstring(L, reason);
+		return 2;
+	};
+	if (!dedicated::on() || !net::host() || !mgr().session().is_active())
+		return fail("server_inactive");
+
+	PeerId peer = kInvalidPeer;
+	u32 amount = 0;
+	size_t key_size = 0;
+	const char* key_text = lua_type(L, 4) == LUA_TSTRING ? lua_tolstring(L, 4, &key_size) : nullptr;
+	if (!arg_peer_id(L, 1, peer) || peer == kHostPeer || peer >= kMaxPeerSlots || lua_type(L, 2) != LUA_TNUMBER ||
+	    !lua_api::arg_whole_u32(L, 3, money::max_money(), amount) || amount == 0 || !key_text || key_size == 0 || key_size > 128)
+		return fail("invalid_arguments");
+	const lua_Number generation = lua_tonumber(L, 2);
+	const std::string key(key_text, key_size);
+	const u64 live_generation = join::join_generation(peer);
+	if (live_generation == 0 || generation != static_cast<lua_Number>(live_generation))
+		return fail("stale_player");
+	const PeerInfo* player = mgr().session().peer(peer);
+	std::string digest;
+	if (!player || !key_digest_hex(player->key, digest))
+		return fail("no_character");
+	const auto found = g_plugin_rewards.find(key);
+	if (found != g_plugin_rewards.end())
+	{
+		const PluginReward& reward = found->second;
+		if (reward.player_digest != digest || reward.amount != amount)
+			return fail("operation_conflict");
+		lua_pushnumber(L, reward.added);
+		return 1;
+	}
+
+	if (g_plugin_rewards.size() >= 4096)
+		return fail("operation_limit");
+	const u16 character = join::proxy_of_peer(peer);
+	if (character == kNoId)
+		return fail("no_character");
+	const auto receipt = g_plugin_rewards.emplace(key, PluginReward{digest, amount, 0}).first;
+	if (!money::host_add_to_character(character, amount, "plugin reward", receipt->second.added))
+	{
+		g_plugin_rewards.erase(receipt);
+		return fail("no_character");
+	}
+	lua_pushnumber(L, receipt->second.added);
+	return 1;
+}
+
+int l_plugin_reward_snapshot(lua_State* L)
+{
+	lua_newtable(L);
+	if (!dedicated::on()) return 1;
+	int index = 0;
+	for (const auto& entry : g_plugin_rewards)
+	{
+		lua_newtable(L);
+		lua_api::set_str(L, "operation_id", entry.first);
+		lua_api::set_str(L, "player_digest", entry.second.player_digest);
+		lua_api::set_num(L, "amount", entry.second.amount);
+		lua_api::set_num(L, "added", entry.second.added);
+		lua_rawseti(L, -2, ++index);
+	}
+	return 1;
+}
+
+int l_plugin_restore_rewards(lua_State* L)
+{
+	if (!dedicated::on()) return 0;
+	std::map<std::string, PluginReward> restored;
+	const size_t count = lua_istable(L, 1) ? lua_objlen(L, 1) : 0;
+	if (count > 4096)
+		return luaL_argerror(L, 1, "too many reward receipts");
+	bool valid = true;
+	for (size_t i = 1; valid && i <= count; ++i)
+	{
+		lua_rawgeti(L, 1, static_cast<int>(i));
+		if (!lua_istable(L, -1)) { lua_pop(L, 1); valid = false; break; }
+		lua_getfield(L, -1, "operation_id");
+		lua_getfield(L, -2, "player_digest");
+		lua_getfield(L, -3, "amount");
+		lua_getfield(L, -4, "added");
+		size_t key_size = 0, digest_size = 0;
+		const char* key = lua_type(L, -4) == LUA_TSTRING ? lua_tolstring(L, -4, &key_size) : nullptr;
+		const char* digest = lua_type(L, -3) == LUA_TSTRING ? lua_tolstring(L, -3, &digest_size) : nullptr;
+		u32 amount = 0, added = 0;
+		valid = key && key_size > 0 && key_size <= 128 && digest && digest_size == kKeyDigestHexDigits &&
+		    lua_api::arg_whole_u32(L, -2, 0xffffffffu, amount) && amount > 0 && lua_api::arg_whole_u32(L, -1, amount, added);
+		if (valid)
+			valid = restored.emplace(std::string(key, key_size), PluginReward{std::string(digest, digest_size), amount, added}).second;
+		lua_pop(L, 5);
+	}
+	if (valid)
+		g_plugin_rewards.swap(restored);
+	else
+		::Msg("! [coop] invalid plugin reward receipts in save");
+	lua_pushboolean(L, valid);
+	return 1;
+}
+
+// coop.session_identity() -> host session-start serial and world generation.
 int l_session_identity(lua_State* L)
 {
 	lua_pushnumber(L, lua_Number(join::host_session_serial()));
@@ -2027,6 +2530,7 @@ void register_raw(lua_State* L)
 		{"members", &l_members},
 		{"avatar_of", &l_avatar_of},
 		{"join_generation", &l_join_generation},
+        {"plugin_players", &l_plugin_players},
 		{"session_identity", &l_session_identity},
 		{"peer_of_avatar", &l_peer_of_avatar},
 		{"is_player_peer", &l_is_player_peer},
@@ -2037,8 +2541,24 @@ void register_raw(lua_State* L)
 		{"to_local_id", &l_to_local_id},
 		{"send_event", &l_send_event},
 		{"reserve_world_event", &l_reserve_world_event},
-		{"my_level", &levels::lua_my_level}, // the Core's scripts ask it without the server's table coop.levels
+		{"my_level", &levels::lua_my_level},
+        {"plugin_maps", &l_plugin_maps}, // the Core's scripts ask it without the server's table coop.levels
 		{"send_chat", &l_send_chat},
+		{"plugin_chat_broadcast", &l_plugin_chat_broadcast},
+		{"plugin_register_command", &l_plugin_register_command},
+		{"plugin_unregister_command", &l_plugin_unregister_command},
+		{"plugin_server_status", &l_plugin_server_status},
+		{"plugin_grant_money", &l_plugin_grant_money},
+		{"plugin_is_operator", &l_plugin_is_operator},
+		{"plugin_kick", &l_plugin_kick},
+		{"plugin_request_save", &l_plugin_request_save},
+		{"plugin_timer_enable", &l_plugin_timer_enable},
+		{"plugin_clock_us", &l_plugin_clock_us},
+		{"plugin_reward_snapshot", &l_plugin_reward_snapshot},
+		{"plugin_restore_rewards", &l_plugin_restore_rewards},
+        {"plugin_chat_tell", &l_plugin_chat_tell},
+		{"plugin_chat_tell_connection", &l_plugin_chat_tell_connection},
+        {"plugin_chat_history", &l_plugin_chat_history},
 		{"stash_set", &l_stash_set},
 		{"stash_get", &l_stash_get},
 		{"world_epoch", &l_world_epoch},
@@ -2195,6 +2715,8 @@ void frame()
 	deliver_inbox();
 	deliver_engine();
 	deliver_lost();
+	if (g_plugin_timer_tick && plugin_server_active())
+		call_module("coop_srv_plugins", "on_timer_frame", [](lua_State*) { return 0; });
 }
 
 void on_actor_revived(uint32_t reviver_peer, const char* medkit_section)
@@ -2271,7 +2793,59 @@ void on_chat(const char* nick, const char* text, uint32_t from)
 	c.text = text;
 	c.from = from;
 	c.t_ms = mgr().now_ms();
+    if (dedicated::on() && net::host() && mgr().session().is_active())
+        {
+            g_plugin_chat_history.push_back(c);
+            if (g_plugin_chat_history.size() > kPluginChatHistoryCapacity)
+                g_plugin_chat_history.pop_front();
+        }
 	g_chat.push_back(std::move(c));
+}
+
+void clear_plugin_chat_history()
+{
+    g_plugin_chat_history.clear();
+}
+
+u32 plugin_command_token(const std::string& name, bool& operator_only)
+{
+	const auto it = g_plugin_commands.find(name);
+	if (it == g_plugin_commands.end())
+		return 0;
+	operator_only = it->second.operator_only;
+	return it->second.token;
+}
+
+void clear_plugin_commands()
+{
+	g_plugin_commands.clear();
+	g_plugin_timer_tick = false;
+}
+
+void clear_plugin_rewards()
+{
+	g_plugin_rewards.clear();
+}
+
+void plugin_save_result(const char* reason, const char* slot, const char* error, bool immediate, u32 request_id)
+{
+	if (!dedicated::on() || !net::host() || !mgr().session().is_active())
+		return;
+	const char* callback = error ? "coop_plugin_world_save_failed" : "coop_plugin_world_saved";
+	const char* detail = error ? error : slot;
+	if (!immediate)
+	{
+		queue_callback(callback, {cb_str(reason), cb_str(detail), request_id ? cb_int(request_id) : cb_nil()});
+		return;
+	}
+	if (lua_ready())
+		send_script_callback(callback, [reason, detail, request_id](lua_State* L)
+		{
+			lua_pushstring(L, reason);
+			lua_pushstring(L, detail);
+			if (request_id) lua_pushnumber(L, request_id); else lua_pushnil(L);
+			return 3;
+		});
 }
 
 void on_rejected(RejectReason reason, const char* text, const ManifestDiff& diff)

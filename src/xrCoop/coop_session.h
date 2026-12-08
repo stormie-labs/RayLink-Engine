@@ -73,6 +73,7 @@ struct PeerInfo
 	// Protocol 31: this player is the operator of a world server and holds the host's rights (xrCoop/coop_operator.h; a client
 	// learns it from the PeerList flag Operator). Seat 0 of an ordinary host has the rights without this flag.
 	bool host_rights = false;
+	uint64_t connection_id = 0; // world host only, never sent on the wire
 };
 
 struct SessionConfig
@@ -376,14 +377,17 @@ public:
 	// --- callbacks (all optional) ---
 	std::function<void(const PeerInfo&)> on_peer_joined; // host: client accepted; client: other player joined
 	std::function<void(PeerId, const std::string& reason)> on_peer_left;
+	std::function<void(PeerId, uint64_t connection_id)> on_player_connection_closed; // host only
 	std::function<void(const WelcomeMsg&)> on_welcome; // client: accepted by host
 	std::function<void(const RejectMsg&, const ManifestDiff&)> on_rejected; // client
 	std::function<void(const std::string& reason)> on_disconnected; // client: lost host / closed
 	std::function<void(PeerId, uint32_t blob_id, uint32_t kind, uint64_t done, uint64_t total)> on_blob_progress;
 	std::function<void(PeerId, uint32_t blob_id, uint32_t kind, std::vector<uint8_t>& data)> on_blob_complete;
 	std::function<void(PeerId, const std::string& text)> on_chat;
+    std::function<bool(PeerId, const std::string&)> on_chat_command;
 
 	void send_chat(const std::string& text); // client -> host -> all; host -> all
+	bool send_connection_chat(PeerId to, uint64_t connection_id, const std::string& text); // host -> one transport connection
 
 	// A console line of a player for the host.
 	// Client: sends one console line to the host as Msg::OperatorCommand. false if this is not a joined client. It does not check

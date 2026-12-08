@@ -3,6 +3,7 @@
 #include "pch_script.h"
 #include "coop_autosave.h"
 #include "coop_manager.h"
+#include "coop_script.h"
 #include "xrCoop/coop_mode.h"
 #include "coop_survival.h"
 #include "coop_rest.h"
@@ -442,7 +443,11 @@ void tell_script(const std::string& name, Reason why)
 }
 
 // One more save counted: the interval of the timer starts from here, and a request waiting for this save is served.
-void note_saved(Reason why, const std::string& name)
+u32 g_plugin_save_serial = 0;
+u32 g_plugin_save_pending = 0;
+u64 g_plugin_save_since = 0;
+
+void note_saved(Reason why, const std::string& name, u32 request_id = 0)
 {
 	const u64 now = mgr().now_ms();
 	++g_stat.saved[size_t(why)];
@@ -453,18 +458,25 @@ void note_saved(Reason why, const std::string& name)
 	g_schedule.busy_since = 0;
 	g_pending = Pending();
 	tell_script(name, why);
+	script::plugin_save_result(reason_name(why), name.c_str(), nullptr, why == Reason::SessionEnd, request_id);
+}
+
+bool plugin_save_failed(Reason why, const char* error, u32 request_id = 0)
+{
+	script::plugin_save_result(reason_name(why), nullptr, error, why == Reason::SessionEnd, request_id);
+	return false;
 }
 
 // Writes a save now. The caller has chosen the moment; the level is checked here.
-bool save(Reason why)
+bool save(Reason why, u32 request_id = 0)
 {
 	if (g_saving)
-		return false;
+		return plugin_save_failed(why, "save_in_progress", request_id);
 	if (!can_write())
 	{
 		++g_stat.skipped;
 		::Msg("! [coop] autosave (%s) skipped: the host's level cannot be saved now", reason_name(why));
-		return false;
+		return plugin_save_failed(why, "world_not_ready", request_id);
 	}
 	// A down host is alive for the engine with 1% health; a save then (the end of the session when he quits dead, or a timed one past its postpone)
 	// loads him dying: no health, no limbs, the screen black. No save of any reason while the host's character is down:
@@ -474,13 +486,13 @@ bool save(Reason why)
 		++g_stat.skipped;
 		::Msg("[coop] autosave (%s) skipped: the host's character is down (%s), the last save stays", reason_name(why),
 		    survival::life_name(survival::life_of(0)));
-		return false;
+		return plugin_save_failed(why, "host_not_alive", request_id);
 	}
 	const u64 started = mgr().now_ms();
 	if (!begin_temp())
 	{
 		++g_stat.failed;
-		return false;
+		return plugin_save_failed(why, "temporary_slot_unavailable", request_id);
 	}
 	// The save belongs to the game that is set now, even if a Lua callback of the save itself sets another one meanwhile.
 	const std::string game = g_ring.game;
@@ -493,10 +505,10 @@ bool save(Reason why)
 		++g_stat.failed;
 		::Msg("! [coop] autosave (%s) failed: %s", reason_name(why),
 		    result == Commit::NotWritten ? "the world was not written" : "no slot took it");
-		return false;
+		return plugin_save_failed(why, result == Commit::NotWritten ? "world_not_written" : "slot_commit_failed", request_id);
 	}
 	const std::string name = slot_name(slot, game);
-	note_saved(why, name);
+	note_saved(why, name, request_id);
 	::Msg("[coop] autosave %s (%s) written in %u ms", name.c_str(), reason_name(why), u32(mgr().now_ms() - started));
 	prune_surplus(game, slot);
 	return true;
@@ -511,11 +523,13 @@ void save_at_end(const char* what)
 	if (pause_holds(g_pause, mgr().now_ms()))
 	{
 		::Msg("[coop] autosave at %s skipped: the Restore window is open", what);
+		plugin_save_failed(Reason::SessionEnd, "restore_in_progress");
 		return;
 	}
 	if (!can_write())
 	{
 		::Msg("[coop] autosave at %s skipped: the host has no running level to save", what);
+		plugin_save_failed(Reason::SessionEnd, "world_not_ready");
 		return;
 	}
 	save(Reason::SessionEnd);
@@ -638,6 +652,7 @@ void install_client(Endpoint&) {}
 
 void reset()
 {
+	g_plugin_save_pending = 0;
 	g_schedule = Schedule();
 	g_schedule.last_ms = mgr().now_ms(); // the interval counts from the start of the session
 	g_pause = Pause(); // a pause is never carried over to another session
@@ -728,6 +743,14 @@ void request_before_transfer()
 		request(Reason::Transfer);
 }
 
+u32 request_plugin_save()
+{
+	if (!mode().decides_world() || g_saving || g_plugin_save_pending || g_plugin_save_serial == 0xffffffffu)
+		return 0;
+	g_plugin_save_since = mgr().now_ms();
+	return g_plugin_save_pending = ++g_plugin_save_serial;
+}
+
 void frame()
 {
 	if (!mode().decides_world())
@@ -740,9 +763,22 @@ void frame()
 	const u64 now = mgr().now_ms();
 	if (pause_lapsed(g_pause, now))
 		resume(now, "the Restore window closed"); // nobody renewed the pause: the window was closed
+	if (g_plugin_save_pending && now - g_plugin_save_since >= kRequestLifeMs)
+	{
+		const u32 id = g_plugin_save_pending;
+		g_plugin_save_pending = 0;
+		plugin_save_failed(Reason::Manual, "request_expired", id);
+	}
 	if (pause_holds(g_pause, now))
 		return; // the host may be picking a slot: nothing is written, no slot is overwritten
 	const bool bad = bad_moment();
+	if (g_plugin_save_pending && !g_pending.on && !bad)
+	{
+		const u32 id = g_plugin_save_pending;
+		g_plugin_save_pending = 0;
+		save(Reason::Manual, id);
+		return;
+	}
 
 	if (g_pending.on)
 	{
@@ -842,6 +878,12 @@ const char* level_change_commit()
 
 void host_on_session_end()
 {
+	if (g_plugin_save_pending)
+	{
+		const u32 id = g_plugin_save_pending;
+		g_plugin_save_pending = 0;
+		script::plugin_save_result(reason_name(Reason::Manual), nullptr, "session_ended", true, id);
+	}
 	if (!mode().decides_world())
 		return;
 	save_at_end("the end of the session");

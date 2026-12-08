@@ -6,6 +6,7 @@
 #include "coop_levels.h"
 #include "coop_net.h"
 #include "coop_script.h"
+#include "srv/coop_dedicated.h"
 #include "coop_autosave.h"
 #include "coop_ai.h"
 #include "coop_requests.h" // g_coop_friendly_fire
@@ -976,6 +977,12 @@ void host_on_state(u16 id, Life life, u16 seq)
 	if (owed != before)
 		flag_write(id, kDebtKey, owed);
 	h.debt = owed;
+	if (dedicated::on() && decided != death::Action::None)
+	{
+		const PeerId peer = peer_of_character(id);
+		if (peer > kHostPeer && peer < kMaxPeerSlots)
+			script::queue_callback("coop_plugin_player_died", {script::cb_int(peer), script::cb_int(id), script::cb_int(seq)});
+	}
 	if (life != Life::Alive)
 	{
 		h.ordered_seq = death::kNoSeq; // a new fall, or the order arrived (Respawning)
@@ -1345,6 +1352,11 @@ void server_on_state(PeerId from, Reader& r)
 	const u16 id = character_of_peer(from);
 	if (id == kNoId)
 		return;
+	const Remote* previous = remote(id);
+	const auto host = g_host.find(id);
+	const bool revived = dedicated::on() && from > kHostPeer && from < kMaxPeerSlots && Life(life) == Life::Alive &&
+	    previous && previous->life == Life::Wounded && previous->seq == seq &&
+	    host != g_host.end() && mgr().now_ms() < host->second.revive_pending_until;
 	const PeerInfo* p = mgr().session().peer(from);
 	const xr_string name = p ? p->nick.c_str() : nick.c_str();
 	if (Life(life) == Life::Dead)
@@ -1352,6 +1364,8 @@ void server_on_state(PeerId from, Reader& r)
 	if (id != 0)
 		apply_remote_state(id, Life(life), seq, left, name.c_str());
 	host_on_state(id, Life(life), seq);
+	if (revived)
+		script::queue_callback("coop_plugin_player_revived", {script::cb_int(from), script::cb_int(id), script::cb_int(seq)});
 	Writer w(32);
 	write_state(w, id, Life(life), seq, left, name.c_str());
 	net::host_broadcast(Msg::PlayerWounded, w, Lane::Reliable, from);

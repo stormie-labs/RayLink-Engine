@@ -14,6 +14,8 @@
 #include "xrCoop/srv/coop_levels_memory.h" // the commit guard
 #include "xrCoop/srv/coop_operator.h" // op::redact
 #include "xrCoop/srv/coop_session_srv.h"
+#include "../coop_script.h"
+#include "coop_dedicated.h"
 
 #include "../../../xrEngine/XR_IOConsole.h"
 #include "Actor.h"
@@ -427,6 +429,7 @@ bool launch(u16 level, Server& s, u32 epoch)
 	s.process = pi.hProcess;
 	s.epoch = epoch;
 	s.said = wire::ServerState::Loading;
+	s.last = {};
 	sync::host_begin_join(bridge_peer(s.k)); // what the world does from now on reaches it after its load
 	if (!g.job)
 	{
@@ -708,6 +711,12 @@ void retire_bridge(u16 level, Server& s, bool forced = false)
 		keep_first_crash_log(level, s, next.series(), dying);
 	s.life = next;
 	levels::host_map_changed();
+    if (dedicated::on() && own_world)
+    {
+        script::queue_callback("coop_plugin_map_retired",
+            {script::cb_int(level), script::cb_int(s.epoch),
+                script::cb_str(stopped ? "stopped" : "lost")});
+    }
 	if (!stopped && !forced)
 	{
 		++g.crashed;
@@ -811,11 +820,23 @@ void host_on_state(PeerId from, Reader& r)
 	switch (state)
 	{
 	case wire::ServerState::Ready:
-		s->life.ready();
-		levels::xfer_host_connect(from);
-		levels::host_map_changed();
-		::Msg("[coop] map server %u leads level %u", s->k, u32(level));
-		break;
+    {
+        const bool was_ready = host_ready(level);
+
+        s->life.ready();
+        levels::xfer_host_connect(from);
+        levels::host_map_changed();
+
+        if (dedicated::on() && s->epoch == join::host_world_epoch() &&
+            !was_ready && host_ready(level))
+        {
+            script::queue_callback("coop_plugin_map_ready",
+                {script::cb_int(level), script::cb_int(s->epoch)});
+        }
+
+        ::Msg("[coop] map server %u leads level %u", s->k, u32(level));
+        break;
+    }
 	case wire::ServerState::Stopped: ::Msg("[coop] map server %u has handed everything over", s->k); break;
 	default: break;
 	}
@@ -1008,6 +1029,15 @@ bool host_ready(u16 level)
 {
 	const auto it = g.servers.find(level);
 	return it != g.servers.end() && handback::ready_for_arrivals(it->second.life.state());
+}
+
+bool host_metrics(u16 level, wire::MapServerStateMsg& out)
+{
+	const auto it = g.servers.find(level);
+	if (it == g.servers.end() || bridge_of(level) == kInvalidPeer || it->second.last.level != level)
+		return false;
+	out = it->second.last;
+	return true;
 }
 
 bool host_can_serve(u16 level, u32 cap, PeerId for_peer)

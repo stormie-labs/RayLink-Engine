@@ -1,0 +1,164 @@
+local commands = {}
+local timers = {}
+local timer_serial = 0
+local stats = {}
+
+local function run(owner, handler, ...)
+	local start = coop.plugin_clock_us()
+	local ok, err = pcall(handler, ...)
+	local elapsed = coop.plugin_clock_us() - start
+	local row = stats[owner] or { calls = 0, errors = 0, total_us = 0, max_us = 0 }
+	row.calls = row.calls + 1
+	row.total_us = row.total_us + elapsed
+	row.last_us = elapsed
+	row.max_us = math.max(row.max_us, elapsed)
+	if not ok then
+		row.errors = row.errors + 1
+		printf("[coop plugins] %s: %s", owner, tostring(err))
+	end
+	stats[owner] = row
+end
+
+function handler_stats()
+	local result = {}
+	for owner, row in pairs(stats) do
+		result[owner] = { calls = row.calls, errors = row.errors, total_us = row.total_us, last_us = row.last_us, max_us = row.max_us }
+	end
+	return result
+end
+
+local function schedule(delay_ms, repeat_timer, handler, owner)
+	if type(delay_ms) ~= "number" or not (delay_ms >= 1 and delay_ms <= 86400000)
+		or delay_ms % 1 ~= 0 or type(handler) ~= "function" or type(owner) ~= "string" then return nil end
+	if not coop.is_dedicated() or not coop.is_active() then return nil end
+	local count = 0
+	for _ in pairs(timers) do count = count + 1 end
+	if count >= 128 then return nil end
+	timer_serial = timer_serial + 1
+	local delay_us = delay_ms * 1000
+	timers[timer_serial] = { due = coop.plugin_clock_us() + delay_us, delay = repeat_timer and delay_us, handler = handler, owner = owner }
+	coop.plugin_timer_enable(true)
+	return timer_serial
+end
+
+function after(delay_ms, handler, owner) return schedule(delay_ms, false, handler, owner) end
+function every(delay_ms, handler, owner) return schedule(delay_ms, true, handler, owner) end
+
+function cancel_timer(id)
+	if not timers[id] then return false end
+	timers[id] = nil
+	if not next(timers) then coop.plugin_timer_enable(false) end
+	return true
+end
+
+function on_timer_frame()
+	local now = coop.plugin_clock_us()
+	local due = {}
+	for id, timer in pairs(timers) do
+		if timer.due <= now then due[#due + 1] = id end
+	end
+	table.sort(due)
+	for i = 1, math.min(#due, 16) do
+		local id = due[i]
+		local timer = timers[id]
+		if timer then
+			if timer.delay then timer.due = now + timer.delay else timers[id] = nil end
+			run(timer.owner, timer.handler, id)
+		end
+	end
+	if not next(timers) then coop.plugin_timer_enable(false) end
+end
+
+function tell_connection(player, text)
+	if type(player) ~= "table" then return false, "invalid_player" end
+	return coop.plugin_chat_tell_connection(player.session_slot, player.connection_id, text)
+end
+
+function register_command(name, handler, access, owner)
+	if type(handler) ~= "function" or (owner ~= nil and type(owner) ~= "string")
+		or type(coop.plugin_register_command) ~= "function" then
+		return false
+	end
+	local token = coop.plugin_register_command(name, access)
+	if not token then return false end
+	commands[name] = { token = token, handler = handler, access = access, owner = owner or name }
+	return token
+end
+
+function unregister_command(name, token)
+	local command = commands[name]
+	if not command or command.token ~= token or not coop.plugin_unregister_command(name, token) then return false end
+	commands[name] = nil
+	return true
+end
+
+function on_command(peer, generation, name, args, token, connection_id)
+	local command = commands[name]
+	if not command or command.token ~= token or generation == 0 or coop.join_generation(peer) ~= generation then return end
+
+	if command.access == "operator" and not coop.plugin_is_operator(peer, connection_id) then return end
+	run(command.owner, command.handler, peer, generation, args, connection_id)
+end
+
+function kick(operator, player, reason)
+	if type(operator) ~= "table" or type(player) ~= "table" then return false, "invalid_player" end
+	return coop.plugin_kick(operator.session_slot, operator.connection_id, player.session_slot, player.connection_id, reason)
+end
+
+function request_save() return coop.plugin_request_save() end
+
+local function save_rewards(data)
+	data.raylink_plugin_reward_receipts = coop.plugin_reward_snapshot()
+end
+
+local function load_rewards(data)
+	coop.plugin_restore_rewards(data.raylink_plugin_reward_receipts)
+end
+
+local function where(peer, generation)
+	for _, player in ipairs(coop.plugin_players()) do
+		if player.session_slot == peer and player.join_generation == generation then
+			local location = player.level_name or (player.level_id and tostring(player.level_id)) or "unknown"
+			coop.plugin_chat_tell(peer, generation, "Location: " .. location)
+			return
+		end
+	end
+end
+
+function on_session_started()
+	if not register_command("where", where) then
+		printf("[coop plugins] failed to register /where")
+	end
+end
+
+function on_session_stopping()
+	commands = {}
+	timers = {}
+	stats = {}
+	coop.plugin_timer_enable(false)
+end
+
+function on_game_start()
+	if not coop or type(coop.is_dedicated) ~= "function" or not coop.is_dedicated() then return end
+
+	for _, name in ipairs({
+		"coop_plugin_session_started",
+		"coop_plugin_peer_connected",
+		"coop_plugin_peer_disconnected",
+		"coop_plugin_level_changed",
+		"coop_plugin_map_ready",
+		"coop_plugin_map_retired",
+		"coop_plugin_command",
+		"coop_plugin_world_saved",
+		"coop_plugin_world_save_failed",
+		"coop_plugin_player_died",
+		"coop_plugin_player_revived",
+	}) do
+		AddScriptCallback(name)
+	end
+
+	RegisterScriptCallback("coop_plugin_session_started", on_session_started)
+	RegisterScriptCallback("coop_plugin_command", on_command)
+	RegisterScriptCallback("save_state", save_rewards)
+	RegisterScriptCallback("load_state", load_rewards)
+end

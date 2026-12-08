@@ -18,6 +18,7 @@
 #include "xrCoop/coop_save_policy.h"
 #include "xrCoop/coop_death_rules.h"
 #include "xrCoop/coop_mode.h"
+#include "srv/coop_dedicated.h"
 
 #include "../../xrEngine/XR_IOConsole.h"
 #include "ai_space.h"
@@ -31,6 +32,8 @@
 #include "level_graph.h"
 #include "xrServer_Objects_ALife_Monsters.h"
 #include "../xrServerEntities/xrMessages.h"
+
+
 
 #include <algorithm>
 #include <array>
@@ -77,6 +80,13 @@ namespace
 {
 constexpr LPCSTR kClientSaveName = save_policy::kClientStem;
 std::array<u64, kMaxPeerSlots> g_completed_joins{};
+struct ConfirmedPlayerLevel
+{
+    u32 world_generation = 0;
+    levels::LevelId level = levels::wire::kNoLevel;
+};
+
+std::array<ConfirmedPlayerLevel, kMaxPeerSlots> g_confirmed_player_levels{};
 u64 g_join_serial = 0; // A reused peer slot must not repeat a generation within this session.
 u64 g_host_session_serial = 0;
 constexpr const char* kJoinQueueOverflow = "the world changed too much while you were loading";
@@ -519,6 +529,21 @@ void player_world_loaded(PeerId from, Reader&)
 	{
 		const u64 generation = g_completed_joins[from] = ++g_join_serial;
 		script::queue_callback("coop_player_ready", {script::cb_int(from), script::cb_int(it->second.proxy), script::cb_int(generation)});
+		if (dedicated::on())
+		{
+			const levels::LevelId current = levels::level_of_player(from);
+			if (current != levels::wire::kNoLevel)
+			{
+				const u32 world = world_generation();
+				auto& confirmed = g_confirmed_player_levels[from];
+				const levels::LevelId previous = confirmed.level;
+				const bool changed = confirmed.world_generation == world && previous != levels::wire::kNoLevel && previous != current;
+				confirmed = {world, current};
+				if (changed)
+					script::queue_callback("coop_plugin_level_changed", {script::cb_int(from), script::cb_int(previous),
+					    script::cb_int(current), script::cb_int(generation)});
+			}
+		}
 	}
 	if (mode().where(from) != Where::Away)
 		entities::host_send_online_to(from);
@@ -792,6 +817,7 @@ void reset_state()
 	g_join.reset();
 	g_guards.clear();
 	g_completed_joins.fill(0);
+    g_confirmed_player_levels.fill(ConfirmedPlayerLevel{});
 	g_join_serial = 0;
 	g_char.reset();
 	g_board.reset();
@@ -814,6 +840,7 @@ void on_world_created()
 {
 	++g_world_generation;
 	g_completed_joins.fill(0);
+    g_confirmed_player_levels.fill(ConfirmedPlayerLevel{});
 	// The host's world epoch moves on right here, before the first frame of the new world pumps the session
 	// (coop::on_frame handles messages before join::frame sees the new world): what clients made in the old world
 	// is dropped from now on, and nothing of the new world goes to a client before its SessionReset.
@@ -961,6 +988,11 @@ void on_peer_left(PeerId id)
 	auto it = g_join.peers.find(id);
 	if (it == g_join.peers.end())
 		return;
+    if (id < kMaxPeerSlots)
+    {
+        g_completed_joins[id] = 0;
+        g_confirmed_player_levels[id] = {};
+    }
 	diag::arm_destroyed_object_stacks(); // his character and its items leave the world now
 	const u16 proxy = it->second.proxy;
 	world::host_park_proxy(proxy);

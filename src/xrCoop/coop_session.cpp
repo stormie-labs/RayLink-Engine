@@ -31,10 +31,14 @@
 
 #pragma comment(lib, "bcrypt.lib")
 
+#include <atomic>
+
 namespace coop
 {
 namespace
 {
+
+std::atomic<uint64_t> g_player_connection_serial{0};
 constexpr size_t kBlobChunkSize = 64 * 1024; // payload bytes per BlobChunk
 constexpr size_t kBulkQueueBytes = 512 * 1024; // max Bulk-lane bytes alive (queued + unacked) per peer
 constexpr uint64_t kMaxBlobBytes = 256ull * 1024 * 1024;
@@ -482,11 +486,13 @@ struct Session::Impl final : SessionPart::Owner
 		});
 	}
 
-	void emit_peer_left(PeerId id, std::string reason)
+	void emit_peer_left(PeerId id, std::string reason, uint64_t connection_id = 0)
 	{
-		emit([this, id, reason] {
+		emit([this, id, reason, connection_id] {
 			if (m_self.on_peer_left)
 				m_self.on_peer_left(id, reason);
+			if (connection_id != 0 && m_self.on_player_connection_closed)
+				m_self.on_player_connection_closed(id, connection_id);
 		});
 	}
 
@@ -1553,6 +1559,7 @@ struct Session::Impl final : SessionPart::Owner
 		while (m_joined.count(slot))
 			++slot;
 		c.info.id = slot;
+		c.info.connection_id = g_player_connection_serial.fetch_add(1, std::memory_order_relaxed) + 1;
 		c.info.state = PeerState::Joined;
 		c.info.key = h.key;
 		c.info.nick = sanitize_nick(h.nick, ("Player" + std::to_string(slot)).c_str());
@@ -1710,7 +1717,7 @@ struct Session::Impl final : SessionPart::Owner
 		}
 		m_joined.erase(id);
 		logf("host: peer %u '%s' left: %s", unsigned(id), c.info.nick.c_str(), reason.c_str());
-		emit_peer_left(id, reason);
+		emit_peer_left(id, reason, c.info.connection_id);
 		if (!c.carried)
 			broadcast_peer_list({PeerListNotice{id, reason}});
 	}
@@ -1958,6 +1965,9 @@ struct Session::Impl final : SessionPart::Owner
 			if (chat_blank(text))
 				return; // nothing but control characters and blanks
 			const PeerId from = c.info.id;
+            if (m_self.on_chat_command && m_self.on_chat_command(from, text))
+                return;
+
 			Writer w;
 			w.u32(from);
 			w.str(text);
@@ -3043,6 +3053,29 @@ bool Session::send_operator_command(const std::string& line)
 bool Session::self_host_rights() const
 {
 	return m->m_role == Role::Client && m->m_cstate == Impl::CState::Joined && m->m_self_host_rights;
+}
+
+bool Session::send_connection_chat(PeerId to, uint64_t connection_id, const std::string& text)
+{
+	Impl& s = *m;
+	try
+	{
+		if (s.m_role != Role::Host || connection_id == 0)
+			return false;
+		Conn* c = s.joined_conn(to);
+		if (!c || c->info.connection_id != connection_id)
+			return false;
+		Writer w;
+		w.u32(kHostPeer);
+		w.str(text);
+		s.send_core(*c, Msg::Chat, w);
+		return true;
+	}
+	catch (...)
+	{
+		s.logf("internal exception in send_connection_chat() was suppressed");
+		return false;
+	}
 }
 
 void Session::send_chat(const std::string& text)

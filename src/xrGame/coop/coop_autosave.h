@@ -61,6 +61,7 @@ const std::string& game(); // the game that is set
 // coming up). A save that waits for that longer than 2 minutes is written anyway; a request that finds no way to save
 // for 5 minutes is dropped. Several requests before the save make one save. Anywhere else (a client, no session): nothing.
 void request(Reason r);
+u32 request_plugin_save(); // zero if one is already pending or a save is in progress
 
 // Requirement 8, a map server starts or stops: request(Transfer), unless a fresh save already holds this world.
 void request_before_transfer();

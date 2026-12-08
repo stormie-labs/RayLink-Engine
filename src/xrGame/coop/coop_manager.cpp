@@ -18,6 +18,7 @@
 #include "xrCoop/coop_manifest.h" // the manifest's loose part and its text sizes read ahead
 #include "xrCoop/coop_silence_pause.h"
 #include "xrCoop/coop_text.h"
+#include "srv/coop_dedicated.h"
 #include "../../xrCore/raylink_version.h" // build_id names the engine build
 
 #include <algorithm>
@@ -494,6 +495,12 @@ void Manager::install_session_callbacks()
 		g_mode_stamp.bump(); // a peer of the session: where / decider of him and the facade's player answers
 		script::note_peer_joined(p.id);
 		::Msg("[coop] player joined: #%u '%s' %s", p.id, p.nick.c_str(), p.address.c_str());
+		if (dedicated::on() && net::host() && p.connection_id != 0)
+		{
+			const std::string connection = std::to_string(p.connection_id);
+			script::queue_callback("coop_plugin_peer_connected", {script::cb_int(p.id), script::cb_str(p.nick.c_str()),
+			    script::cb_str(connection.c_str())});
+		}
 	};
 	m_session.on_peer_left = [](PeerId id, const std::string& reason)
 	{
@@ -506,6 +513,14 @@ void Manager::install_session_callbacks()
 		else
 			diag::arm_destroyed_object_stacks(); // his avatar leaves this world too
 	};
+	m_session.on_player_connection_closed = [](PeerId id, u64 connection_id)
+	{
+		if (dedicated::on() && net::host())
+		{
+			const std::string connection = std::to_string(connection_id);
+			script::queue_callback("coop_plugin_peer_disconnected", {script::cb_int(id), script::cb_str(connection.c_str())});
+		}
+	};
 	// The world server's operator lines go to its console from its mode's install.
 	install_world_callbacks(m_session);
 	install_world_callbacks(m_world);
@@ -513,6 +528,7 @@ void Manager::install_session_callbacks()
 	m_world.on_peer_left = nullptr;
 	m_world.set_log(&log_line);
 	m_world.set_world_gate([this] { return world_state(); });
+
 
 	// What the modules set up once per process (settings, the route and call-gate tables); the handler tables are installed
 	// by the session's mode when a session starts (enter_mode).
@@ -582,6 +598,35 @@ void Manager::install_world_callbacks(Session& session)
 		::Msg("[coop] <%s> %s", who, text.c_str());
 		script::on_chat(who, text.c_str(), from); // HUD line (coop_main.on_chat); the sender's peer, not only his nick
 	};
+
+	if (&session == &m_session)
+	{
+		session.on_chat_command = [](PeerId from, const std::string& text)
+		{
+			if (!dedicated::on() || !net::host() || from == kHostPeer || from >= kMaxPeerSlots || text.size() < 2 || text.front() != '/')
+				return false;
+
+			const size_t separator = text.find(' ');
+			const std::string name = text.substr(1, separator == std::string::npos ? std::string::npos : separator - 1);
+			bool operator_only = false;
+			const u32 token = script::plugin_command_token(name, operator_only);
+			if (token == 0)
+				return false;
+			const PeerInfo* sender = mgr().session().peer(from);
+			if (!sender || (operator_only && !sender->host_rights))
+				return true;
+
+			const u64 generation = join::join_generation(from);
+			if (generation != 0)
+			{
+				const std::string args = separator == std::string::npos ? std::string() : text.substr(separator + 1);
+				script::queue_callback("coop_plugin_command", {script::cb_int(from), script::cb_int(generation),
+				    script::cb_str(name.c_str()), script::cb_str(args.c_str()), script::cb_int(token),
+				    script::cb_str(std::to_string(sender->connection_id).c_str())});
+			}
+			return true;
+		};
+	}
 	session.on_blob_progress = [](PeerId from, u32 id, u32 kind, u64 done, u64 total)
 	{
 		join::on_blob_progress(from, id, kind, done, total);
@@ -664,6 +709,14 @@ bool Manager::start_host(u16 port)
 	set_phase(Phase::Hosting);
 	join::on_host_started();
 	sync::on_session_started();
+
+	if (dedicated::on())
+	{
+		script::clear_plugin_chat_history();
+		script::clear_plugin_commands();
+		script::queue_callback("coop_plugin_session_started", {});
+	}
+
 	return true;
 }
 
@@ -731,8 +784,26 @@ void Manager::stop(const char* reason)
 	g_auto.connect.clear(); // leaving is meant: autostart does not go back
 	if (!active())
 		return;
+
+    if (dedicated::on() && net::host())
+        {
+            const auto result = script::call_now("coop_srv_plugins","on_session_stopping",[](lua_State* L, const void* context) -> int{
+                    const char* text = static_cast<const char*>(context);
+                    lua_pushstring(L, text ? text : "");
+                    return 1;
+                },reason);
+
+            if (result != script::CallResult::Done)
+                ::Msg("! [coop] plugin session shutdown callback was not delivered");
+        }
 	autosave::host_on_session_end(); // the host's last world save of the session, while the level still runs
 	m_session.shutdown(reason);
+	if (dedicated::on())
+	{
+		script::clear_plugin_chat_history();
+		script::clear_plugin_commands();
+		script::clear_plugin_rewards();
+	}
 	if (m_map_server)
 		m_world.shutdown(reason);
 	script::on_session_end(reason); // the last error in the co-op window
