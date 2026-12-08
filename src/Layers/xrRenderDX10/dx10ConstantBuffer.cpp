@@ -4,7 +4,8 @@
 #include "dx10BufferUtils.h"
 #include "../xrRender/dxRenderDeviceRender.h"
 #ifdef RAYLINK_DX12
-#include "../xrRenderDX12/ConstantUpload.h" // coop: DX12 upload policy
+#include "../xrRenderDX12/Failure.h"
+#include "../xrRenderDX12/Scene/Context.h"
 #endif
 
 dx10ConstantBuffer::~dx10ConstantBuffer()
@@ -13,7 +14,9 @@ dx10ConstantBuffer::~dx10ConstantBuffer()
 		DEV->_DeleteConstantBuffer(this);
 	//	Flush();
 	_RELEASE(m_pBuffer);
+#ifndef RAYLINK_DX12
 	xr_free(m_pBufferData);
+#endif
 }
 
 dx10ConstantBuffer::dx10ConstantBuffer(ID3DShaderReflectionConstantBuffer* pTable)
@@ -30,6 +33,9 @@ dx10ConstantBuffer::dx10ConstantBuffer(ID3DShaderReflectionConstantBuffer* pTabl
 	//	Fill member list with variable descriptions
 	m_MembersList.resize(Desc.Variables);
 	m_MembersNames.resize(Desc.Variables);
+#ifdef RAYLINK_DX12
+	m_memberRanges.resize(Desc.Variables);
+#endif
 	for (u32 i = 0; i < Desc.Variables; ++i)
 	{
 		ID3DShaderReflectionVariable* pVar;
@@ -44,46 +50,68 @@ dx10ConstantBuffer::dx10ConstantBuffer(ID3DShaderReflectionConstantBuffer* pTabl
 		pType->GetDesc(&m_MembersList[i]);
 		//	Buffers with the same layout can contain totally different members
 		CHK_DX(pVar->GetDesc(&var_desc));
+#ifdef RAYLINK_DX12
+		// The type label belongs to reflection. The variable name is interned below.
+		m_MembersList[i].Name = nullptr;
+		m_memberRanges[i] = {var_desc.StartOffset, var_desc.Size};
+#endif
 		m_MembersNames[i] = var_desc.Name;
 	}
 
+#ifndef RAYLINK_DX12
 	m_uiMembersCRC = crc32(&m_MembersList[0], Desc.Variables * sizeof(m_MembersList[0]));
+#endif
 
 #ifdef RAYLINK_DX12
-    dx12::Require(dx10BufferUtils::CreateConstantBuffer(&m_pBuffer, Desc.Size), "CreateConstantBuffer"); // coop: fail before using an invalid fallback
+    dx12::Require(HW.pDevice->CreateConstantShadow(Desc.Size, &m_pBuffer), "CreateConstantShadow");
+    m_pBufferData = m_pBuffer->ConstantData();
 #else
     R_CHK(dx10BufferUtils::CreateConstantBuffer(&m_pBuffer, Desc.Size));
-#endif
 	VERIFY(m_pBuffer);
 	m_pBufferData = xr_malloc(Desc.Size);
 	VERIFY(m_pBufferData);
-#ifdef RAYLINK_DX12
-    std::memset(m_pBufferData, 0, Desc.Size); // coop: define untouched bytes before the first partial update
 #endif
 }
 
 bool dx10ConstantBuffer::Similar(dx10ConstantBuffer& _in)
 {
+#ifdef RAYLINK_DX12
+	if (m_uiBufferSize != _in.m_uiBufferSize || m_memberRanges != _in.m_memberRanges)
+		return false;
+#endif
 	if (m_strBufferName._get() != _in.m_strBufferName._get())
 		return false;
 
 	if (m_eBufferType != _in.m_eBufferType)
 		return false;
 
+#ifndef RAYLINK_DX12
 	if (m_uiMembersCRC != _in.m_uiMembersCRC)
 		return false;
+#endif
 
 	if (m_MembersList.size() != _in.m_MembersList.size())
 		return false;
 
+#ifndef RAYLINK_DX12
 	if (memcmp(&m_MembersList[0], &_in.m_MembersList[0], m_MembersList.size() * sizeof(m_MembersList[0])))
 		return false;
+#endif
 
 	VERIFY(m_MembersNames.size() == _in.m_MembersNames.size());
 
 	int iMemberNum = m_MembersNames.size();
 	for (int i = 0; i < iMemberNum; ++i)
 	{
+#ifdef RAYLINK_DX12
+		// Compare the layout fields directly. ABI padding and reflection pointers
+		// can differ between two compilations of the same shader.
+		const auto& a = m_MembersList[i];
+		const auto& b = _in.m_MembersList[i];
+		if (a.Class != b.Class || a.Type != b.Type || a.Rows != b.Rows || a.Columns != b.Columns ||
+			a.Elements != b.Elements || a.Members != b.Members || a.Offset != b.Offset)
+			return false;
+#endif
 		if (m_MembersNames[i].c_str() != _in.m_MembersNames[i].c_str())
 			return false;
 	}
@@ -94,18 +122,15 @@ bool dx10ConstantBuffer::Similar(dx10ConstantBuffer& _in)
 void dx10ConstantBuffer::Flush()
 {
 #ifdef RAYLINK_DX12
-    if (dx12::PrepareConstant(m_range, m_pBufferData, m_uiBufferSize, m_bChanged)) return; // coop: immutable DX12 snapshot
-#endif
+    if (m_bChanged) m_pBuffer->ConstantChanged();
+    m_bChanged = false;
+#else
     if (m_bChanged)
     {
         void    *pData;
 #ifdef USE_DX11
         D3D11_MAPPED_SUBRESOURCE    pSubRes;
-#ifdef RAYLINK_DX12
-        dx12::Require(HW.pContext->Map(m_pBuffer, 0, D3D_MAP_WRITE_DISCARD, 0, &pSubRes), "Map fallback constants"); // coop: never copy through a failed map
-#else
         CHK_DX(HW.pContext->Map(m_pBuffer, 0, D3D_MAP_WRITE_DISCARD, 0, &pSubRes));
-#endif
         pData = pSubRes.pData;
 #else
         CHK_DX(m_pBuffer->Map(D3D_MAP_WRITE_DISCARD, 0, &pData));
@@ -120,4 +145,5 @@ void dx10ConstantBuffer::Flush()
 #endif
         m_bChanged = false;
     }
+#endif
 }

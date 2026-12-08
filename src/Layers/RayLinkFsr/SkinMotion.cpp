@@ -1,4 +1,5 @@
 #include "SkinMotion.h"
+#include "../xrRenderDX12/Scene/Context.h"
 #include <d3dcompiler.h>
 #include <wrl/client.h>
 #include <array>
@@ -8,6 +9,7 @@
 
 namespace RayLinkFsr::SkinMotion
 {
+using namespace dx12::scene;
 namespace
 {
 using Microsoft::WRL::ComPtr;
@@ -24,21 +26,30 @@ struct Header
     unsigned weights, bones, padding[2];
 };
 static_assert(sizeof(Header) == 208);
+struct Packet
+{
+    ComPtr<Buffer> vertices, indices, constants;
+    D3D11_VIEWPORT viewport{};
+    UINT first{}, count{}, stride{}, weights{};
+};
 struct State
 {
-    ComPtr<ID3D11RenderTargetView> target;
-    ComPtr<ID3D11ShaderResourceView> view;
-    ComPtr<ID3D11VertexShader> vertex;
-    ComPtr<ID3D11PixelShader> pixel;
-    ComPtr<ID3D11InputLayout> layouts[4];
-    ComPtr<ID3D11RasterizerState> raster;
-    ComPtr<ID3D11Buffer> constants;
+    ComPtr<RenderTargetView> target;
+    ComPtr<ShaderResourceView> view;
+    ComPtr<VertexShader> vertex;
+    ComPtr<PixelShader> pixel;
+    ComPtr<InputLayout> layouts[4];
+    ComPtr<RasterizerState> raster;
+    std::vector<Packet> packets;
+    size_t count{};
+    HRESULT failure{S_OK};
+    void (*log)(const char*){};
     // Separate histories for world and near-depth HUD draws of the same model.
     std::unordered_map<void*, Pose> current[2], previous[2];
-    ID3D11DeviceContext* context{};
+    Context* context{};
 } state;
 
-bool build(ID3D11Device* device, unsigned width, unsigned height, void (*log)(const char*))
+bool build(Context* device, Image* velocity, void (*log)(const char*))
 {
     static constexpr char source[] =
 #include "SkinMotion.hlsl.inl"
@@ -74,29 +85,16 @@ bool build(ID3D11Device* device, unsigned width, unsigned height, void (*log)(co
     raster.CullMode = D3D11_CULL_NONE;
     raster.DepthClipEnable = TRUE;
     if (FAILED(device->CreateRasterizerState(&raster, &state.raster))) return false;
-    D3D11_BUFFER_DESC constants{};
-    constants.ByteWidth = sizeof(Header) + 2 * maxBones * sizeof(Bone);
-    constants.Usage = D3D11_USAGE_DYNAMIC;
-    constants.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-    constants.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-    if (FAILED(device->CreateBuffer(&constants, nullptr, &state.constants))) return false;
-    D3D11_TEXTURE2D_DESC d{};
-    d.Width = width;
-    d.Height = height;
-    d.MipLevels = d.ArraySize = d.SampleDesc.Count = 1;
-    d.Format = DXGI_FORMAT_R16G16_FLOAT;
-    d.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-    ComPtr<ID3D11Texture2D> texture;
-    return SUCCEEDED(device->CreateTexture2D(&d, nullptr, &texture)) &&
-        SUCCEEDED(device->CreateRenderTargetView(texture.Get(), nullptr, &state.target)) &&
-        SUCCEEDED(device->CreateShaderResourceView(texture.Get(), nullptr, &state.view));
+    state.log = log;
+    return SUCCEEDED(device->CreateRenderTargetView(velocity, nullptr, &state.target)) &&
+        SUCCEEDED(device->CreateShaderResourceView(velocity, nullptr, &state.view));
 }
 }
 
-bool Create(ID3D11Device* device, unsigned width, unsigned height, void (*log)(const char*))
+bool Create(Context* device, Image* velocity, void (*log)(const char*))
 {
     Destroy();
-    if (build(device, width, height, log)) return true;
+    if (build(device, velocity, log)) return true;
     Destroy();
     return false;
 }
@@ -104,7 +102,7 @@ bool Create(ID3D11Device* device, unsigned width, unsigned height, void (*log)(c
 void Destroy() { state = State{}; }
 bool Recording() { return state.context != nullptr; }
 
-void Begin(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* depth, bool reset)
+void Begin(Context* ctx, ShaderResourceView* depth, bool reset)
 {
     if (!state.target) return;
     for (unsigned layer = 0; layer < 2; ++layer)
@@ -114,24 +112,27 @@ void Begin(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* depth, bool reset
         if (reset) state.previous[layer].clear();
     }
     state.context = ctx;
+    state.failure = S_OK;
+    state.count = 0;
+    ctx->ClearState();
     const float sentinel[] = {2.f, 2.f, 0.f, 0.f};
     ctx->ClearRenderTargetView(state.target.Get(), sentinel);
     ctx->OMSetRenderTargets(1, state.target.GetAddressOf(), nullptr);
     ctx->RSSetState(state.raster.Get());
     ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     ctx->VSSetShader(state.vertex.Get(), nullptr, 0);
-    ctx->VSSetConstantBuffers(0, 1, state.constants.GetAddressOf());
     ctx->PSSetShader(state.pixel.Get(), nullptr, 0);
     ctx->PSSetShaderResources(0, 1, &depth);
 }
 
-void Draw(void* owner, ID3D11Buffer* vb, ID3D11Buffer* ib, unsigned stride, unsigned weights,
+void Draw(void* owner, Buffer* vb, Buffer* ib, unsigned stride, unsigned weights,
     unsigned first, unsigned count, unsigned bones, ReadBone read, const float* clip, const float* raster,
     const D3D11_VIEWPORT& viewport)
+try
 {
     auto* ctx = state.context;
     constexpr unsigned strides[] = {36, 44, 44, 40};
-    if (!ctx || !owner || !vb || !ib || !bones || bones > maxBones || weights < 1 ||
+    if (!ctx || FAILED(state.failure) || !owner || !vb || !ib || !bones || bones > maxBones || weights < 1 ||
         weights > 4 || stride != strides[weights-1]) return;
     const unsigned layer = viewport.MaxDepth < 0.5f ? 1 : 0;
     auto [it, inserted] = state.current[layer].try_emplace(owner);
@@ -146,6 +147,24 @@ void Draw(void* owner, ID3D11Buffer* vb, ID3D11Buffer* ib, unsigned stride, unsi
     if (previous == state.previous[layer].end() || previous->second.bones.size() != bones ||
         pose.bones.size() != bones) return;
     const auto& old = previous->second;
+    if (state.count == state.packets.size()) state.packets.emplace_back();
+    auto& packet = state.packets[state.count++];
+    state.failure = vb->Capture(&packet.vertices);
+    if (FAILED(state.failure)) return;
+    state.failure = ib->Capture(&packet.indices);
+    if (FAILED(state.failure)) return;
+    packet.first = first;
+    packet.count = count;
+    packet.stride = stride;
+    packet.weights = weights;
+    packet.viewport = viewport;
+    if (!packet.constants)
+    {
+        const D3D11_BUFFER_DESC d{sizeof(Header) + 2 * maxBones * sizeof(Bone), D3D11_USAGE_DYNAMIC,
+            D3D11_BIND_CONSTANT_BUFFER, D3D11_CPU_ACCESS_WRITE, 0, 0};
+        state.failure = ctx->CreateBuffer(&d, nullptr, &packet.constants);
+        if (FAILED(state.failure)) return;
+    }
     Header header{};
     memcpy(header.raster, raster, sizeof(header.raster));
     memcpy(header.current, pose.clip, sizeof(header.current));
@@ -153,7 +172,8 @@ void Draw(void* owner, ID3D11Buffer* vb, ID3D11Buffer* ib, unsigned stride, unsi
     header.weights = weights;
     header.bones = bones;
     D3D11_MAPPED_SUBRESOURCE map{};
-    if (FAILED(ctx->Map(state.constants.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &map))) return;
+    state.failure = ctx->Map(packet.constants.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &map);
+    if (FAILED(state.failure)) return;
     memcpy(map.pData, &header, sizeof(header));
     auto* rows = static_cast<unsigned char*>(map.pData) + sizeof(header);
     for (unsigned i = 0; i < bones; ++i)
@@ -162,21 +182,41 @@ void Draw(void* owner, ID3D11Buffer* vb, ID3D11Buffer* ib, unsigned stride, unsi
         memcpy(rows + sizeof(Bone), old.bones[i].data(), sizeof(Bone));
         rows += 2 * sizeof(Bone);
     }
-    ctx->Unmap(state.constants.Get(), 0);
-    const UINT offset = 0;
-    ctx->RSSetViewports(1, &viewport);
-    ctx->IASetInputLayout(state.layouts[weights-1].Get());
-    ctx->IASetVertexBuffers(0, 1, &vb, &stride, &offset);
-    ctx->IASetIndexBuffer(ib, DXGI_FORMAT_R16_UINT, 0);
-    ctx->DrawIndexed(count, first, 0);
+    state.failure = ctx->Unmap(packet.constants.Get(), 0);
 }
+catch (const std::bad_alloc&) { state.failure = E_OUTOFMEMORY; }
 
-ID3D11ShaderResourceView* Finish()
+ShaderResourceView* Finish()
 {
-    if (!state.context) return nullptr;
-    state.context->OMSetRenderTargets(0, nullptr, nullptr);
-    state.context->ClearState();
+    auto* ctx = state.context;
+    if (!ctx) return nullptr;
+    // Depth is final only now. Each packet retains the stream allocations,
+    // pose constants and viewport that were current during the G-buffer draw.
+    for (size_t i = 0; i < state.count; ++i)
+    {
+        auto& packet = state.packets[i];
+        if (SUCCEEDED(state.failure))
+        {
+            const UINT offset = 0;
+            ctx->RSSetViewports(1, &packet.viewport);
+            ctx->IASetInputLayout(state.layouts[packet.weights-1].Get());
+            ctx->IASetVertexBuffers(0, 1, packet.vertices.GetAddressOf(), &packet.stride, &offset);
+            ctx->IASetIndexBuffer(packet.indices.Get(), DXGI_FORMAT_R16_UINT, 0);
+            ctx->VSSetConstantBuffers(0, 1, packet.constants.GetAddressOf());
+            ctx->DrawIndexed(packet.count, packet.first, 0);
+            state.failure = ctx->Status();
+        }
+        packet.vertices.Reset();
+        packet.indices.Reset();
+    }
+    if (SUCCEEDED(state.failure)) state.failure = ctx->Status();
+    ctx->ClearState();
     state.context = nullptr;
+    if (FAILED(state.failure))
+    {
+        if (state.log) state.log("Character motion replay failed. Using camera motion");
+        return nullptr;
+    }
     return state.view.Get();
 }
 }

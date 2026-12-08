@@ -588,16 +588,30 @@ void CHW::CreateDevice(HWND hwnd, bool move_window)
     }
 
     // create device
-    ID3D11Device* device;
-    ID3D11DeviceContext* context;
 #ifdef RAYLINK_DX12
-    dx12::RequireStartup(dx12::Create(m_pAdapter, create_device_flags, &device, &context, &FeatureLevel), "device and queue");
-    Msg("* RayLink renderer DX12 (D3D12 direct queue, R4 scene via Microsoft D3D11On12)");
+    if (create_device_flags & D3D11_CREATE_DEVICE_DEBUG)
+    {
+        dx12::EnableRemovalDiagnostics();
+        Microsoft::WRL::ComPtr<ID3D12Debug> layer;
+        const HRESULT available = D3D12GetDebugInterface(IID_PPV_ARGS(&layer));
+        if (available == DXGI_ERROR_SDK_COMPONENT_MISSING)
+        {
+            Msg("! DX12 validation layer unavailable, continuing with device removal diagnostics only");
+            create_device_flags &= ~D3D11_CREATE_DEVICE_DEBUG;
+        }
+        else dx12::RequireStartup(available, "validation layer");
+    }
+    dx12::RequireStartup(dx12::Create(m_pAdapter, create_device_flags, &pDevice, &pContext, &FeatureLevel), "device and queue");
+    if (create_device_flags & D3D11_CREATE_DEVICE_DEBUG)
+        dx12::RequireStartup(dx12::InstallValidationLog(), "validation log");
+    Msg("* RayLink renderer DX12 (native direct queue)");
 #ifdef RAYLINK_NVIDIA
     Msg("* RayLink NVIDIA Streamline support compiled");
     RayLinkNv::SetLog([](const char* text) { Msg("* [Streamline] %s", text); });
 #endif
 #else
+    ID3D11Device* device;
+    ID3D11DeviceContext* context;
     R_CHK(D3D11CreateDevice(
         nullptr,
         D3D_DRIVER_TYPE_HARDWARE,
@@ -610,13 +624,13 @@ void CHW::CreateDevice(HWND hwnd, bool move_window)
         &FeatureLevel,
         &context));
     Msg("* RayLink renderer DX11");
-#endif
 
     R_CHK(device->QueryInterface(&pDevice));
     R_CHK(context->QueryInterface(&pContext));
 
     _RELEASE(device);
     _RELEASE(context);
+#endif
 
     coop_render::install_device_lost_note(pDevice); // coop: capture the device adapter
 
@@ -652,9 +666,12 @@ void CHW::CreateDevice(HWND hwnd, bool move_window)
 
     _RELEASE(swapchain3);
 
+#ifdef RAYLINK_DX12
+    renderdoc_set_active_window(dx12::Device(), m_hWnd);
+#else
     R_CHK(pContext->QueryInterface(__uuidof(ID3DUserDefinedAnnotation), (void**)&pAnnotation));
-
     renderdoc_set_active_window(pDevice, m_hWnd);
+#endif
 
 #else
 	R = D3DX10CreateDeviceAndSwapChain(m_pAdapter,
@@ -782,6 +799,9 @@ void CHW::CreateHeadless()
     m_DriverType = D3D_DRIVER_TYPE_WARP;
     m_SupportsVRR = false;
 
+#ifdef RAYLINK_DX12
+    dx12::RequireStartup(dx12::CreateHeadless(&pDevice, &pContext, &FeatureLevel), "headless device");
+#else
     const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
     ID3D11Device* device;
     ID3D11DeviceContext* context;
@@ -792,6 +812,7 @@ void CHW::CreateHeadless()
     _RELEASE(device);
     _RELEASE(context);
     R_CHK(pContext->QueryInterface(__uuidof(ID3DUserDefinedAnnotation), (void**)&pAnnotation));
+#endif
 
     D3D_TEXTURE2D_DESC desc;
     ZeroMemory(&desc, sizeof(desc));

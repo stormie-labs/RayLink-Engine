@@ -15,6 +15,32 @@ public:
 	R_constant* c_c_sun;
 
 public:
+#ifdef RAYLINK_DX12
+	// Only names are stable for the lifetime of a bound constant table.
+	// Resolve missing uniforms once too. Values and buffers remain per draw.
+	struct Bindings
+	{
+		R_constant *prevWave = nullptr, *prevWind = nullptr, *setup = nullptr;
+		R_constant *current = nullptr, *previous = nullptr;
+		bool resolved = false;
+
+		void invalidate() { resolved = false; }
+
+		template<class Backend, class Name>
+		void resolve(Backend& backend, Name& wave, Name& wind, Name& settings, Name& now, Name& prev)
+		{
+			if (resolved)
+				return;
+			prevWave = backend.get_c(wave);
+			prevWind = backend.get_c(wind);
+			setup = backend.get_c(settings);
+			current = backend.get_c(now);
+			previous = backend.get_c(prev);
+			resolved = true;
+		}
+	} bindings;
+#endif
+
 	R_tree();
 	void unmap();
 

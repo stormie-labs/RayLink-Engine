@@ -1,12 +1,15 @@
 #include "stdafx.h"
 #include "dxImGuiRender.h"
 #ifdef RAYLINK_DX12
-#include "../xrRenderDX12/ConstantBindings.h" // coop: preserve the DX12 vertex range
+#include "../xrRenderDX12/Failure.h"
+#include "../xrRenderDX12/Native/OverlayScene.h"
 #endif
 
 #include <imgui.h>
 
-#if defined(USE_DX11)
+#if defined(RAYLINK_DX12)
+// Native overlay owns its graphics state.
+#elif defined(USE_DX11)
 #include <backends/imgui_impl_dx11.h>
 #elif defined(USE_DX10)
 #include <backends/imgui_impl_dx10.h>
@@ -58,7 +61,9 @@ void dxImGuiRender::SetState(ImDrawData* data)
 
 void dxImGuiRender::Frame()
 {
-#if defined(USE_DX11)
+#if defined(RAYLINK_DX12)
+    dx12::Require(dx12::PrepareOverlay(), "overlay setup");
+#elif defined(USE_DX11)
     ImGui_ImplDX11_NewFrame();
 #elif defined(USE_DX10)
     ImGui_ImplDX10_NewFrame();
@@ -69,10 +74,16 @@ void dxImGuiRender::Frame()
 
 void dxImGuiRender::Render(ImDrawData* data)
 {
-#if defined(USE_DX11)
-#ifdef RAYLINK_DX12
-    dx12::ScopedVertexConstants restore(HW.pContext); // coop: UI restores the buffer but loses its offset
-#endif
+#if defined(RAYLINK_DX12)
+    const HRESULT status = dx12::RenderOverlay(data);
+    dx12::Require(status, "overlay draw");
+    static bool warned = false;
+    if (status == S_FALSE && !warned)
+    {
+        warned = true;
+        Msg("! DX12 overlay skipped an unregistered texture");
+    }
+#elif defined(USE_DX11)
     ImGui_ImplDX11_RenderDrawData(data);
 #elif defined(USE_DX10)
     ImGui_ImplDX10_RenderDrawData(data);
@@ -95,7 +106,9 @@ void dxImGuiRender::OnDeviceCreate(ImGuiContext* context)
     );
     ImGui::SetCurrentContext(context);
 
-#if defined(USE_DX11)
+#if defined(RAYLINK_DX12)
+    // OnAppStart installs fonts before the first Frame.
+#elif defined(USE_DX11)
     ImGui_ImplDX11_Init(HW.pDevice, HW.pContext);
 #elif defined(USE_DX10)
     ImGui_ImplDX10_Init(HW.pDevice);
@@ -105,7 +118,9 @@ void dxImGuiRender::OnDeviceCreate(ImGuiContext* context)
 }
 void dxImGuiRender::OnDeviceDestroy()
 {
-#if defined(USE_DX11)
+#if defined(RAYLINK_DX12)
+    dx12::Require(dx12::CloseOverlay(), "overlay shutdown");
+#elif defined(USE_DX11)
     ImGui_ImplDX11_Shutdown();
 #elif defined(USE_DX10)
     ImGui_ImplDX10_Shutdown();
@@ -116,7 +131,9 @@ void dxImGuiRender::OnDeviceDestroy()
 
 void dxImGuiRender::OnDeviceResetBegin()
 {
-#if defined(USE_DX11)
+#if defined(RAYLINK_DX12)
+    // The atlas survives a same-format resize. Per-slot views are refreshed on draw.
+#elif defined(USE_DX11)
     ImGui_ImplDX11_InvalidateDeviceObjects();
 #elif defined(USE_DX10)
     ImGui_ImplDX10_InvalidateDeviceObjects();
@@ -127,7 +144,9 @@ void dxImGuiRender::OnDeviceResetBegin()
 
 void dxImGuiRender::OnDeviceResetEnd()
 {
-#if defined(USE_DX11)
+#if defined(RAYLINK_DX12)
+    dx12::Require(dx12::PrepareOverlay(), "overlay resize");
+#elif defined(USE_DX11)
     ImGui_ImplDX11_CreateDeviceObjects();
 #elif defined(USE_DX10)
     ImGui_ImplDX10_CreateDeviceObjects();

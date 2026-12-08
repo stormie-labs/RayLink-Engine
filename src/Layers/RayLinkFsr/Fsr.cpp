@@ -3,10 +3,14 @@
 #include "Settings.h"
 #include "Temporal.h"
 #include "SkinMotion.h"
+#include "Motion.h"
+#include "../xrRenderDX12/Native/Frames.h"
+#include <climits>
+#include <chrono>
 #ifdef RAYLINK_NVIDIA
 #include "../RayLinkNv/Nvidia.h"
 #endif
-#include <d3d11on12.h>
+#include "../xrRenderDX12/Scene/Context.h"
 #include <d3dcompiler.h>
 #include <DirectXMath.h>
 #include <wrl/client.h>
@@ -25,6 +29,7 @@ namespace RayLinkFsr
 {
 using Microsoft::WRL::ComPtr;
 using namespace DirectX;
+using namespace dx12::scene;
 
 namespace
 {
@@ -71,25 +76,18 @@ struct Api
 } api;
 
 ffxContext proxy{};
+ID3D12CommandQueue* proxyQueue{}; // Borrowed for the proxy lifetime.
 IDXGISwapChain4* swap{}; // borrowed from the renderer, also retained by the proxy context
 std::atomic_bool callbackFailed{};
 std::atomic<UINT64> generated{};
 constexpr auto readState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-struct Texture
-{
-    ComPtr<ID3D12Resource> native;
-    ComPtr<ID3D11Resource> wrapped;
-};
-struct Slot
-{
-    ComPtr<ID3D12CommandAllocator> allocator;
-    UINT64 completion{};
-};
+constexpr UINT temporalSlots = 3;
 struct State
 {
     Log log{};
     HRESULT fault = S_OK;
     bool bound{};
+    double pendingDrainMs{};
     ffxContext upscale{}, generate{};
     FfxApiDimensions2D size{}, display{};
     FfxApiFloatCoords2D jitter{};
@@ -99,24 +97,19 @@ struct State
     bool reset{}, history{}, submitted{}, failed{}, generationFailed{};
     bool nvidia{}, nvUpscale{}, nvGenerate{};
     float skippedMilliseconds{};
-    ComPtr<ID3D11On12Device> bridge;
-    ComPtr<ID3D11DeviceContext> immediate, deferred;
-    ComPtr<ID3D11Texture2D> color, depth;
-    ComPtr<ID3D11RenderTargetView> rtv;
-    ComPtr<ID3D11DepthStencilView> dsv;
-    ComPtr<ID3D11ShaderResourceView> colorView, depthView;
-    ComPtr<ID3D11UnorderedAccessView> depthOut, motionOut;
-    ComPtr<ID3D11Buffer> constants;
-    ComPtr<ID3D11ComputeShader> motionShader;
-    ComPtr<ID3D11VertexShader> vertex;
-    ComPtr<ID3D11PixelShader> pixel, depthPixel;
-    ComPtr<ID3D11DepthStencilState> writeDepth;
-    ComPtr<ID3D11SamplerState> linear;
-    Texture input, z, motion, output;
+    std::unique_ptr<Context> effects, skinContext;
+    ComPtr<Image> depth, skin;
+    ComPtr<RenderTargetView> rtv;
+    ComPtr<DepthStencilView> dsv;
+    ComPtr<ShaderResourceView> colorView, depthView;
+    Motion prepareMotion;
+    ComPtr<VertexShader> vertex;
+    ComPtr<PixelShader> pixel, depthPixel;
+    ComPtr<DepthStencilState> writeDepth;
+    ComPtr<SamplerState> linear;
+    ComPtr<Image> input, z, motion, output;
     ID3D12CommandQueue* queue{};
-    Slot slots[3];
-    ComPtr<ID3D12GraphicsCommandList> list;
-    ComPtr<ID3D12Fence> fence;
+    std::unique_ptr<dx12::native::Frames> frames;
 };
 
 // The proxy borrows an address inside this state. Explicit shutdown releases all
@@ -145,35 +138,14 @@ bool ok(HRESULT result, const char* operation)
 }
 #define CHECK_DX(call) if (!ok((call), #call)) return false
 
-bool texture(ID3D12Device* device, Texture& t, FfxApiDimensions2D size, DXGI_FORMAT format, bool uav)
+bool texture(Context* device, ComPtr<Image>& image, FfxApiDimensions2D size, DXGI_FORMAT format, UINT bind)
 {
-    D3D12_HEAP_PROPERTIES heap{};
-    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
-    heap.CreationNodeMask = heap.VisibleNodeMask = 1;
-    D3D12_RESOURCE_DESC d{};
-    d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-    d.Width = size.width;
-    d.Height = size.height;
-    d.MipLevels = d.DepthOrArraySize = 1;
-    d.Format = format;
-    d.SampleDesc.Count = 1;
-    if (uav) d.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-    CHECK_DX(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, readState, nullptr,
-        IID_PPV_ARGS(&t.native)));
-    D3D11_RESOURCE_FLAGS flags{};
-    flags.BindFlags = D3D11_BIND_SHADER_RESOURCE | (uav ? D3D11_BIND_UNORDERED_ACCESS : 0);
-    CHECK_DX(s.bridge->CreateWrappedResource(t.native.Get(), &flags, readState, readState, IID_PPV_ARGS(&t.wrapped)));
+    const D3D11_TEXTURE2D_DESC d{size.width, size.height, 1, 1, format, {1,0}, D3D11_USAGE_DEFAULT, bind, 0, 0};
+    CHECK_DX(device->CreateTexture2D(&d, nullptr, &image));
     return true;
 }
 
-struct Constants
-{
-    XMFLOAT4X4 currentToPrevious;
-    float width, height, jitterX, jitterY;
-    unsigned hasSkin, padding[3];
-};
-
-bool makeShaders(ID3D11Device* device)
+bool makeShaders(Context* device)
 {
     static constexpr char source[] =
 #include "Temporal.hlsl.inl"
@@ -186,11 +158,9 @@ bool makeShaders(ID3D11Device* device)
         if (FAILED(result) && errors) s.log(static_cast<const char*>(errors->GetBufferPointer()));
         return result;
     };
-    ComPtr<ID3DBlob> cs, vs, ps;
-    CHECK_DX(compile("motion", "cs_5_0", &cs));
+    ComPtr<ID3DBlob> vs, ps;
     CHECK_DX(compile("fullscreenVertex", "vs_5_0", &vs));
     CHECK_DX(compile("scale", "ps_5_0", &ps));
-    CHECK_DX(device->CreateComputeShader(cs->GetBufferPointer(), cs->GetBufferSize(), nullptr, &s.motionShader));
     CHECK_DX(device->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &s.vertex));
     CHECK_DX(device->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr, &s.pixel));
     ComPtr<ID3DBlob> depthCode;
@@ -207,29 +177,33 @@ bool makeShaders(ID3D11Device* device)
     sampler.ComparisonFunc = D3D11_COMPARISON_NEVER;
     sampler.MaxLOD = D3D11_FLOAT32_MAX;
     CHECK_DX(device->CreateSamplerState(&sampler, &s.linear));
-    D3D11_BUFFER_DESC b{};
-    b.ByteWidth = sizeof(Constants);
-    b.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-    CHECK_DX(device->CreateBuffer(&b, nullptr, &s.constants));
     return true;
 }
 
-bool resources(ID3D11Device* device, ID3D12Device* native)
+bool resources(Context* device, ID3D12Device* native)
 {
-    CHECK_DX(device->QueryInterface(IID_PPV_ARGS(&s.bridge)));
-    CHECK_DX(device->CreateDeferredContext(0, &s.deferred));
-    D3D11_TEXTURE2D_DESC d{};
-    d.Width = s.size.width;
-    d.Height = s.size.height;
-    d.ArraySize = d.MipLevels = d.SampleDesc.Count = 1;
-    d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    d.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-    CHECK_DX(device->CreateTexture2D(&d, nullptr, &s.color));
-    CHECK_DX(device->CreateRenderTargetView(s.color.Get(), nullptr, &s.rtv));
-    CHECK_DX(device->CreateShaderResourceView(s.color.Get(), nullptr, &s.colorView));
-    d.Format = DXGI_FORMAT_R24G8_TYPELESS;
-    d.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
-    CHECK_DX(device->CreateTexture2D(&d, nullptr, &s.depth));
+    constexpr UINT color = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    constexpr UINT depthFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
+    constexpr UINT uav = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
+    if (!texture(device, s.input, s.size, DXGI_FORMAT_R8G8B8A8_UNORM, color) ||
+        !texture(device, s.depth, s.size, DXGI_FORMAT_R24G8_TYPELESS, depthFlags) ||
+        !texture(device, s.z, s.size, DXGI_FORMAT_R32_FLOAT, uav) ||
+        !texture(device, s.motion, s.size, DXGI_FORMAT_R16G16_FLOAT, uav)) return false;
+    if (!s.upscale && !s.nvUpscale) s.output = s.input;
+    else if (!texture(device, s.output, s.display, DXGI_FORMAT_R8G8B8A8_UNORM, uav)) return false;
+    s.skinContext = std::make_unique<Context>(device->Recording());
+    if (FAILED(s.skinContext->Initialize()) ||
+        !texture(device, s.skin, s.size, DXGI_FORMAT_R16G16_FLOAT, color) ||
+        !SkinMotion::Create(s.skinContext.get(), s.skin.Get(), s.log))
+    {
+        s.skin.Reset();
+        s.skinContext.reset();
+        s.log("Character motion unavailable. Using camera motion");
+    }
+    CHECK_DX(s.prepareMotion.Initialize(native, s.depth->Native(), s.skin ? s.skin->Native() : nullptr,
+        s.z->Native(), s.motion->Native(), s.log));
+    CHECK_DX(device->CreateRenderTargetView(s.input.Get(), nullptr, &s.rtv));
+    CHECK_DX(device->CreateShaderResourceView(s.input.Get(), nullptr, &s.colorView));
     D3D11_DEPTH_STENCIL_VIEW_DESC depth{};
     depth.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
     depth.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
@@ -239,38 +213,16 @@ bool resources(ID3D11Device* device, ID3D12Device* native)
     view.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
     view.Texture2D.MipLevels = 1;
     CHECK_DX(device->CreateShaderResourceView(s.depth.Get(), &view, &s.depthView));
-    if (!texture(native, s.input, s.size, DXGI_FORMAT_R8G8B8A8_UNORM, false) ||
-        !texture(native, s.z, s.size, DXGI_FORMAT_R32_FLOAT, true) ||
-        !texture(native, s.motion, s.size, DXGI_FORMAT_R16G16_FLOAT, true) ||
-        !texture(native, s.output, s.display, DXGI_FORMAT_R8G8B8A8_UNORM, true)) return false;
-    CHECK_DX(device->CreateUnorderedAccessView(s.z.wrapped.Get(), nullptr, &s.depthOut));
-    CHECK_DX(device->CreateUnorderedAccessView(s.motion.wrapped.Get(), nullptr, &s.motionOut));
-    for (auto& slot : s.slots)
-    {
-        CHECK_DX(native->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&slot.allocator)));
-    }
-    CHECK_DX(native->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, s.slots[0].allocator.Get(),
-        nullptr, IID_PPV_ARGS(&s.list)));
-    CHECK_DX(s.list->Close());
-    CHECK_DX(native->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&s.fence)));
-    ID3D11Resource* all[] = {s.input.wrapped.Get(), s.z.wrapped.Get(), s.motion.wrapped.Get(), s.output.wrapped.Get()};
-    s.bridge->ReleaseWrappedResources(all, ARRAYSIZE(all));
-    s.immediate->Flush();
+    auto frames = std::make_unique<dx12::native::Frames>();
+    CHECK_DX(frames->Initialize(native, s.queue, temporalSlots));
+    s.frames = std::move(frames);
     return makeShaders(device);
 }
 
-bool execute()
+bool spatial(RenderTargetView* target)
 {
-    ComPtr<ID3D11CommandList> commands;
-    CHECK_DX(s.deferred->FinishCommandList(FALSE, &commands));
-    // Restore the immediate context. Its cache must remain valid for subsequent HUD draws.
-    s.immediate->ExecuteCommandList(commands.Get(), TRUE);
-    return true;
-}
-
-bool spatial(ID3D11RenderTargetView* target)
-{
-    auto* ctx = s.deferred.Get();
+    auto* ctx = s.effects.get();
+    ctx->ClearState();
     D3D11_VIEWPORT viewport{0, 0, float(s.display.width), float(s.display.height), 0, 1};
     ctx->RSSetViewports(1, &viewport);
     ctx->OMSetRenderTargets(1, &target, nullptr);
@@ -280,60 +232,56 @@ bool spatial(ID3D11RenderTargetView* target)
     ctx->PSSetShaderResources(1, 1, s.colorView.GetAddressOf());
     ctx->PSSetSamplers(0, 1, s.linear.GetAddressOf());
     ctx->Draw(3, 0);
-    return execute();
+    ctx->ClearState();
+    return ok(ctx->Status(), "Temporal fullscreen draw failed");
 }
 
-bool inputs()
+MotionCamera cameraInputs()
 {
     auto* skin = SkinMotion::Finish();
     XMFLOAT4X4 now, old;
     memcpy(&now, s.current.viewProjection, sizeof(now));
     memcpy(&old, s.previous.viewProjection, sizeof(old));
-    Constants data{};
+    MotionCamera data{};
     XMStoreFloat4x4(&data.currentToPrevious, s.reset ? XMMatrixIdentity() :
         XMMatrixInverse(nullptr, XMLoadFloat4x4(&now)) * XMLoadFloat4x4(&old));
-    data.width = float(s.size.width);
-    data.height = float(s.size.height);
     data.jitterX = s.jitter.x;
     data.jitterY = s.jitter.y;
     data.hasSkin = skin != nullptr;
-    ID3D11Resource* shared[] = {s.input.wrapped.Get(), s.z.wrapped.Get(), s.motion.wrapped.Get(), s.output.wrapped.Get()};
-    s.bridge->AcquireWrappedResources(shared, ARRAYSIZE(shared));
-    auto* ctx = s.deferred.Get();
-    ctx->CopyResource(s.input.wrapped.Get(), s.color.Get());
-    if (!s.upscale && !s.nvUpscale) ctx->CopyResource(s.output.wrapped.Get(), s.color.Get());
-    ctx->UpdateSubresource(s.constants.Get(), 0, nullptr, &data, 0, 0);
-    ctx->CSSetConstantBuffers(0, 1, s.constants.GetAddressOf());
-    ctx->CSSetShader(s.motionShader.Get(), nullptr, 0);
-    ctx->CSSetShaderResources(0, 1, s.depthView.GetAddressOf());
-    ctx->CSSetShaderResources(2, 1, &skin);
-    ID3D11UnorderedAccessView* out[] = {s.depthOut.Get(), s.motionOut.Get()};
-    ctx->CSSetUnorderedAccessViews(0, 2, out, nullptr);
-    ctx->Dispatch((s.size.width + 7) / 8, (s.size.height + 7) / 8, 1);
-    const bool result = execute();
-    s.bridge->ReleaseWrappedResources(shared, ARRAYSIZE(shared));
-    s.immediate->Flush();
-    return result;
+    return data;
 }
 
+// Submit the scene before opening the provider list on the same direct queue.
+// SDK commands restore readState and can be discarded without losing scene draws.
+bool finishScene()
+{
+    auto& rec = s.effects->Recording();
+    CHECK_DX(rec.Begin());
+    for (auto* image : {s.input.Get(), s.depth.Get(), s.skin.Get(), s.z.Get(), s.motion.Get(), s.output.Get()})
+    {
+        if (image) { CHECK_DX(image->Surface().Transition(rec.Frames(), readState)); }
+    }
+    CHECK_DX(rec.Submit(false));
+    return true;
+}
 
 void transition(D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to)
 {
     D3D12_RESOURCE_BARRIER b{};
     b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    b.Transition = {s.output.native.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, from, to};
-    s.list->ResourceBarrier(1, &b);
+    b.Transition = {s.output->Native(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, from, to};
+    s.frames->List()->ResourceBarrier(1, &b);
 }
 
 template<class T>
 void common(T& desc)
 {
-    desc.commandList = s.list.Get();
+    desc.commandList = s.frames->List();
     desc.renderSize = s.size;
     desc.jitterOffset = s.jitter;
     desc.motionVectorScale = {float(s.size.width), float(s.size.height)};
-    desc.depth = ffxApiGetResourceDX12(s.z.native.Get());
-    desc.motionVectors = ffxApiGetResourceDX12(s.motion.native.Get());
+    desc.depth = ffxApiGetResourceDX12(s.z->Native());
+    desc.motionVectors = ffxApiGetResourceDX12(s.motion->Native());
     desc.frameTimeDelta = std::clamp(s.current.milliseconds, 0.1f, 1000.f);
     desc.cameraNear = s.current.nearPlane;
     desc.cameraFar = s.current.farPlane;
@@ -346,8 +294,8 @@ bool upscale()
     ffxDispatchDescUpscale d{};
     d.header.type = FFX_API_DISPATCH_DESC_TYPE_UPSCALE;
     common(d);
-    d.color = ffxApiGetResourceDX12(s.input.native.Get());
-    d.output = ffxApiGetResourceDX12(s.output.native.Get(), FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
+    d.color = ffxApiGetResourceDX12(s.input->Native());
+    d.output = ffxApiGetResourceDX12(s.output->Native(), FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
     d.upscaleSize = s.display;
     d.reset = s.reset;
     d.flags = FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_SRGB;
@@ -360,12 +308,21 @@ bool upscale()
     return result == FFX_API_RETURN_OK;
 }
 
+int micros(double ms)
+{
+    return static_cast<int>(std::clamp(ms * 1000.0, 0.0, double(INT_MAX)));
+}
+
 bool waitForPresents()
 {
     if (!proxy) return true;
     ffxDispatchDescFrameGenerationSwapChainWaitForPresentsDX12 wait{};
     wait.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_WAIT_FOR_PRESENTS_DX12;
-    if (api.dispatch(&proxy, &wait.header) == FFX_API_RETURN_OK) return true;
+    const auto start = std::chrono::steady_clock::now();
+    const auto result = api.dispatch(&proxy, &wait.header);
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    s.pendingDrainMs += std::chrono::duration<double, std::milli>(elapsed).count();
+    if (result == FFX_API_RETURN_OK) return true;
     block("AMD presentation drain failed. Retaining temporal resources");
     return false;
 }
@@ -385,6 +342,9 @@ bool configure(bool enabled)
     cfg.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
     cfg.swapChain = swap;
     cfg.frameID = s.frame;
+    // Interpolation reads HUD-less color on the same direct queue as the next
+    // scene write. Async interpolation would require separate color images.
+    cfg.allowAsyncWorkloads = false;
     cfg.frameGenerationEnabled = enabled;
     if (enabled)
     {
@@ -393,7 +353,7 @@ bool configure(bool enabled)
         cfg.generationRect = {0, 0, int(s.display.width), int(s.display.height)};
         cfg.frameGenerationCallback = generate;
         cfg.frameGenerationCallbackUserContext = &s.generate;
-        cfg.HUDLessColor = ffxApiGetResourceDX12(s.output.native.Get());
+        cfg.HUDLessColor = ffxApiGetResourceDX12(s.output->Native());
     }
     return api.configure(&s.generate, &cfg.header) == FFX_API_RETURN_OK;
 }
@@ -436,8 +396,8 @@ bool recordEffects()
 #ifdef RAYLINK_NVIDIA
     if (s.nvidia)
     {
-        const NativeFrame frame{s.list.Get(), s.input.native.Get(), s.z.native.Get(), s.motion.native.Get(),
-            s.output.native.Get(), &s.current, s.reset ? &s.current : &s.previous, s.jitter.x, s.jitter.y,
+        const NativeFrame frame{s.frames->List(), s.input->Native(), s.z->Native(), s.motion->Native(),
+            s.output->Native(), &s.current, s.reset ? &s.current : &s.previous, s.jitter.x, s.jitter.y,
             s.reset, s.nvUpscale, s.nvGenerate, s.size.width, s.size.height, s.display.width, s.display.height};
         if (!RayLinkNv::DispatchTemporal(frame)) return false;
         generationActive = RayLinkNv::GenerationActive() ? Dlss : Off;
@@ -458,34 +418,39 @@ bool recordEffects()
     return true;
 }
 
-bool dispatch(ID3D11RenderTargetView* display)
+bool dispatch(RenderTargetView* display)
 {
-    // The synchronous FG path borrows one HUD-less texture until presentation completes.
-    if (s.generate && !waitForPresents()) return false;
-    if (!inputs()) return false;
-    auto& slot = s.slots[s.frame % ARRAYSIZE(s.slots)];
-    const UINT64 complete = s.fence->GetCompletedValue();
-    if (complete == UINT64_MAX) return false;
-    if (complete < slot.completion)
+    const auto camera = cameraInputs();
+    if (!finishScene()) return false;
+    CHECK_DX(s.frames->Begin(static_cast<UINT>(s.frame % temporalSlots)));
+    temporalGpuUs = micros(s.frames->LastGpuMs());
+    temporalWaitUs = micros(s.frames->LastWaitMs());
+    s.prepareMotion.Record(s.frames->List(), camera);
+    if (!recordEffects())
     {
-        CHECK_DX(s.fence->SetEventOnCompletion(slot.completion, nullptr));
+        if (FAILED(s.frames->Discard())) block("Failed to discard temporal commands");
+        return false;
     }
-    CHECK_DX(slot.allocator->Reset());
-    CHECK_DX(s.list->Reset(slot.allocator.Get(), nullptr));
-    if (!recordEffects()) return false;
-    CHECK_DX(s.list->Close());
-    ID3D12CommandList* lists[] = {s.list.Get()};
-    s.queue->ExecuteCommandLists(1, lists);
-    CHECK_DX(s.queue->Signal(s.fence.Get(), s.frame));
-    slot.completion = s.frame;
-    ComPtr<ID3D11Resource> destination;
-    display->GetResource(&destination);
-    auto* output = s.output.wrapped.Get();
-    s.bridge->AcquireWrappedResources(&output, 1);
-    s.immediate->CopyResource(destination.Get(), output);
-    s.bridge->ReleaseWrappedResources(&output, 1);
-    s.immediate->Flush();
+    if (FAILED(s.frames->Submit()))
+    {
+        block("Temporal queue submission failed");
+        return false;
+    }
+    CHECK_DX(s.effects->CopyResource(display->Target(), s.output.Get()));
+    // Presentation borrows the HUD-less output in the provider's declared state.
+    CHECK_DX(s.output->Surface().Transition(s.effects->Recording().Frames(), readState));
     return true;
+}
+
+bool hardwareAdapter(ID3D12Device* device)
+{
+    // WARP can create the SDK context but faults when executing the upscale list.
+    ComPtr<IDXGIFactory4> factory;
+    ComPtr<IDXGIAdapter1> adapter;
+    DXGI_ADAPTER_DESC1 desc{};
+    return SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) &&
+        SUCCEEDED(factory->EnumAdapterByLuid(device->GetAdapterLuid(), IID_PPV_ARGS(&adapter))) &&
+        SUCCEEDED(adapter->GetDesc1(&desc)) && !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE);
 }
 
 bool createUpscale(ffxCreateBackendDX12Desc& backend)
@@ -517,6 +482,8 @@ bool CreateSwapChain(IDXGIFactory* factory, HWND window, DXGI_SWAP_CHAIN_DESC1& 
     DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fullscreen, ID3D12CommandQueue* queue, IDXGISwapChain4** result)
 {
     if (FAILED(s.fault) || RequestedGeneration() != Fsr || proxy || desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM || !api.load()) return false;
+    ComPtr<ID3D12Device> device;
+    if (!queue || FAILED(queue->GetDevice(IID_PPV_ARGS(&device))) || !hardwareAdapter(device.Get())) return false;
     auto copy = desc;
     ffxCreateContextDescFrameGenerationSwapChainForHwndDX12 create{};
     create.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_FOR_HWND_DX12;
@@ -527,15 +494,18 @@ bool CreateSwapChain(IDXGIFactory* factory, HWND window, DXGI_SWAP_CHAIN_DESC1& 
     create.dxgiFactory = factory;
     create.gameQueue = queue;
     if (api.create(&proxy, &create.header, nullptr)) return false;
+    proxyQueue = queue;
     swap = *result;
     return true;
 }
 
-Targets Initialize(ID3D11Device* device, ID3D11DeviceContext* context, ID3D12Device* native,
-    ID3D12CommandQueue* queue, unsigned width, unsigned height, DXGI_FORMAT format, Log log)
+Targets Initialize(Context* device, unsigned width, unsigned height, DXGI_FORMAT format, Log log)
 {
     if (FAILED(s.fault) || s.queue) return {};
-    if ((!upscaler && !framegen) || !device || !native || !queue || !width || !height) return {};
+    if ((!upscaler && !framegen) || !device || !width || !height || !log) return {};
+    auto* native = device->Recording().Device();
+    auto* queue = device->Recording().Queue();
+    if (!native || !queue) return {};
     if (format != DXGI_FORMAT_R8G8B8A8_UNORM)
     {
         log("Unsupported display format. Using native rendering");
@@ -545,7 +515,12 @@ Targets Initialize(ID3D11Device* device, ID3D11DeviceContext* context, ID3D12Dev
     if (requested != framegen) log("Different providers selected. Frame generation disabled");
     s.log = log;
     s.queue = queue;
-    s.immediate = context;
+    s.effects = std::make_unique<Context>(device->Recording());
+    if (!ok(s.effects->Initialize(), "Temporal context initialization failed"))
+    {
+        BeforeResize();
+        return {};
+    }
     s.size = s.display = {width, height};
     if (upscaler == Dlss || requested == Dlss)
     {
@@ -578,6 +553,12 @@ Targets Initialize(ID3D11Device* device, ID3D11DeviceContext* context, ID3D12Dev
             BeforeResize();
             return {};
         }
+        if (!hardwareAdapter(native))
+        {
+            log("AMD temporal effects need a hardware adapter. Using native rendering");
+            BeforeResize();
+            return {};
+        }
         ffxCreateBackendDX12Desc backend{{FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12, nullptr}, native};
         if (upscaler == Fsr && !createUpscale(backend))
         {
@@ -589,7 +570,7 @@ Targets Initialize(ID3D11Device* device, ID3D11DeviceContext* context, ID3D12Dev
             }
             s.size = s.display;
         }
-        if (requested == Fsr && proxy)
+        if (requested == Fsr && proxy && proxyQueue == queue)
         {
             ffxCreateContextDescFrameGeneration create{};
             create.header = {FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION, &backend.header};
@@ -598,16 +579,14 @@ Targets Initialize(ID3D11Device* device, ID3D11DeviceContext* context, ID3D12Dev
             create.backBufferFormat = ffxApiGetSurfaceFormatDX12(format);
             if (api.create(&s.generate, &create.header, nullptr)) log("Frame generation context unavailable");
         }
-        else if (requested == Fsr) log("Frame generation needs a supported proxy swap chain at startup");
+        else if (requested == Fsr) log("Frame generation needs a supported proxy on the scene queue");
     }
-    if ((!s.nvidia && !s.upscale && !s.generate) || !resources(device, native))
+    if ((!s.nvidia && !s.upscale && !s.generate) || !resources(s.effects.get(), native))
     {
         log("Temporal effects disabled. Using native rendering");
         BeforeResize();
         return {};
     }
-    if (!SkinMotion::Create(device, s.size.width, s.size.height, log))
-        log("Character motion unavailable. Using camera motion");
     upscaleActive = s.nvUpscale ? Dlss : (s.upscale ? Fsr : Off);
     return {s.size.width, s.size.height, s.rtv.Get(), s.dsv.Get()};
 }
@@ -622,6 +601,11 @@ static float halton(unsigned index, unsigned base)
         index /= base;
     }
     return value - 0.5f;
+}
+
+HRESULT PrepareScene()
+{
+    return s.fault;
 }
 
 void Start(const Camera& camera, float& x, float& y)
@@ -659,14 +643,14 @@ void Start(const Camera& camera, float& x, float& y)
         }
         s.sample = (s.sample + 1) % s.phases;
     }
-    if (!camera.alternateView && !s.failed) SkinMotion::Begin(s.deferred.Get(), s.depthView.Get(), s.reset);
+    if (!camera.alternateView && !s.failed) SkinMotion::Begin(s.skinContext.get(), s.depthView.Get(), s.reset);
     x = s.jitter.x;
     y = s.jitter.y;
 }
 
-bool Resolve(ID3D11RenderTargetView* display, bool temporal)
+bool Resolve(RenderTargetView* display, bool temporal)
 {
-    if (FAILED(s.fault)) return false;
+    if (FAILED(s.fault) || !display || !s.effects) return false;
     // The scope view is copied to a texture instead of being presented. Preserve the
     // main camera history, jitter sequence and provider frame ID across that extra draw.
     if (temporal && s.current.alternateView)
@@ -695,23 +679,21 @@ bool Resolve(ID3D11RenderTargetView* display, bool temporal)
     return SUCCEEDED(disableGeneration()) && spatial(display);
 }
 
-bool ResolveDepth(ID3D11DepthStencilView* display, bool sceneRendered)
+bool ResolveDepth(DepthStencilView* display, bool sceneRendered)
 {
-    if (FAILED(s.fault) || !display || !s.immediate) return false;
+    if (FAILED(s.fault) || !display || !s.effects) return false;
     if (sceneRendered && s.size.width == s.display.width && s.size.height == s.display.height)
     {
         // Both surfaces belong to the D24S8 format family. Preserve stencil too.
-        ComPtr<ID3D11Resource> destination;
-        display->GetResource(&destination);
-        s.immediate->CopyResource(destination.Get(), s.depth.Get());
-        return true;
+        return ok(s.effects->CopyResource(display->Target(), s.depth.Get()), "Temporal depth copy failed");
     }
 
     // Stencil tags are local to the low-resolution scene. Clear them and leave
     // the far plane as a safe fallback for menus or a failed depth draw.
-    s.immediate->ClearDepthStencilView(display, D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.f, 0);
-    if (!sceneRendered) return true;
-    auto* ctx = s.deferred.Get();
+    s.effects->ClearDepthStencilView(display, D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.f, 0);
+    if (!sceneRendered) return SUCCEEDED(s.effects->Status());
+    auto* ctx = s.effects.get();
+    ctx->ClearState();
     D3D11_VIEWPORT viewport{0, 0, float(s.display.width), float(s.display.height), 0, 1};
     ctx->RSSetViewports(1, &viewport);
     ctx->OMSetRenderTargets(0, nullptr, display);
@@ -721,7 +703,8 @@ bool ResolveDepth(ID3D11DepthStencilView* display, bool sceneRendered)
     ctx->PSSetShader(s.depthPixel.Get(), nullptr, 0);
     ctx->PSSetShaderResources(0, 1, s.depthView.GetAddressOf());
     ctx->Draw(3, 0);
-    return execute();
+    ctx->ClearState();
+    return ok(ctx->Status(), "Temporal fullscreen draw failed");
 }
 
 UINT64 GeneratedFrameDispatches() { return generated.load(); }
@@ -737,6 +720,10 @@ HRESULT BeforePresent()
 #ifdef RAYLINK_NVIDIA
     else if (s.nvidia && s.history) generationActive = RayLinkNv::GenerationActive() ? Dlss : Off;
 #endif
+    // Menu outputs can skip scene preparation. Consume the drain time once
+    // per output, including both waits when detaching the callback.
+    proxyWaitUs = micros(s.pendingDrainMs);
+    s.pendingDrainMs = 0;
     s.submitted = false;
     return S_OK;
 }
@@ -754,6 +741,8 @@ HRESULT BeforeResize()
     // A failed drain or detach is retriable. Do not invalidate any borrowed
     // addresses until the proxy confirms both detachment and completion.
     if (FAILED(disableGeneration(true))) return s.fault;
+    if (s.effects && FAILED(s.effects->Recording().Submit(true))) return block("Scene queue drain failed");
+    if (s.frames && FAILED(s.frames->WaitIdle())) return block("Temporal queue drain failed");
     if (!api.drop(s.generate) || !api.drop(s.upscale))
         return block("AMD context destruction failed");
 #ifdef RAYLINK_NVIDIA
@@ -761,6 +750,7 @@ HRESULT BeforeResize()
 #endif
     SkinMotion::Destroy();
     s = State{};
+    temporalGpuUs = temporalWaitUs = proxyWaitUs = 0;
     upscaleActive = Off;
     callbackFailed.store(false);
     return S_OK;
@@ -770,6 +760,7 @@ HRESULT Shutdown()
 {
     if (FAILED(BeforeResize())) return s.fault;
     if (!api.drop(proxy)) return block("AMD proxy destruction failed");
+    proxyQueue = nullptr;
     swap = nullptr;
     if (api.module) FreeLibrary(api.module);
     api = {};

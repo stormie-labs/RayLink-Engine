@@ -836,22 +836,23 @@ public:
 
 	virtual void Status(TStatus& S)
 	{
-		tokens = vid_quality_token;
-
-		if (tokens == nullptr)
-			Engine.External.CreateRendererList();
-
-		while (tokens->name)
+		for (const xr_token* tok = vid_quality_token; tok && tok->name; ++tok)
 		{
-			if (tokens->id == (int)(*value))
+			if (tok->id == (int)(*value))
 			{
-				xr_strcpy(S, tokens->name);
+				xr_strcpy(S, tok->name);
 				return;
 			}
-			tokens++;
 		}
 		xr_strcpy(S, "?");
-		return;
+	}
+
+	virtual void Info(TInfo& I)
+	{
+		if (GetToken())
+			inherited::Info(I);
+		else
+			I[0] = 0;
 	}
 
 	virtual void Save(IWriter* F)
@@ -1092,6 +1093,9 @@ float g_AimLookFactor = 1.f;
 int g_free_cursor = 1; // Anomaly Coop: free cursor in windowed menus (owner, 2026-10-23): 1 = the cursor leaves a windowed game window while a menu is open, 0 = stock lock
 
 int ps_framelimiter = 0;
+#ifdef RAYLINK_DX12
+int ps_background_framelimiter = 60;
+#endif
 extern u32 g_crosshair_color;
 float g_freelook_z_offset;
 float g_ironsights_factor = 1.25f;
@@ -1325,6 +1329,9 @@ void CCC_Register()
 	CMD1(CCC_HideConsole, "hide");
 
 	CMD4(CCC_Integer, "r__framelimit", &ps_framelimiter, 0, 500);
+#ifdef RAYLINK_DX12
+	CMD4(CCC_Integer, "r__background_framelimit", &ps_background_framelimiter, 0, 500);
+#endif
 	CMD3(CCC_Mask, "rs_refresh_60hz", &psDeviceFlags, rsRefresh60hz);
 	CMD2(CCC_Color, "g_crosshair_color", &g_crosshair_color);
 	CMD4(CCC_Float, "mouse_sens_aim", &g_AimLookFactor, 0.01f, 5.0f);

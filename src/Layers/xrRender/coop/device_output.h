@@ -26,7 +26,7 @@ static IDXGIAdapter3* s_device_lost_adapter = nullptr;
 
 static bool renderer_device_lost_note(long /*code*/, char* out, unsigned int out_size)
 {
-    ID3D11Device1* const device = HW.pDevice;
+    auto* const device = HW.pDevice;
     if (!device)
         return false;
     const HRESULT reason = device->GetDeviceRemovedReason();
@@ -38,9 +38,13 @@ static bool renderer_device_lost_note(long /*code*/, char* out, unsigned int out
     return true;
 }
 
-static void install_device_lost_note(ID3D11Device* device)
+static void install_device_lost_note(r4gpu::Device* device)
 {
     _RELEASE(s_device_lost_adapter);
+#ifdef RAYLINK_DX12
+    if (device && HW.m_pAdapter)
+        HW.m_pAdapter->QueryInterface(IID_PPV_ARGS(&s_device_lost_adapter));
+#else
     IDXGIDevice* dxgi_device = nullptr;
     if (SUCCEEDED(device->QueryInterface(__uuidof(IDXGIDevice), (void**)&dxgi_device)))
     {
@@ -53,6 +57,7 @@ static void install_device_lost_note(ID3D11Device* device)
         }
         dxgi_device->Release();
     }
+#endif
     Debug.set_device_lost_note(renderer_device_lost_note);
 }
 

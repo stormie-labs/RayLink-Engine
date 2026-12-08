@@ -7,6 +7,7 @@
 #include "../../xrEngine/x_ray.h"
 #include "../../xrEngine/IGame_Persistent.h"
 #include "../../xrCore/stream_reader.h"
+#include "../xrRenderDX12/LevelLoadTimings.h"
 
 #include "../xrRender/dxRenderDeviceRender.h"
 
@@ -24,6 +25,11 @@ void CRender::level_Load(IReader* fs)
 {
 	R_ASSERT(0!=g_pGameLevel);
 	R_ASSERT(!b_loaded);
+#ifdef RAYLINK_DX12
+	Target->resetFarSun.store(true);
+	// coop: Keep title updates outside individual phase timings.
+	dx12::LevelLoadTimings timings;
+#endif
 
 	// Begin
 	pApp->LoadBegin();
@@ -33,6 +39,7 @@ void CRender::level_Load(IReader* fs)
 	// Shaders
 	//	g_pGamePersistent->LoadTitle		("st_loading_shaders");
 	g_pGamePersistent->LoadTitle();
+	RL_LEVEL_LOAD(timings.BeginShaders());
 	{
 		chunk = fs->open_chunk(fsL_SHADERS);
 		R_ASSERT2(chunk, "Level doesn't builded correctly.");
@@ -53,6 +60,8 @@ void CRender::level_Load(IReader* fs)
 		chunk->close();
 	}
 
+	RL_LEVEL_LOAD(timings.EndShaders());
+
 	// Components
 	Wallmarks = xr_new<CWallmarksEngine>();
 	Details = xr_new<CDetailManager>();
@@ -62,6 +71,7 @@ void CRender::level_Load(IReader* fs)
 		// VB,IB,SWI
 		//		g_pGamePersistent->LoadTitle("st_loading_geometry");
 		g_pGamePersistent->LoadTitle();
+		RL_LEVEL_LOAD(timings.BeginPhase());
 		{
 			CStreamReader* geom = FS.rs_open("$level$", "level.geom");
 			R_ASSERT2(geom, "level.geom");
@@ -77,23 +87,29 @@ void CRender::level_Load(IReader* fs)
 			LoadBuffers(geom,TRUE);
 			FS.r_close(geom);
 		}
+		RL_LEVEL_LOAD(timings.EndGeometry());
 
 		// Visuals
 		//		g_pGamePersistent->LoadTitle("st_loading_spatial_db");
 		g_pGamePersistent->LoadTitle();
+		RL_LEVEL_LOAD(timings.BeginPhase());
 		chunk = fs->open_chunk(fsL_VISUALS);
 		LoadVisuals(chunk);
 		chunk->close();
+		RL_LEVEL_LOAD(timings.EndVisuals());
 
 		// Details
 		//		g_pGamePersistent->LoadTitle("st_loading_details");
 		g_pGamePersistent->LoadTitle();
+		RL_LEVEL_LOAD(timings.BeginPhase());
 		Details->Load();
+		RL_LEVEL_LOAD(timings.EndDetails());
 	}
 
 	// Sectors
 	//	g_pGamePersistent->LoadTitle("st_loading_sectors_portals");
 	g_pGamePersistent->LoadTitle();
+	RL_LEVEL_LOAD(timings.BeginPhase());
 	LoadSectors(fs);
 
 	// 3D Fluid
@@ -105,16 +121,21 @@ void CRender::level_Load(IReader* fs)
 	// Lights
 	// pApp->LoadTitle			("Loading lights...");
 	LoadLights(fs);
+	RL_LEVEL_LOAD(timings.EndWorld());
 
 	// End
 	pApp->LoadEnd();
 
 	// signal loaded
 	b_loaded = TRUE;
+	RL_LEVEL_LOAD(timings.Report(Shaders.size()));
 }
 
 void CRender::level_Unload()
 {
+#ifdef RAYLINK_DX12
+	if (Target) Target->resetFarSun.store(true);
+#endif
 	if (0 == g_pGameLevel) return;
 	if (!b_loaded) return;
 

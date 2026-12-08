@@ -33,7 +33,9 @@
 #include "../xrRender/dxRenderDeviceRender.h"
 #include "../xrRender/xrRender_console.h"
 
+#ifndef RAYLINK_DX12
 #include <D3DX10Tex.h>
+#endif
 
 D3D_VIEWPORT custom_viewport[1] = { 0, 0, 0, 0, 0.f, 1.f };
 
@@ -1278,15 +1280,22 @@ CRenderTarget::CRenderTarget()
 			{
 				//	Autogen mipmaps
 				desc.MipLevels = 0;
-				R_CHK(HW.pDevice->CreateTexture2D(&desc, 0, &t_noise_surf_mipped));
+#ifdef RAYLINK_DX12
+                R_CHK(dx12::scene::PointMips(*HW.pDevice, desc, subData[0].pSysMem,
+                    subData[0].SysMemPitch, &t_noise_surf_mipped));
+#else
+                R_CHK(HW.pDevice->CreateTexture2D(&desc, 0, &t_noise_surf_mipped));
+#endif
 				t_noise_mipped = dxRenderDeviceRender::Instance().Resources->_CreateTexture(r2_jitter_mipped);
 				t_noise_mipped->surface_set(t_noise_surf_mipped);
 
+#ifndef RAYLINK_DX12
 				//	Update texture. Generate mips.
 
 				HW.pContext->CopySubresourceRegion(t_noise_surf_mipped, 0, 0, 0, 0, t_noise_surf[0], 0, 0);
 
 				D3DX11FilterTexture(HW.pContext, t_noise_surf_mipped, 0, D3DX10_FILTER_POINT);
+#endif
 			}
 		}
 	}

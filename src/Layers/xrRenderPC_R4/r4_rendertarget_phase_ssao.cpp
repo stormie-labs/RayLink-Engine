@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include "../xrRender/ScreenQuad.h"
 #include "../RayLinkFsr/Scene.h"
 
 void set_viewport(ID3DDeviceContext* dev, float w, float h)
@@ -168,18 +169,14 @@ void CRenderTarget::phase_ssfx_ao()
 	PIX_EVENT(phase_ssfx_ao);
 
 	//Constants
-	u32 Offset = 0;
-	u32 C = color_rgba(0, 0, 0, 255);
-
-	float d_Z = EPS_S;
-	float d_W = 1.0f;
+	u32 Offset;
 	float w = float(RayLinkFsr::SceneWidth());
 	float h = float(RayLinkFsr::SceneHeight());
 
+	ScreenQuad quad(w, h, color_rgba(0, 0, 0, 255), g_combine->vb_stride);
 	float ScaleFactor = std::min(std::max(ps_ssfx_ao.x, 1.0f), 8.0f);
 
-	Fvector2 p0, p1;
-	p0.set(0.0f, 0.0f);
+	Fvector2 p1;
 	p1.set(1.0f / ScaleFactor, 1.0f / ScaleFactor);
 
 	// Fill VB
@@ -193,13 +190,7 @@ void CRenderTarget::phase_ssfx_ao()
 
 	set_viewport_size(HW.pContext, scale_X, scale_Y);
 
-	//Fill vertex buffer
-	FVF::TL* pv = (FVF::TL*)RCache.Vertex.Lock(4, g_combine->vb_stride, Offset);
-	pv->set(0, h, d_Z, d_W, C, p0.x, p1.y); pv++;
-	pv->set(0, 0, d_Z, d_W, C, p0.x, p0.y); pv++;
-	pv->set(w, h, d_Z, d_W, C, p1.x, p1.y); pv++;
-	pv->set(w, 0, d_Z, d_W, C, p1.x, p0.y); pv++;
-	RCache.Vertex.Unlock(4, g_combine->vb_stride);
+	Offset = quad.Upload(p1.x, p1.y);
 
 	//Set pass
 	RCache.set_Element(s_ssfx_ao->E[0]);
@@ -212,7 +203,7 @@ void CRenderTarget::phase_ssfx_ao()
 	RCache.Render(D3DPT_TRIANGLELIST, Offset, 0, 4, 0, 2);
 
 	// Save AO frame
-	HW.pContext->CopyResource(rt_ssfx_ao->pTexture->surface_get(), rt_ssfx_temp->pTexture->surface_get());
+	HW.pContext->CopyResource(rt_ssfx_ao->pTexture->surface_borrow(), rt_ssfx_temp->pTexture->surface_borrow());
 
 	//scale_X = w / (ScaleFactor * 2.0f);
 	//scale_Y = h / (ScaleFactor * 2.0f);
@@ -225,13 +216,7 @@ void CRenderTarget::phase_ssfx_ao()
 	RCache.set_CullMode(CULL_NONE);
 	RCache.set_Stencil(FALSE);
 
-	// Fill vertex buffer
-	pv = (FVF::TL*)RCache.Vertex.Lock(4, g_combine->vb_stride, Offset);
-	pv->set(0, h, d_Z, d_W, C, p0.x, p1.y); pv++;
-	pv->set(0, 0, d_Z, d_W, C, p0.x, p0.y); pv++;
-	pv->set(w, h, d_Z, d_W, C, p1.x, p1.y); pv++;
-	pv->set(w, 0, d_Z, d_W, C, p1.x, p0.y); pv++;
-	RCache.Vertex.Unlock(4, g_combine->vb_stride);
+	Offset = quad.Upload(p1.x, p1.y);
 
 	// Draw COLOR
 	RCache.set_Element(s_ssfx_ao->E[1]);
@@ -246,13 +231,7 @@ void CRenderTarget::phase_ssfx_ao()
 	RCache.set_CullMode(CULL_NONE);
 	RCache.set_Stencil(FALSE);
 
-	// Fill vertex buffer
-	pv = (FVF::TL*)RCache.Vertex.Lock(4, g_combine->vb_stride, Offset);
-	pv->set(0, h, d_Z, d_W, C, p0.x, p1.y); pv++;
-	pv->set(0, 0, d_Z, d_W, C, p0.x, p0.y); pv++;
-	pv->set(w, h, d_Z, d_W, C, p1.x, p1.y); pv++;
-	pv->set(w, 0, d_Z, d_W, C, p1.x, p0.y); pv++;
-	RCache.Vertex.Unlock(4, g_combine->vb_stride);
+	Offset = quad.Upload(p1.x, p1.y);
 
 	// Draw COLOR
 	RCache.set_Element(s_ssfx_ao->E[2]);
@@ -267,13 +246,7 @@ void CRenderTarget::phase_ssfx_ao()
 	RCache.set_CullMode(CULL_NONE);
 	RCache.set_Stencil(FALSE);
 
-	// Fill vertex buffer
-	pv = (FVF::TL*)RCache.Vertex.Lock(4, g_combine->vb_stride, Offset);
-	pv->set(0, h, d_Z, d_W, C, p0.x, p1.y); pv++;
-	pv->set(0, 0, d_Z, d_W, C, p0.x, p0.y); pv++;
-	pv->set(w, h, d_Z, d_W, C, p1.x, p1.y); pv++;
-	pv->set(w, 0, d_Z, d_W, C, p1.x, p0.y); pv++;
-	RCache.Vertex.Unlock(4, g_combine->vb_stride);
+	Offset = quad.Upload(p1.x, p1.y);
 
 	// Draw COLOR
 	RCache.set_Element(s_ssfx_ao->E[1]);
@@ -287,13 +260,7 @@ void CRenderTarget::phase_ssfx_ao()
 	RCache.set_CullMode(CULL_NONE);
 	RCache.set_Stencil(FALSE);
 
-	// Fill vertex buffer
-	pv = (FVF::TL*)RCache.Vertex.Lock(4, g_combine->vb_stride, Offset);
-	pv->set(0, h, d_Z, d_W, C, p0.x, p1.y); pv++;
-	pv->set(0, 0, d_Z, d_W, C, p0.x, p0.y); pv++;
-	pv->set(w, h, d_Z, d_W, C, p1.x, p1.y); pv++;
-	pv->set(w, 0, d_Z, d_W, C, p1.x, p0.y); pv++;
-	RCache.Vertex.Unlock(4, g_combine->vb_stride);
+	Offset = quad.Upload(p1.x, p1.y);
 
 	// Draw COLOR
 	RCache.set_Element(s_ssfx_ao->E[2]);
@@ -310,18 +277,14 @@ void CRenderTarget::phase_ssfx_il()
 {
 
 	//Constants
-	u32 Offset = 0;
-	u32 C = color_rgba(0, 0, 0, 255);
-
-	float d_Z = EPS_S;
-	float d_W = 1.0f;
+	u32 Offset;
 	float w = float(RayLinkFsr::SceneWidth());
 	float h = float(RayLinkFsr::SceneHeight());
 
+	ScreenQuad quad(w, h, color_rgba(0, 0, 0, 255), g_combine->vb_stride);
 	float ScaleFactor = std::min(std::max(ps_ssfx_il.x, 1.0f), 8.0f);
 
-	Fvector2 p0, p1;
-	p0.set(0.0f, 0.0f);
+	Fvector2 p1;
 	p1.set(1.0f / ScaleFactor, 1.0f / ScaleFactor);
 
 	// Fill VB
@@ -335,13 +298,7 @@ void CRenderTarget::phase_ssfx_il()
 
 	set_viewport_size(HW.pContext, scale_X, scale_Y);
 
-	//Fill vertex buffer
-	FVF::TL* pv = (FVF::TL*)RCache.Vertex.Lock(4, g_combine->vb_stride, Offset);
-	pv->set(0, h, d_Z, d_W, C, p0.x, p1.y); pv++;
-	pv->set(0, 0, d_Z, d_W, C, p0.x, p0.y); pv++;
-	pv->set(w, h, d_Z, d_W, C, p1.x, p1.y); pv++;
-	pv->set(w, 0, d_Z, d_W, C, p1.x, p0.y); pv++;
-	RCache.Vertex.Unlock(4, g_combine->vb_stride);
+	Offset = quad.Upload(p1.x, p1.y);
 
 	//Set pass
 	RCache.set_Element(s_ssfx_ao->E[3]);
@@ -353,7 +310,7 @@ void CRenderTarget::phase_ssfx_il()
 
 
 	// Save AO frame
-	HW.pContext->CopyResource(rt_ssfx_il->pTexture->surface_get(), rt_ssfx_temp2->pTexture->surface_get());
+	HW.pContext->CopyResource(rt_ssfx_il->pTexture->surface_borrow(), rt_ssfx_temp2->pTexture->surface_borrow());
 
 	//scale_X = w / ScaleFactor;
 	//scale_Y = h / ScaleFactor;
@@ -366,13 +323,7 @@ void CRenderTarget::phase_ssfx_il()
 	RCache.set_CullMode(CULL_NONE);
 	RCache.set_Stencil(FALSE);
 
-	// Fill vertex buffer
-	pv = (FVF::TL*)RCache.Vertex.Lock(4, g_combine->vb_stride, Offset);
-	pv->set(0, h, d_Z, d_W, C, p0.x, p1.y); pv++;
-	pv->set(0, 0, d_Z, d_W, C, p0.x, p0.y); pv++;
-	pv->set(w, h, d_Z, d_W, C, p1.x, p1.y); pv++;
-	pv->set(w, 0, d_Z, d_W, C, p1.x, p0.y); pv++;
-	RCache.Vertex.Unlock(4, g_combine->vb_stride);
+	Offset = quad.Upload(p1.x, p1.y);
 
 	// Draw COLOR
 	RCache.set_Element(s_ssfx_ao->E[4]);
@@ -387,13 +338,7 @@ void CRenderTarget::phase_ssfx_il()
 	RCache.set_CullMode(CULL_NONE);
 	RCache.set_Stencil(FALSE);
 
-	// Fill vertex buffer
-	pv = (FVF::TL*)RCache.Vertex.Lock(4, g_combine->vb_stride, Offset);
-	pv->set(0, h, d_Z, d_W, C, p0.x, p1.y); pv++;
-	pv->set(0, 0, d_Z, d_W, C, p0.x, p0.y); pv++;
-	pv->set(w, h, d_Z, d_W, C, p1.x, p1.y); pv++;
-	pv->set(w, 0, d_Z, d_W, C, p1.x, p0.y); pv++;
-	RCache.Vertex.Unlock(4, g_combine->vb_stride);
+	Offset = quad.Upload(p1.x, p1.y);
 
 	// Draw COLOR
 	RCache.set_Element(s_ssfx_ao->E[5]);
@@ -408,13 +353,7 @@ void CRenderTarget::phase_ssfx_il()
 	RCache.set_CullMode(CULL_NONE);
 	RCache.set_Stencil(FALSE);
 
-	// Fill vertex buffer
-	pv = (FVF::TL*)RCache.Vertex.Lock(4, g_combine->vb_stride, Offset);
-	pv->set(0, h, d_Z, d_W, C, p0.x, p1.y); pv++;
-	pv->set(0, 0, d_Z, d_W, C, p0.x, p0.y); pv++;
-	pv->set(w, h, d_Z, d_W, C, p1.x, p1.y); pv++;
-	pv->set(w, 0, d_Z, d_W, C, p1.x, p0.y); pv++;
-	RCache.Vertex.Unlock(4, g_combine->vb_stride);
+	Offset = quad.Upload(p1.x, p1.y);
 
 	// Draw COLOR
 	RCache.set_Element(s_ssfx_ao->E[4]);
@@ -428,13 +367,7 @@ void CRenderTarget::phase_ssfx_il()
 	RCache.set_CullMode(CULL_NONE);
 	RCache.set_Stencil(FALSE);
 
-	// Fill vertex buffer
-	pv = (FVF::TL*)RCache.Vertex.Lock(4, g_combine->vb_stride, Offset);
-	pv->set(0, h, d_Z, d_W, C, p0.x, p1.y); pv++;
-	pv->set(0, 0, d_Z, d_W, C, p0.x, p0.y); pv++;
-	pv->set(w, h, d_Z, d_W, C, p1.x, p1.y); pv++;
-	pv->set(w, 0, d_Z, d_W, C, p1.x, p0.y); pv++;
-	RCache.Vertex.Unlock(4, g_combine->vb_stride);
+	Offset = quad.Upload(p1.x, p1.y);
 
 	// Draw COLOR
 	RCache.set_Element(s_ssfx_ao->E[5]);

@@ -1,0 +1,277 @@
+#include "ContextState.h"
+
+namespace dx12::scene
+{
+#define BIND_TRY(expr) do { const HRESULT result_ = (expr); if (FAILED(result_)) return Trace(result_, #expr); } while (false)
+namespace
+{
+// Resolve each upload once, even on a miss. Invalidate before changing cached
+// views so a failed upload or a heap rollover cannot leave a stale table hit.
+HRESULT prepareConstants(Recorder& rec, Stage& stage, const native::StageTable& table)
+{
+    if (table.slots.size() > stage.constants.size()) return E_INVALIDARG;
+    if (stage.constantLayout != &table) stage.constantLayout = nullptr;
+    UINT ordinal = 0;
+    for (const auto& slot : table.slots)
+    {
+        if (slot.type != D3D12_DESCRIPTOR_RANGE_TYPE_CBV || slot.space || slot.index >= stage.constants.size())
+            return E_INVALIDARG;
+        D3D12_CONSTANT_BUFFER_VIEW_DESC view{};
+        if (auto* buffer = stage.constants[slot.index].Get())
+        {
+            const HRESULT hr = buffer->ConstantView(rec, view);
+            if (FAILED(hr)) return hr;
+        }
+        auto& previous = stage.constantViews[ordinal++];
+        if (view.BufferLocation == previous.BufferLocation && view.SizeInBytes == previous.SizeInBytes) continue;
+        stage.constantLayout = nullptr;
+        previous = view;
+    }
+    return S_OK;
+}
+
+HRESULT nullImage(ID3D12Device* device, const native::Register& slot, D3D12_CPU_DESCRIPTOR_HANDLE handle)
+{
+    D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+    const auto dimension = slot.dimension == D3D_SRV_DIMENSION_BUFFEREX ? D3D_SRV_DIMENSION_BUFFER : slot.dimension;
+    view.Format = slot.returnType == D3D_RETURN_TYPE_UINT ? DXGI_FORMAT_R8G8B8A8_UINT :
+        slot.returnType == D3D_RETURN_TYPE_SINT ? DXGI_FORMAT_R8G8B8A8_SINT : DXGI_FORMAT_R8G8B8A8_UNORM;
+    view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    view.ViewDimension = static_cast<D3D12_SRV_DIMENSION>(dimension);
+    switch (dimension)
+    {
+    case D3D_SRV_DIMENSION_BUFFER:
+        view.Buffer.NumElements = 1;
+        if (slot.input == D3D_SIT_BYTEADDRESS)
+        {
+            view.Format = DXGI_FORMAT_R32_TYPELESS;
+            view.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+        }
+        else if (slot.input == D3D_SIT_STRUCTURED)
+        {
+            view.Format = DXGI_FORMAT_UNKNOWN;
+            view.Buffer.StructureByteStride = slot.structureStride;
+        }
+        break;
+    case D3D_SRV_DIMENSION_TEXTURE1D: view.Texture1D.MipLevels = 1; break;
+    case D3D_SRV_DIMENSION_TEXTURE1DARRAY: view.Texture1DArray.MipLevels = view.Texture1DArray.ArraySize = 1; break;
+    case D3D_SRV_DIMENSION_TEXTURE2D: view.Texture2D.MipLevels = 1; break;
+    case D3D_SRV_DIMENSION_TEXTURE2DARRAY: view.Texture2DArray.MipLevels = view.Texture2DArray.ArraySize = 1; break;
+    case D3D_SRV_DIMENSION_TEXTURE2DMS: break;
+    case D3D_SRV_DIMENSION_TEXTURE2DMSARRAY: view.Texture2DMSArray.ArraySize = 1; break;
+    case D3D_SRV_DIMENSION_TEXTURE3D: view.Texture3D.MipLevels = 1; break;
+    case D3D_SRV_DIMENSION_TEXTURECUBE: view.TextureCube.MipLevels = 1; break;
+    case D3D_SRV_DIMENSION_TEXTURECUBEARRAY: view.TextureCubeArray.MipLevels = view.TextureCubeArray.NumCubes = 1; break;
+    default: return E_INVALIDARG;
+    }
+    device->CreateShaderResourceView(nullptr, &view, handle);
+    return S_OK;
+}
+}
+
+// Only pure SRV tables reach this path. A pinned lease identifies the exact
+// view, including its device, format and range, even after the caller releases it.
+// Invalidate before changing a slot so a failed refresh cannot hit the old table.
+HRESULT Context::State::RefreshResources(Stage& stage, const native::StageTable& table, const DepthStencilView* depth)
+{
+    static const bool checkRecorded = [] {
+        char flag[2]{};
+        return !(GetEnvironmentVariableA("RAYLINK_DX12_NO_SRV_REUSE", flag, 2) == 1 && flag[0] == '1');
+    }();
+    auto* depthBacking = checkRecorded && depth ? depth->Target()->Native() : nullptr;
+    bool missing = false;
+    UINT ordinal = 0;
+    for (const auto& slot : table.slots)
+    {
+        auto& handle = stage.resourceViews[ordinal];
+        auto& previous = stage.resourceLeases[ordinal++];
+        auto* image = stage.images[slot.index].Get();
+        if (!image)
+        {
+            missing = true;
+            if (previous) stage.resourceLayout = nullptr;
+            previous = nullptr;
+            continue;
+        }
+        auto* target = image->Target();
+        D3D11_RESOURCE_DIMENSION dimension{};
+        target->GetType(&dimension);
+        const auto* surface = checkRecorded && dimension != D3D11_RESOURCE_DIMENSION_BUFFER
+            ? &static_cast<Image*>(target)->Surface() : nullptr;
+        auto* backing = surface ? surface->Get() : target->Native();
+        const bool same = previous && image->LeaseFor(backing) == previous;
+        // Aliased depth needs the full plane and read-only checks.
+        if (same && surface && backing != depthBacking &&
+            surface->RecordedIn(rec.Frames(), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE))
+            continue;
+        if (!same && !reuseImageDescriptors) return S_FALSE;
+        BIND_TRY(image->Transition(rec, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, depth));
+        if (!same)
+        {
+            stage.resourceLayout = nullptr;
+            BIND_TRY(image->Handle(rec, &handle));
+            previous = image->LeaseFor(backing);
+        }
+    }
+    if (stage.resourceLayout) return S_OK;
+    // Scratch descriptors may have been overwritten by any other table.
+    if (missing)
+    {
+        auto temp = scratch->GetCPUDescriptorHandleForHeapStart();
+        for (UINT i = 0; i < ordinal; ++i, temp.ptr += stride)
+        {
+            if (stage.resourceLeases[i]) continue;
+            BIND_TRY(nullImage(rec.Device(), table.slots[i], temp));
+            stage.resourceViews[i] = temp;
+        }
+    }
+    BIND_TRY(rec.Bindings().Table(table.heap, stage.resourceViews, ordinal, &stage.resourceTable));
+    stage.resourceLayout = &table;
+    return S_OK;
+}
+
+HRESULT Context::State::Bind(const native::Layout& layout)
+{
+    if (generation != rec.BindingGeneration())
+    {
+        generation = rec.BindingGeneration();
+        for (auto& stage : current.stages) stage.constantLayout = stage.resourceLayout = stage.samplerLayout = nullptr;
+        samplerTables.clear();
+        retainedSamplers.clear();
+    }
+    auto* device = rec.Device();
+    auto* list = rec.List();
+    tables.resize(layout.Tables().size());
+    const UINT capacity = tables.empty() ? 0 : scratch->GetDesc().NumDescriptors;
+    for (UINT i = 0; i < tables.size(); ++i)
+    {
+        const auto& table = layout.Tables()[i];
+        if (table.slots.empty() || table.slots.size() > capacity) return E_INVALIDARG;
+        auto& stage = current.stages[table.stage];
+        if (stage.samplerLayout == &table)
+        {
+            tables[i] = stage.samplerTable;
+            continue;
+        }
+        const bool constants = table.slots.front().type == D3D12_DESCRIPTOR_RANGE_TYPE_CBV;
+        if (constants)
+        {
+            BIND_TRY(prepareConstants(rec, stage, table));
+            if (stage.constantLayout != &table)
+            {
+                const UINT count = static_cast<UINT>(table.slots.size());
+                BIND_TRY(rec.Bindings().ConstantTable(stage.constantViews, count, &tables[i]));
+                stage.constantLayout = &table;
+                stage.constantTable = tables[i];
+            }
+            else tables[i] = stage.constantTable;
+            continue;
+        }
+        if (stage.resourceLayout == &table)
+        {
+            const HRESULT reuse = RefreshResources(stage, table, layout.IsCompute() ? nullptr : current.depth.Get());
+            BIND_TRY(reuse);
+            if (reuse == S_OK)
+            {
+                tables[i] = stage.resourceTable;
+                continue;
+            }
+        }
+        bool reusable = table.heap == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
+            table.slots.size() <= ARRAYSIZE(stage.resourceViews);
+        if (reusable) stage.resourceLayout = nullptr;
+        auto temp = scratch->GetCPUDescriptorHandleForHeapStart();
+        handles.clear();
+        samplerKey.clear();
+        for (const auto& slot : table.slots)
+        {
+            if (slot.space) return E_INVALIDARG;
+            auto handle = temp;
+            temp.ptr += stride;
+            const UINT index = slot.index;
+            switch (slot.type)
+            {
+            case D3D12_DESCRIPTOR_RANGE_TYPE_SRV:
+            {
+                if (index >= stage.images.size()) return E_INVALIDARG;
+                auto* image = stage.images[index].Get();
+                if (!image)
+                {
+                    if (reusable) stage.resourceLeases[handles.size()] = nullptr;
+                    BIND_TRY(nullImage(device, slot, handle));
+                    break;
+                }
+                BIND_TRY(image->Transition(rec, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+                    layout.IsCompute() ? nullptr : current.depth.Get()));
+                BIND_TRY(image->Handle(rec, &handle));
+                if (reusable)
+                {
+                    stage.resourceViews[handles.size()] = handle;
+                    stage.resourceLeases[handles.size()] = image->LeaseFor(image->Target()->Native());
+                }
+                break;
+            }
+            case D3D12_DESCRIPTOR_RANGE_TYPE_UAV:
+            {
+                if (index >= current.writes.size() || !current.writes[index]) return E_INVALIDARG;
+                reusable = false;
+                auto& view = current.writes[index];
+                BIND_TRY(view->Transition(rec, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+                BIND_TRY(view->Handle(rec, &handle));
+                break;
+            }
+            case D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER:
+            {
+                if (index >= stage.samplers.size()) return E_INVALIDARG;
+                auto& sampler = stage.samplers[index] ? stage.samplers[index] : defaultSampler;
+                BIND_TRY(sampler->Handle(rec, &handle));
+                samplerKey.push_back(handle.ptr);
+                break;
+            }
+            default: return E_INVALIDARG;
+            }
+            handles.push_back(handle);
+        }
+        if (!samplerKey.empty())
+        {
+            const auto found = samplerTables.find(samplerKey);
+            if (found != samplerTables.end())
+            {
+                stage.samplerLayout = &table;
+                tables[i] = stage.samplerTable = found->second;
+                continue;
+            }
+        }
+        BIND_TRY(rec.Bindings().Table(table.heap, handles.data(), static_cast<UINT>(handles.size()), &tables[i]));
+        if (reusable)
+        {
+            stage.resourceLayout = &table;
+            stage.resourceTable = tables[i];
+        }
+        if (!samplerKey.empty())
+        {
+            // Prevent CPU descriptor reuse under an existing key during this recording.
+            for (const auto& slot : table.slots)
+                if (stage.samplers[slot.index]) retainedSamplers.push_back(stage.samplers[slot.index]);
+            samplerTables.emplace(samplerKey, tables[i]);
+            stage.samplerLayout = &table;
+            stage.samplerTable = tables[i];
+        }
+    }
+    auto& bound = rec.GraphicsForDraw();
+    if (bound.boundHeaps != generation)
+    {
+        BIND_TRY(rec.Bindings().Bind(list));
+        bound.validTables = 0;
+        bound.boundHeaps = generation;
+    }
+    for (UINT i = 0; i < tables.size(); ++i)
+    {
+        if (layout.IsCompute()) list->SetComputeRootDescriptorTable(i, tables[i]);
+        else if (bound.TableChanged(i, tables[i]))
+            list->SetGraphicsRootDescriptorTable(i, tables[i]);
+    }
+    return S_OK;
+}
+#undef BIND_TRY
+}

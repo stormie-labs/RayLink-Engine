@@ -114,6 +114,9 @@ CResourceManager::~CResourceManager()
 
 void CResourceManager::Dump(bool bBrief)
 {
+#ifdef RAYLINK_DX12
+    xrCriticalSectionGuard guard(creationGuard);
+#endif
 	Msg("* RM_Dump: textures  : %d", m_textures.size());
 	if (!bBrief) mdump(m_textures);
 	Msg("* RM_Dump: rtargets  : %d", m_rtargets.size());

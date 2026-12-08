@@ -1,5 +1,6 @@
 #include "stdafx.h"
 #include "ShaderSourceCRC.h"
+#include "ShaderIncludeScan.h"
 
 namespace
 {
@@ -53,6 +54,8 @@ void parseShaderIncludes(const char* sourceData, u32 sourceSize, LPCSTR shaderPa
 
 	while (cursor < sourceEnd)
 	{
+		if (!shader_scan::nextCandidate(cursor, sourceEnd)) // coop: skip lines without '#'.
+			break;
 		const char* const lineBegin = cursor;
 		while (cursor < sourceEnd && *cursor != '\r' && *cursor != '\n')
 			++cursor;
@@ -84,7 +87,13 @@ void addShaderSourceCrc32(const void* sourceData, u32 sourceSize, LPCSTR shaderP
 
 u32 getShaderSourceCrc32(const void* sourceData, u32 sourceSize, LPCSTR shaderPath)
 {
+	shader_scan::Measurement measurement; // coop: count only top-level requests.
 	u32 crc = 0;
 	addShaderSourceCrc32(sourceData, sourceSize, shaderPath, crc);
 	return crc;
+}
+
+ShaderSourceCrcStats shaderSourceCrcStats()
+{
+	return shader_scan::stats();
 }

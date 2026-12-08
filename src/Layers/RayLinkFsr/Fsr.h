@@ -1,10 +1,7 @@
 #pragma once
-#include <d3d11.h>
+#include <d3d12.h>
 #include <dxgi1_5.h>
-struct ID3D12CommandQueue;
-struct ID3D12Device;
-struct ID3D12GraphicsCommandList;
-struct ID3D12Resource;
+namespace dx12::scene { class Context; class RenderTargetView; class DepthStencilView; }
 
 namespace RayLinkFsr
 {
@@ -37,13 +34,15 @@ struct NativeFrame
 struct Targets
 {
     unsigned width, height;
-    ID3D11RenderTargetView* color;
-    ID3D11DepthStencilView* depth;
+    dx12::scene::RenderTargetView* color;
+    dx12::scene::DepthStencilView* depth;
 };
 using Log = void (*)(const char*);
-Targets Initialize(ID3D11Device*, ID3D11DeviceContext*, ID3D12Device*, ID3D12CommandQueue*,
+Targets Initialize(dx12::scene::Context*,
     unsigned width, unsigned height, DXGI_FORMAT, Log);
+// Call before any scene writes, including menus and secondary cameras.
+HRESULT PrepareScene();
 void Start(const Camera&, float& jitterX, float& jitterY);
-bool Resolve(ID3D11RenderTargetView* display, bool temporal);
-bool ResolveDepth(ID3D11DepthStencilView* display, bool sceneRendered);
+bool Resolve(dx12::scene::RenderTargetView* display, bool temporal);
+bool ResolveDepth(dx12::scene::DepthStencilView* display, bool sceneRendered);
 }

@@ -1,5 +1,9 @@
 #include "stdafx.h"
 #pragma hdrstop
+#ifdef RAYLINK_DX12
+#include "../xrRenderDX12/ConstantBindings.h"
+#include "../xrRenderDX12/Scene/Context.h"
+#endif
 
 #include "../xrRender/r_constants_cache.h"
 
@@ -73,7 +77,7 @@ void R_constants::flush_cache()
 {
 	PROF_EVENT("R_constants::flush_cache");
 #ifdef RAYLINK_DX12
-    dx12::BindAll(RCache, HW.pContext); // coop: restore active ranges after handlers and direct context users
+    dx12::BindAll(RCache, HW.pContext); // coop: restore active slots after handlers and direct context users
 #else
 	for (int i = 0; i < CBackend::MaxCBuffers; ++i)
 	{

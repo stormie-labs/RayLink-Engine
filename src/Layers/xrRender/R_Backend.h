@@ -12,6 +12,9 @@
 
 #include "r_DStreams.h"
 #include "r_constants_cache.h"
+#ifdef RAYLINK_DX12
+#include "../xrRenderDX12/ConstantBindings.h"
+#endif
 #include "r_backend_xform.h"
 #include "r_backend_hemi.h"
 #include "r_backend_tree.h"
@@ -108,6 +111,9 @@ public:
 	ref_cbuffer m_aDomainConstants[MaxCBuffers];
 	ref_cbuffer m_aComputeConstants[MaxCBuffers];
 #	endif
+#ifdef RAYLINK_DX12
+    dx12::ConstantMasks constantMasks;
+#endif
 	D3D_PRIMITIVE_TOPOLOGY m_PrimitiveTopology;
 	ID3DInputLayout* m_pInputLayout;
 	DWORD dummy0; //	Padding to avoid warning	
@@ -140,9 +146,9 @@ private:
 #if defined(USE_DX10) || defined(USE_DX11)
 	ID3DGeometryShader* gs;
 #	ifdef USE_DX11
-	ID3D11HullShader* hs;
-	ID3D11DomainShader* ds;
-	ID3D11ComputeShader* cs;
+	r4gpu::HullShader* hs;
+	r4gpu::DomainShader* ds;
+	r4gpu::ComputeShader* cs;
 #	endif
 #endif	//	USE_DX10
 
@@ -237,10 +243,11 @@ public:
 			VERIFY(!"Invalid texture stage");
 		}
 #endif
-		while (T&&!T->flags.bLoaded)
-		{
-			SwitchToThread();
-		}
+#ifdef RAYLINK_DX12
+        if (T) T->wait_for_loading();
+#else
+        while (T && !T->flags.bLoaded) SwitchToThread();
+#endif
 		return T;
 	}
 
@@ -304,13 +311,13 @@ public:
 	ICF void set_GS(ref_gs& _gs) { set_GS(_gs->gs, _gs->cName.c_str()); }
 
 #	ifdef USE_DX11
-	ICF void set_HS(ID3D11HullShader* _hs, LPCSTR _n = 0);
+	ICF void set_HS(r4gpu::HullShader* _hs, LPCSTR _n = 0);
 	ICF void set_HS(ref_hs& _hs) { set_HS(_hs->sh, _hs->cName.c_str()); }
 
-	ICF void set_DS(ID3D11DomainShader* _ds, LPCSTR _n = 0);
+	ICF void set_DS(r4gpu::DomainShader* _ds, LPCSTR _n = 0);
 	ICF void set_DS(ref_ds& _ds) { set_DS(_ds->sh, _ds->cName.c_str()); }
 
-	ICF void set_CS(ID3D11ComputeShader* _cs, LPCSTR _n = 0);
+	ICF void set_CS(r4gpu::ComputeShader* _cs, LPCSTR _n = 0);
 	ICF void set_CS(ref_cs& _cs) { set_CS(_cs->sh, _cs->cName.c_str()); }
 #	endif
 
@@ -415,7 +422,11 @@ public:
 	ICF void set_c(shared_str& n, int A) { if (ctable) set_c(ctable->get(n), A); }
 #endif	//	USE_DX10
 
-	ICF void Render(D3DPRIMITIVETYPE T, u32 baseV, u32 startV, u32 countV, u32 startI, u32 PC);
+	ICF void Render(D3DPRIMITIVETYPE T, u32 baseV, u32 startV, u32 countV, u32 startI, u32 PC
+#ifdef RAYLINK_DX12
+		, u32 instances = 1
+#endif
+	);
 	ICF void Render(D3DPRIMITIVETYPE T, u32 startV, u32 PC);
 
 #ifdef USE_DX11

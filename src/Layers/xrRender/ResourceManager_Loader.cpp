@@ -154,6 +154,9 @@ void CResourceManager::OnDeviceCreate(LPCSTR shName)
 
 void CResourceManager::StoreNecessaryTextures()
 {
+#ifdef RAYLINK_DX12
+    xrCriticalSectionGuard guard(creationGuard);
+#endif
 	if (!m_necessary.empty())
 		return;
 

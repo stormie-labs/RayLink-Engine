@@ -33,6 +33,11 @@ class FTreeVisual_ST : public FTreeVisual
 {
 	typedef FTreeVisual inherited;
 public:
+#ifdef RAYLINK_DX12
+    static bool RenderCanopy(FTreeVisual_ST* const* trees, unsigned count);
+    static R_constant* ShadowRows();
+    static void RenderSunBatch(FTreeVisual_ST* const* trees, u32 count, R_constant* rows);
+#endif
 	FTreeVisual_ST(void);
 	virtual ~FTreeVisual_ST(void);
 

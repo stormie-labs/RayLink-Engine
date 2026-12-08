@@ -2,9 +2,18 @@
 #define	dx10ConstantBuffer_impl_included
 #pragma once
 
+#ifdef RAYLINK_DX12
+// coop: Compare the CPU shadow bitwise (including signed zero and NaN payloads).
+// Page retirement and binding restoration remain independent of the dirty flag.
+IC bool dx10ConstantBuffer::Matches(u32 offset, const void* value, u32 bytes) const
+{
+	return !m_bChanged && !m_directAccess && offset <= m_uiBufferSize && bytes <= m_uiBufferSize - offset &&
+		std::memcmp(static_cast<const BYTE*>(m_pBufferData) + offset, value, bytes) == 0;
+}
+#endif
+
 IC Fvector4* dx10ConstantBuffer::Access(u16 offset)
 {
-	//	TODO: DX10: Implement code which will check if set actually changes code.
 	m_bChanged = true;
 
 	//	Check buffer size in client code: don't know if actual data will cross
@@ -62,8 +71,6 @@ IC void dx10ConstantBuffer::set(R_constant* C, R_constant_load& L, const Fvector
 	//it->set	(A);
 
 	VERIFY(u32((u32)L.index+lineSize) <= m_uiBufferSize);
-	float* it = (float*)Access(L.index);
-
 	size_t count = 4;
 	switch (L.cls)
 	{
@@ -80,7 +87,10 @@ IC void dx10ConstantBuffer::set(R_constant* C, R_constant_load& L, const Fvector
 		break;
 	}
 
-	CopyMemory(it, &A[0], count*sizeof(float));
+#ifdef RAYLINK_DX12
+	if (Matches(L.index, &A[0], u32(count * sizeof(float)))) return;
+#endif
+	CopyMemory(Access(L.index), &A[0], count*sizeof(float));
 
 	//c_f.access	(L.index)->set	(A);
 	//c_f.dirty	(L.index,L.index+1);
@@ -90,6 +100,9 @@ IC void dx10ConstantBuffer::set(R_constant* C, R_constant_load& L, float A)
 {
 	VERIFY(RC_float == C->type);
 	VERIFY(RC_1x1 == L.cls);
+#ifdef RAYLINK_DX12
+	if (Matches(L.index, &A, sizeof(A))) return;
+#endif
 	float* it = (float*)Access(L.index);
 	VERIFY(u32((u32)L.index+sizeof(float)) <= m_uiBufferSize);
 	*it = A;
@@ -102,6 +115,9 @@ IC void dx10ConstantBuffer::set(R_constant* C, R_constant_load& L, int A)
 {
 	VERIFY(RC_int == C->type);
 	VERIFY(RC_1x1 == L.cls);
+#ifdef RAYLINK_DX12
+	if (Matches(L.index, &A, sizeof(A))) return;
+#endif
 	int* it = (int*)Access(L.index);
 	VERIFY(u32((u32)L.index+sizeof(int)) <= m_uiBufferSize);
 	*it = A;
@@ -170,6 +186,9 @@ IC void dx10ConstantBuffer::seta(R_constant* C, R_constant_load& L, u32 e, const
 
 	static const u16 lineSize = 4 * sizeof(float);
 	u32 base = (u32)L.index + lineSize * e;
+#ifdef RAYLINK_DX12
+	if (Matches(base, &A[0], lineSize)) return;
+#endif
 	Fvector4* it = Access((u16)base);
 	VERIFY((base+lineSize) <= m_uiBufferSize);
 	it->set(A);
@@ -179,8 +198,48 @@ IC void dx10ConstantBuffer::seta(R_constant* C, R_constant_load& L, u32 e, const
 	//c_f.dirty	(base,base+1);
 }
 
+#ifdef RAYLINK_DX12
+IC u32 dx10ConstantBuffer::MemberSize(u16 offset) const
+{
+	if (offset >= m_uiBufferSize)
+		return 0;
+	for (const auto& member : m_memberRanges)
+		if (member.first == offset)
+			return member.second <= m_uiBufferSize - offset ? member.second : 0;
+	return 0;
+}
+
+IC void dx10ConstantBuffer::SetVectorBanks(const R_constant_load& load, u32 stride, u32 count,
+	const Fvector4* first, const Fvector4* second)
+{
+	if (!first || !second || !count || count > stride)
+		return;
+	const u32 capacity = MemberSize(load.index) / sizeof(Fvector4);
+	if (stride > capacity || count > capacity - stride)
+		return;
+
+	const u32 bytes = count * sizeof(Fvector4);
+	const u32 next = load.index + stride * sizeof(Fvector4);
+	if (Matches(load.index, first, bytes) && Matches(next, second, bytes))
+		return;
+
+	// Only the active prefix of each bank belongs to this update.
+	auto* data = static_cast<BYTE*>(m_pBufferData);
+	std::memcpy(data + load.index, first, bytes);
+	std::memcpy(data + next, second, bytes);
+	m_bChanged = true;
+}
+#endif
+
 IC void* dx10ConstantBuffer::AccessDirect(R_constant_load& L, u32 DataSize)
 {
+#ifdef RAYLINK_DX12
+	if (!DataSize || DataSize > MemberSize(L.index))
+		return nullptr;
+	m_directAccess = true;
+	m_bChanged = true;
+	return static_cast<BYTE*>(m_pBufferData) + L.index;
+#else
 	//	Check buffer size in client code: don't know if actual data will cross
 	//	buffer boundaries.
 	VERIFY(L.index<(int)m_uiBufferSize);
@@ -192,6 +251,7 @@ IC void* dx10ConstantBuffer::AccessDirect(R_constant_load& L, u32 DataSize)
 		return res;
 	}
 	else return 0;
+#endif
 }
 
 #endif	//	dx10ConstantBuffer_impl_included

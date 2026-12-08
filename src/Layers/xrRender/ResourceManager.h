@@ -9,6 +9,10 @@
 #include	"shader.h"
 #include	"tss_def.h"
 #include	"TextureDescrManager.h"
+#ifdef RAYLINK_DX12
+#include "../xrRenderDX12/Scene/TextureLoads.h"
+#include <map>
+#endif
 // refs
 struct lua_State;
 
@@ -89,6 +93,12 @@ private:
 	xr_vector<ref_texture> m_necessary;
 	// misc
 	xrCriticalSection creationGuard;
+#ifdef RAYLINK_DX12
+    friend class resptr_base<CTexture>;
+    xr_vector<ref_texture> TextureSnapshot();
+    dx12::scene::TextureLoads<ref_texture> textureLoads;
+    std::map<CTexture*, ref_texture> prefetched;
+#endif
 
 public:
 	CTextureDescrMngr m_textures_description;
@@ -120,8 +130,15 @@ public:
 #endif
 
 	// Low level resource creation
-	CTexture* _CreateTexture(LPCSTR Name);
+#ifdef RAYLINK_DX12
+    ref_texture _CreateTexture(LPCSTR Name);
+    void QueueTexture(CTexture*, bool preloaded = false);
+    void PrefetchTexture(LPCSTR);
+    void DrainTextureLoads();
+#else
+    CTexture* _CreateTexture(LPCSTR Name);
 	void _DeleteTexture(const CTexture* T);
+#endif
 
 	CMatrix* _CreateMatrix(LPCSTR Name);
 	void _DeleteMatrix(const CMatrix* M);

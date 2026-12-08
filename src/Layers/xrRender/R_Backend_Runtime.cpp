@@ -86,6 +86,9 @@ void CBackend::Invalidate()
 	cs = 0;
 #endif
 	ctable = NULL;
+#ifdef RAYLINK_DX12
+	tree.bindings.invalidate();
+#endif
 
 	T = NULL;
 	M = NULL;
@@ -115,6 +118,9 @@ void CBackend::Invalidate()
 	m_PrimitiveTopology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
 	m_bChangedRTorZB = false;
 	m_pInputSignature = NULL;
+#ifdef RAYLINK_DX12
+    constantMasks = {};
+#endif
 	for (int i = 0; i < MaxCBuffers; ++i)
 	{
 		m_aPixelConstants[i] = 0;

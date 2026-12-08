@@ -1,5 +1,9 @@
 #include "stdafx.h"
 #include "../RayLinkFsr/Scene.h"
+#include "../../xrEngine/frame_trace_scope.h"
+#ifdef RAYLINK_DX12
+#include "../xrRenderDX12/Device.h"
+#endif
 #include "../../xrEngine/igame_persistent.h"
 #include "../xrRender/FBasicVisual.h"
 #include "../../xrEngine/customhud.h"
@@ -65,6 +69,15 @@ extern u32 g_r;
 
 void CRender::Render()
 {
+#ifdef RAYLINK_DX12
+	// Level loading may run on a worker. Only the renderer releases cached depth.
+	if (Target->resetFarSun.exchange(false))
+	{
+		Target->farSun = {};
+		dx12::SetFarSunTimings(0, 0, 0, 0);
+	}
+	Target->farSun.expire(Device.dwFrame);
+#endif
 	PIX_EVENT_C(CRender_Render, dx10_marker_frame);
 	dx10_annotate_frame();
 
@@ -141,9 +154,18 @@ void CRender::Render()
 		HW.pContext->ClearDepthStencilView(HW.pBaseZB, D3D_CLEAR_DEPTH, 1.0f, 0);
 	}*/
 
-    GMBase.traverse(RImplementation.pLastSector, ViewBase, Device.vCameraPosition, Device.mFullTransform);
-    GMBase.r_dsgraph_capture_static();
-    GMBase.r_dsgraph_capture_dynamic();
+    {
+        RL_FRAME_SPAN(Portal);
+        GMBase.traverse(RImplementation.pLastSector, ViewBase, Device.vCameraPosition, Device.mFullTransform);
+    }
+    {
+        RL_FRAME_SPAN(StaticView);
+        GMBase.r_dsgraph_capture_static();
+    }
+    {
+        RL_FRAME_SPAN(DynamicView);
+        GMBase.r_dsgraph_capture_dynamic();
+    }
 
     if (RImplementation.o.ssfx_motionvectors)
     {
@@ -169,17 +191,23 @@ void CRender::Render()
 	//******* Main render :: PART-0	-- first
 	{
 		PIX_EVENT_C(DEFER_PART0_SPLIT, dx10_marker_gbuffer);
+#ifdef RAYLINK_DX12
+        dx12::MarkPass(dx12::native::Pass::Opaque, true);
+#endif
 		// level, SPLIT
 		Target->phase_scene_begin();
 		GMBase.r_dsgraph_render_static(0);
 		GMBase.r_dsgraph_render_dynamic(0);
 		Target->disable_aniso();
+#ifdef RAYLINK_DX12
+        dx12::MarkPass(dx12::native::Pass::Opaque, false);
+#endif
 	}
 
 	//  Redotix99: for 3D Shader Based Scopes 	
 	if (scope_3D_fake_enabled)
 	{
-		ID3D11Resource* zbuffer_res;
+		r4gpu::Resource* zbuffer_res;
 		HW.pBaseZB->GetResource(&zbuffer_res);
 		HW.pContext->CopyResource(RImplementation.Target->rt_tempzb->pSurface, zbuffer_res);
 		zbuffer_res->Release();
@@ -200,6 +228,9 @@ void CRender::Render()
 	//******* Main render :: PART-1 (second)
 	{
 		PIX_EVENT_C(DEFER_PART1_SPLIT, dx10_marker_gbuffer);
+#ifdef RAYLINK_DX12
+        dx12::MarkPass(dx12::native::Pass::Details, true);
+#endif
 		// level
 		Target->phase_scene_begin();
 		GMBase.r_dsgraph_capture_hud();
@@ -207,6 +238,9 @@ void CRender::Render()
 		GMBase.r_dsgraph_render_lods(true,true);
 		if (Details) Details->Render();
 		Target->phase_scene_end();
+#ifdef RAYLINK_DX12
+        dx12::MarkPass(dx12::native::Pass::Details, false);
+#endif
 	}
 
 	// Wall marks
@@ -252,7 +286,13 @@ void CRender::Render()
 			// SSS Shadows
 			if (ps_ssfx_sss_quality.z > 0)
 			{
+#ifdef RAYLINK_DX12
+				dx12::MarkPass(dx12::native::Pass::Contact, true);
+#endif
 				Target->phase_ssfx_sss();
+#ifdef RAYLINK_DX12
+				dx12::MarkPass(dx12::native::Pass::Contact, false);
+#endif
 				sss_rendered = true;
 			}
 			else
@@ -268,7 +308,13 @@ void CRender::Render()
 			if (ps_ssfx_sss_quality.w > 0)
 			{
 				// Extra lights
+#ifdef RAYLINK_DX12
+				dx12::MarkPass(dx12::native::Pass::LocalContact, true);
+#endif
 				Target->phase_ssfx_sss_ext(RImplementation.LP_normal);
+#ifdef RAYLINK_DX12
+				dx12::MarkPass(dx12::native::Pass::LocalContact, false);
+#endif
 				sss_extended_rendered = true;
 			}
 			else
@@ -287,16 +333,25 @@ void CRender::Render()
 	if (bSUN) //bSUN && Device.dwFrame & 1 --Delayed sun update. Worth to check it in future
 	{
 		PIX_EVENT_C(DEFER_SUN, dx10_marker_lights);
+#ifdef RAYLINK_DX12
+        dx12::MarkPass(dx12::native::Pass::Sun, true);
+#endif
 		RImplementation.stats.l_visible ++;
 		render_sun_cascades();
 		Target->increment_light_marker();
 		Target->accum_direct_blend();
+#ifdef RAYLINK_DX12
+        dx12::MarkPass(dx12::native::Pass::Sun, false);
+#endif
 	}
 
 	phase = PHASE_NORMAL;
 
 	{
 		PIX_EVENT_C(DEFER_SELF_ILLUM, dx10_marker_lights);
+#ifdef RAYLINK_DX12
+        dx12::MarkPass(dx12::native::Pass::Lights, true);
+#endif
 		Target->phase_accumulator();
 		// Render emissive geometry, stencil - write 0x0 at pixel pos
 		RCache.set_xform_project(Device.mProject);
@@ -342,6 +397,9 @@ void CRender::Render()
 	{
 		if (RImplementation.o.ssfx_volumetric)
 			Target->phase_ssfx_volumetric_blur();
+#ifdef RAYLINK_DX12
+        dx12::MarkPass(dx12::native::Pass::Lights, false);
+#endif
 	}
 
 	phase = PHASE_NORMAL;
@@ -349,8 +407,12 @@ void CRender::Render()
 	// Postprocess
 	{
 		PIX_EVENT_C(DEFER_LIGHT_COMBINE, dx10_marker_lights);
+#ifdef RAYLINK_DX12
+        dx12::MarkPass(dx12::native::Pass::Combine, true);
+#endif
 		Target->phase_combine();
 #ifdef RAYLINK_DX12
+        dx12::MarkPass(dx12::native::Pass::Combine, false);
 		RayLinkFsr::EndScene(true);
 #endif
 	}
@@ -421,11 +483,11 @@ void CRender::RenderToTarget(RRT target)
 	}
 
 #ifdef RAYLINK_DX12
-	ID3D11Resource* pBuffer = nullptr;
+	r4gpu::Resource* pBuffer = nullptr;
 	HW.pBaseRT->GetResource(&pBuffer);
 #else
 	ID3DTexture2D* pBuffer = nullptr;
-	HW.m_pSwapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), (LPVOID*)&pBuffer);
+	HW.m_pSwapChain->GetBuffer(0, __uuidof(r4gpu::Texture2D), (LPVOID*)&pBuffer);
 #endif
 	HW.pContext->CopyResource((*RT)->pSurface, pBuffer);
 	pBuffer->Release();

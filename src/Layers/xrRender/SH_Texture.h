@@ -3,6 +3,11 @@
 #pragma once
 
 #include "../../xrCore/xr_resource.h"
+#ifdef RAYLINK_DX12
+#include <memory>
+#include "../xrRenderDX12/Scene/TextureLoads.h"
+namespace dx12::scene { struct StagedImage; }
+#endif
 
 class ENGINE_API CAviPlayerCustom;
 class CTheoraSurface;
@@ -35,6 +40,11 @@ public:
 
 	void Preload();
 	void Load();
+#ifdef RAYLINK_DX12
+private:
+    void LoadBody();
+public:
+#endif
 #if defined(USE_DX10) || defined(USE_DX11)
 	void LoadTask(); // Load() for a task group nobody waits on: a failure ends here, not in the group
 #endif	//	USE_DX10
@@ -43,7 +53,11 @@ public:
 	//	void								Apply			(u32 dwStage);
 
 	void surface_set(ID3DBaseTexture* surf);
-	ID3DBaseTexture* surface_get();
+#if defined(USE_DX10) || defined(USE_DX11)
+	// Valid while this texture keeps the same surface. Do not retain or release it.
+	ID3DBaseTexture* surface_borrow();
+#endif
+	ID3DBaseTexture* surface_get(); // Caller releases the returned reference.
 
 	IC BOOL isUser() { return flags.bUser; }
 	IC u32 get_Width()
@@ -71,8 +85,15 @@ public:
 	ID3DShaderResourceView*				get_SRView() {return m_pSRView;}
 #endif	//	USE_DX10
 
+#ifdef RAYLINK_DX12
+    shared_str BumpName();
+    dx12::scene::TextureLoadState load;
+    IC void wait_for_loading() const { load.Wait(); }
+#else
+    IC void wait_for_loading() const { while (flags.bLoading) SwitchToThread(); }
+#endif
+
 private:
-	IC void wait_for_loading() const { while (flags.bLoading){SwitchToThread();} }
 	IC BOOL desc_valid() { wait_for_loading(); return pSurface==desc_cache; }
 	IC void desc_enshure() { wait_for_loading(); if (!desc_valid()) desc_update(); }
 	void desc_update();
@@ -86,8 +107,10 @@ private:
 public: //	Public class members (must be encapsulated furthur)
 	struct
 	{
-		u32 bLoaded : 1;
-		u32 bLoading : 1;
+#ifndef RAYLINK_DX12
+        u32 bLoaded : 1;
+        u32 bLoading : 1;
+#endif
 		u32 bUser : 1;
 		u32 seqCycles : 1;
 		u32 MemoryUsage : 27;
@@ -116,6 +139,9 @@ public: //	Public class members (must be encapsulated furthur)
 	};
 
 private:
+#ifdef RAYLINK_DX12
+	std::unique_ptr<dx12::scene::StagedImage> staged;
+#endif
 	ID3DBaseTexture* pSurface;
 	// Sequence data
 	xr_vector<ID3DBaseTexture*> seqDATA;
@@ -133,12 +159,21 @@ private:
 #endif	//	USE_DX10
 };
 
+#ifdef RAYLINK_DX12
+// Registry lookup and the final release share a lock. Declare this before _set is instantiated.
+template<> void resptr_base<CTexture>::_dec();
+#endif
+
 struct resptrcode_texture : public resptr_base<CTexture>
 {
 	void create(LPCSTR _name);
 	void destroy() { _set(NULL); }
-	shared_str bump_get() { while (_get() && _get()->flags.bLoading) { SwitchToThread(); }return _get()->m_bumpmap; }
-	bool bump_exist() { while (_get() && _get()->flags.bLoading) { SwitchToThread(); }return 0!=bump_get().size(); }
+#ifdef RAYLINK_DX12
+    shared_str bump_get() { return _get()->BumpName(); }
+#else
+	shared_str bump_get() { _get()->wait_for_loading(); return _get()->m_bumpmap; }
+#endif
+	bool bump_exist() { return 0!=bump_get().size(); }
 };
 
 typedef resptr_core<CTexture, resptrcode_texture>

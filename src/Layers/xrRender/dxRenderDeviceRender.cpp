@@ -47,6 +47,9 @@ void dxRenderDeviceRender::OnDeviceDestroy(BOOL bKeepTextures)
 	m_WireShader.destroy();
 	m_SelectionShader.destroy();
 
+#ifdef RAYLINK_DX12
+    Resources->DrainTextureLoads();
+#endif
 	Resources->OnDeviceDestroy(bKeepTextures);
 	RCache.OnDeviceDestroy();
 }
@@ -58,6 +61,9 @@ void dxRenderDeviceRender::ValidateHW()
 
 void dxRenderDeviceRender::DestroyHW()
 {
+#ifdef RAYLINK_DX12
+    if (Resources) Resources->DrainTextureLoads();
+#endif
 	xr_delete(Resources);
 	HW.DestroyDevice();
 }
@@ -287,7 +293,11 @@ void dxRenderDeviceRender::ResourcesDeferredUnload()
 
 void dxRenderDeviceRender::ResourcesPrefetchCreateTexture(LPCSTR name)
 {
+#ifdef RAYLINK_DX12
+    Resources->PrefetchTexture(name);
+#else
 	Resources->_CreateTexture(name);
+#endif
 }
 
 xrCriticalSection resources_lock;
@@ -438,7 +448,10 @@ void dxRenderDeviceRender::End()
 
 	if (!Device.m_SecondViewport.IsSVPFrame() && !Device.m_SecondViewport.isCamReady) {
 #ifdef RAYLINK_DX12
-		dx12::Require(dx12::Present(HW.m_pSwapChain, present_interval, present_flags), "Present");
+		if (FAILED(HW.pContext->Status()))
+			dx12::Require(HW.pContext->Status(), HW.pContext->FailedOperation());
+		const HRESULT presented = dx12::Present(HW.m_pSwapChain, present_interval, present_flags);
+		dx12::Require(presented, "Present");
 #else
 		HW.m_pSwapChain->Present(present_interval, present_flags);
 #endif

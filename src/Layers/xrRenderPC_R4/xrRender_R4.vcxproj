@@ -825,13 +825,23 @@
     <ClCompile>
       <PreprocessorDefinitions>RAYLINK_DX12;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
+    <Link>
+      <AdditionalDependencies>d3d12.lib;windowscodecs.lib;ole32.lib;dxguid.lib;D3DCompiler.lib;dxgi.lib;nvapi.lib;dxerr.lib</AdditionalDependencies>
+    </Link>
   </ItemDefinitionGroup>
   <ItemGroup Condition="'$(RayLinkDX12)'=='true' and '$(Configuration)|$(Platform)'=='Release-AVX|x64'">
     <ClCompile Include="..\xrRenderDX12\Device.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <ExceptionHandling>Sync</ExceptionHandling>
       <ObjectFileName>$(IntDir)RayLinkDevice12.obj</ObjectFileName>
     </ClCompile>
     <ClInclude Include="..\xrRenderDX12\Device.h" />
+    <ClCompile Include="..\xrRenderDX12\Native\Bindings.cpp;..\xrRenderDX12\Native\Display.cpp;..\xrRenderDX12\Native\Draw.cpp;..\xrRenderDX12\Native\Frames.cpp;..\xrRenderDX12\Native\Overlay.cpp;..\xrRenderDX12\Native\OverlayScene.cpp;..\xrRenderDX12\Native\Pipelines.cpp;..\xrRenderDX12\Native\Texture.cpp;..\xrRenderDX12\Native\Dds.cpp;..\xrRenderDX12\Native\Layout.cpp;..\xrRenderDX12\Scene\Constants.cpp;..\xrRenderDX12\Scene\Context.cpp;..\xrRenderDX12\Scene\Encode.cpp;..\xrRenderDX12\Scene\Images.cpp;..\xrRenderDX12\Scene\Material.cpp;..\xrRenderDX12\Scene\MaterialBindings.cpp;..\xrRenderDX12\Scene\Programs.cpp;..\xrRenderDX12\Scene\Queries.cpp;..\xrRenderDX12\Scene\Recorder.cpp;..\xrRenderDX12\Scene\Resources.cpp;..\xrRenderDX12\Scene\Transfers.cpp;..\xrRenderDX12\Scene\Views.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <ForcedIncludeFiles></ForcedIncludeFiles>
+      <ExceptionHandling>Sync</ExceptionHandling>
+      <ObjectFileName>$(IntDir)RayLinkNative%(Filename).obj</ObjectFileName>
+    </ClCompile>
   </ItemGroup>
   <Import Project="..\RayLinkFsr\RayLinkFsr.props" Condition="'$(RayLinkDX12)'=='true' and '$(Configuration)|$(Platform)'=='Release-AVX|x64'" />
   <PropertyGroup Condition="'$(RayLinkDX12)'=='true' and '$(RayLinkNvidia)'=='true' and '$(Configuration)|$(Platform)'=='Release-AVX|x64'">

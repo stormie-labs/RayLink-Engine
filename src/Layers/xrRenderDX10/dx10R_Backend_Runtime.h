@@ -100,7 +100,7 @@ ICF void CBackend::set_GS(ID3DGeometryShader* _gs, LPCSTR _n)
 }
 
 #	ifdef USE_DX11
-ICF void CBackend::set_HS(ID3D11HullShader* _hs, LPCSTR _n)
+ICF void CBackend::set_HS(r4gpu::HullShader* _hs, LPCSTR _n)
 {
 	if (hs!=_hs)
 	{
@@ -116,7 +116,7 @@ ICF void CBackend::set_HS(ID3D11HullShader* _hs, LPCSTR _n)
 	}
 }
 
-ICF void CBackend::set_DS(ID3D11DomainShader* _ds, LPCSTR _n)
+ICF void CBackend::set_DS(r4gpu::DomainShader* _ds, LPCSTR _n)
 {
 	if (ds!=_ds)
 	{
@@ -132,7 +132,7 @@ ICF void CBackend::set_DS(ID3D11DomainShader* _ds, LPCSTR _n)
 	}
 }
 
-ICF void CBackend::set_CS(ID3D11ComputeShader* _cs, LPCSTR _n)
+ICF void CBackend::set_CS(r4gpu::ComputeShader* _cs, LPCSTR _n)
 {
 	if (cs!=_cs)
 	{
@@ -280,7 +280,11 @@ IC void CBackend::Compute(UINT ThreadGroupCountX, UINT ThreadGroupCountY, UINT T
 }
 #endif
 
-IC void CBackend::Render(D3DPRIMITIVETYPE T, u32 baseV, u32 startV, u32 countV, u32 startI, u32 PC)
+IC void CBackend::Render(D3DPRIMITIVETYPE T, u32 baseV, u32 startV, u32 countV, u32 startI, u32 PC
+#ifdef RAYLINK_DX12
+	, u32 instances
+#endif
+)
 {
 	PROF_EVENT("RCache.Render_ibvb");
 	//VERIFY(vs);
@@ -300,8 +304,11 @@ IC void CBackend::Render(D3DPRIMITIVETYPE T, u32 baseV, u32 startV, u32 countV, 
 #endif
 
 	stat.calls++;
-	stat.verts += countV;
-	stat.polys += PC;
+#ifndef RAYLINK_DX12
+	constexpr u32 instances = 1;
+#endif
+	stat.verts += countV * instances;
+	stat.polys += PC * instances;
 
 	ApplyPrimitieTopology(Topology);
 
@@ -324,7 +331,11 @@ IC void CBackend::Render(D3DPRIMITIVETYPE T, u32 baseV, u32 startV, u32 countV, 
 	constants.flush();
 	//	Msg("DrawIndexed: Start");
 	//	Msg("iIndexCount=%d, startI=%d, baseV=%d", iIndexCount, startI, baseV);
+#ifdef RAYLINK_DX12
+	HW.pContext->DrawIndexed(iIndexCount, startI, baseV, instances);
+#else
 	HW.pContext->DrawIndexed(iIndexCount, startI, baseV);
+#endif
 	//	Msg("DrawIndexed: End\n");
 
 	PGO(Msg("PGO:DIP:%dv/%df",countV,PC));
@@ -545,6 +556,32 @@ IC void CBackend::set_Constants(R_constant_table* C)
 
 	//	Setup constant tables
 	{
+#ifdef RAYLINK_DX12
+        dx12::StageConstants<dx10ConstantBuffer, MaxCBuffers> vertex, pixel, geometry, hull, domain, compute;
+        for (const auto& entry : C->m_CBTable)
+        {
+            const unsigned slot = entry.first & CB_BufferIndexMask;
+            VERIFY(slot < MaxCBuffers);
+            auto* buffer = entry.second._get();
+            switch (entry.first & CB_BufferTypeMask)
+            {
+            case CB_BufferVertexShader: vertex.Set(slot, buffer); break;
+            case CB_BufferPixelShader: pixel.Set(slot, buffer); break;
+            case CB_BufferGeometryShader: geometry.Set(slot, buffer); break;
+            case CB_BufferHullShader: hull.Set(slot, buffer); break;
+            case CB_BufferDomainShader: domain.Set(slot, buffer); break;
+            case CB_BufferComputeShader: compute.Set(slot, buffer); break;
+            default: VERIFY(false); break;
+            }
+        }
+        using Context = r4gpu::DeviceContext1;
+        pixel.Apply(m_aPixelConstants, constantMasks.pixel, HW.pContext, &Context::PSSetConstantBuffers);
+        vertex.Apply(m_aVertexConstants, constantMasks.vertex, HW.pContext, &Context::VSSetConstantBuffers);
+        geometry.Apply(m_aGeometryConstants, constantMasks.geometry, HW.pContext, &Context::GSSetConstantBuffers);
+        hull.Apply(m_aHullConstants, constantMasks.hull, HW.pContext, &Context::HSSetConstantBuffers);
+        domain.Apply(m_aDomainConstants, constantMasks.domain, HW.pContext, &Context::DSSetConstantBuffers);
+        compute.Apply(m_aComputeConstants, constantMasks.compute, HW.pContext, &Context::CSSetConstantBuffers);
+#else
 		static ref_cbuffer aPixelConstants[MaxCBuffers];
 		static ref_cbuffer aVertexConstants[MaxCBuffers];
 		static ref_cbuffer aGeometryConstants[MaxCBuffers];
@@ -740,6 +777,7 @@ IC void CBackend::set_Constants(R_constant_table* C)
 		}
 		HW.pDevice->GSSetConstantBuffers(0, MaxCBuffers, tempBuffer);
 		*/
+#endif
 	}
 
 	// process constant-loaders

@@ -8,6 +8,7 @@ typedef ID3D10Blob ID3DBlob;
 typedef D3D10_SHADER_MACRO D3D_SHADER_MACRO;
 
 #if defined(USE_DX11)
+#include "RenderTypes.h"
 
 typedef D3D11_BLEND D3D_BLEND;
 typedef D3D11_BLEND_OP D3D_BLEND_OP;
@@ -40,28 +41,28 @@ typedef D3D11_PRIMITIVE_TOPOLOGY D3D_PRIMITIVE_TOPOLOGY;
 typedef D3D11_VIEWPORT D3D_VIEWPORT;
 typedef D3D11_USAGE D3D_USAGE;
 
-typedef ID3D11RasterizerState ID3DRasterizerState;
-typedef ID3D11DepthStencilState ID3DDepthStencilState;
-typedef ID3D11BlendState ID3DBlendState;
-typedef ID3D11SamplerState ID3DSamplerState;
-typedef ID3D11Buffer ID3DBuffer;
-typedef ID3D11Buffer ID3DVertexBuffer;
-typedef ID3D11Buffer ID3DIndexBuffer;
-typedef ID3D11InputLayout ID3DInputLayout;
-typedef ID3D11VertexShader ID3DVertexShader;
-typedef ID3D11GeometryShader ID3DGeometryShader;
-typedef ID3D11PixelShader ID3DPixelShader;
-typedef ID3D11Texture1D ID3DTexture1D;
-typedef ID3D11Texture2D ID3DTexture2D;
-typedef ID3D11Texture3D ID3DTexture3D;
-typedef ID3D11Resource ID3DBaseTexture;
-typedef ID3D11Resource ID3DResource;
-typedef ID3D11RenderTargetView ID3DRenderTargetView;
-typedef ID3D11DepthStencilView ID3DDepthStencilView;
-typedef ID3D11ShaderResourceView ID3DShaderResourceView;
-typedef ID3D11Query ID3DQuery;
-typedef ID3D11Device ID3DDevice;
-typedef ID3D11DeviceContext ID3DDeviceContext;
+typedef r4gpu::RasterizerState ID3DRasterizerState;
+typedef r4gpu::DepthStencilState ID3DDepthStencilState;
+typedef r4gpu::BlendState ID3DBlendState;
+typedef r4gpu::SamplerState ID3DSamplerState;
+typedef r4gpu::Buffer ID3DBuffer;
+typedef r4gpu::Buffer ID3DVertexBuffer;
+typedef r4gpu::Buffer ID3DIndexBuffer;
+typedef r4gpu::InputLayout ID3DInputLayout;
+typedef r4gpu::VertexShader ID3DVertexShader;
+typedef r4gpu::GeometryShader ID3DGeometryShader;
+typedef r4gpu::PixelShader ID3DPixelShader;
+typedef r4gpu::Texture1D ID3DTexture1D;
+typedef r4gpu::Texture2D ID3DTexture2D;
+typedef r4gpu::Texture3D ID3DTexture3D;
+typedef r4gpu::Resource ID3DBaseTexture;
+typedef r4gpu::Resource ID3DResource;
+typedef r4gpu::RenderTargetView ID3DRenderTargetView;
+typedef r4gpu::DepthStencilView ID3DDepthStencilView;
+typedef r4gpu::ShaderResourceView ID3DShaderResourceView;
+typedef r4gpu::Query ID3DQuery;
+typedef r4gpu::Device ID3DDevice;
+typedef r4gpu::DeviceContext ID3DDeviceContext;
 
 #define D3D_COMMONSHADER_SAMPLER_SLOT_COUNT		D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT
 

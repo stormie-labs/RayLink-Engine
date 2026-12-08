@@ -1,5 +1,8 @@
 #include "stdafx.h"
 #include "../RayLinkFsr/Scene.h"
+#ifdef RAYLINK_DX12
+#include "../xrRenderDX12/Device.h"
+#endif
 #include "../../xrEngine/igame_persistent.h"
 #include "../../xrEngine/environment.h"
 
@@ -14,7 +17,7 @@ void CRenderTarget::DoAsyncScreenshot()
 	if (RImplementation.m_bMakeAsyncSS)
 	{
 #ifdef RAYLINK_DX12
-		ID3D11Resource* color = nullptr;
+		r4gpu::Resource* color = nullptr;
 		HW.pBaseRT->GetResource(&color);
 		HW.pContext->CopyResource(t_ss_async, color);
 		color->Release();
@@ -49,6 +52,10 @@ void CRenderTarget::phase_combine()
 {
 	PIX_EVENT_C(phase_combine, dx10_marker_combine);
     PROF_EVENT("phase_combine");
+#ifdef RAYLINK_DX12
+    using dx12::native::Pass;
+    dx12::MarkPass(Pass::Lighting, true);
+#endif
 	
 	bool ssfx_PrevPos_Requiered = false;
 
@@ -124,13 +131,25 @@ void CRenderTarget::phase_combine()
 			if (RImplementation.o.ssfx_ao && ps_ssfx_ao.y > 0)
 			{
 				ssfx_PrevPos_Requiered = true;
+#ifdef RAYLINK_DX12
+				dx12::MarkPass(Pass::Ambient, true);
+#endif
 				phase_ssfx_ao(); // [SSFX] - New AO Phase
+#ifdef RAYLINK_DX12
+				dx12::MarkPass(Pass::Ambient, false);
+#endif
 			}
 
 			if (RImplementation.o.ssfx_il && ps_ssfx_il.y > 0)
 			{
 				ssfx_PrevPos_Requiered = true;
+#ifdef RAYLINK_DX12
+				dx12::MarkPass(Pass::Indirect, true);
+#endif
 				phase_ssfx_il(); // [SSFX] - New IL Phase
+#ifdef RAYLINK_DX12
+				dx12::MarkPass(Pass::Indirect, false);
+#endif
 			}
 		}
 	}
@@ -336,11 +355,15 @@ void CRenderTarget::phase_combine()
 		}
 	}
 
+#ifdef RAYLINK_DX12
+    dx12::MarkPass(Pass::Lighting, false);
+    dx12::MarkPass(Pass::Reflections, true);
+#endif
 	//Copy previous rt
 	if (!RImplementation.o.dx10_msaa)
-		HW.pContext->CopyResource(rt_Generic_temp->pTexture->surface_get(), rt_Generic_0->pTexture->surface_get());
+		HW.pContext->CopyResource(rt_Generic_temp->pTexture->surface_borrow(), rt_Generic_0->pTexture->surface_borrow());
 	else
-		HW.pContext->CopyResource(rt_Generic_temp->pTexture->surface_get(), rt_Generic_0_r->pTexture->surface_get());
+		HW.pContext->CopyResource(rt_Generic_temp->pTexture->surface_borrow(), rt_Generic_0_r->pTexture->surface_borrow());
 
 	if (RImplementation.o.ssfx_ssr && !Device.m_SecondViewport.IsSVPFrame())
 	{
@@ -352,14 +375,14 @@ void CRenderTarget::phase_combine()
 	// [SSFX] - Water SSR rendering
 	if (RImplementation.o.ssfx_water && !Device.m_SecondViewport.IsSVPFrame())
 	{
+#ifdef RAYLINK_DX12
+		dx12::MarkPass(Pass::Water, true);
+#endif
 		FLOAT ColorRGBA[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
 		HW.pContext->ClearRenderTargetView(rt_ssfx_temp->pRT, ColorRGBA);
 		HW.pContext->ClearRenderTargetView(rt_ssfx_temp2->pRT, ColorRGBA);
 
-		if (!RImplementation.o.dx10_msaa)
-			u_setrt(rt_ssfx_temp, 0, 0, 0);
-		else
-			u_setrt(rt_ssfx_temp, 0, 0, 0);
+		u_setrt(rt_ssfx_temp, 0, 0, 0);
 
 		float w = float(RayLinkFsr::SceneWidth());
 		float h = float(RayLinkFsr::SceneHeight());
@@ -374,14 +397,23 @@ void CRenderTarget::phase_combine()
 		// Restore Viewport
 		set_viewport_size(HW.pContext, w, h);
 
-		// Save Frame
-		HW.pContext->CopyResource(rt_ssfx_water->pTexture->surface_get(), rt_ssfx_temp->pTexture->surface_get());
+		// An empty water list leaves the cleared source untouched. Reset history
+		// to the same color so reflections cannot survive a gap in visibility.
+#ifdef RAYLINK_DX12
+		if (RImplementation.GMBase.RGraph.mapWater.empty())
+			HW.pContext->ClearRenderTargetView(rt_ssfx_water->pRT, ColorRGBA);
+		else
+#endif
+			HW.pContext->CopyResource(rt_ssfx_water->pTexture->surface_borrow(), rt_ssfx_temp->pTexture->surface_borrow());
 
 		// Water SSR Blur
 		phase_ssfx_water_blur();
 
 		// Water waves
 		phase_ssfx_water_waves();
+#ifdef RAYLINK_DX12
+		dx12::MarkPass(Pass::Water, false);
+#endif
 	}
 
 	if (!RImplementation.o.dx10_msaa)
@@ -414,9 +446,9 @@ void CRenderTarget::phase_combine()
 	if (RImplementation.o.ssfx_glass)
 	{
 		if (!RImplementation.o.dx10_msaa)
-			HW.pContext->CopyResource(rt_Generic_temp->pTexture->surface_get(), rt_Generic_0->pTexture->surface_get());
+			HW.pContext->CopyResource(rt_Generic_temp->pTexture->surface_borrow(), rt_Generic_0->pTexture->surface_borrow());
 		else
-			HW.pContext->CopyResource(rt_Generic_temp->pTexture->surface_get(), rt_Generic_0_r->pTexture->surface_get());
+			HW.pContext->CopyResource(rt_Generic_temp->pTexture->surface_borrow(), rt_Generic_0_r->pTexture->surface_borrow());
 	}
 
 	// Forward rendering
@@ -458,12 +490,16 @@ void CRenderTarget::phase_combine()
 	if (RImplementation.o.dx10_msaa)
 	{
 		// we need to resolve rt_Generic_1 into rt_Generic_1_r
-		HW.pContext->ResolveSubresource(rt_Generic_1->pTexture->surface_get(), 0,
-		                                rt_Generic_1_r->pTexture->surface_get(), 0, DXGI_FORMAT_R8G8B8A8_UNORM);
-		HW.pContext->ResolveSubresource(rt_Generic_0->pTexture->surface_get(), 0,
-		                                rt_Generic_0_r->pTexture->surface_get(), 0, DXGI_FORMAT_R8G8B8A8_UNORM);
+		HW.pContext->ResolveSubresource(rt_Generic_1->pTexture->surface_borrow(), 0,
+		                                rt_Generic_1_r->pTexture->surface_borrow(), 0, DXGI_FORMAT_R8G8B8A8_UNORM);
+		HW.pContext->ResolveSubresource(rt_Generic_0->pTexture->surface_borrow(), 0,
+		                                rt_Generic_0_r->pTexture->surface_borrow(), 0, DXGI_FORMAT_R8G8B8A8_UNORM);
 	}
 
+#ifdef RAYLINK_DX12
+    dx12::MarkPass(Pass::Reflections, false);
+    dx12::MarkPass(Pass::Atmosphere, true);
+#endif
 	// for msaa we need a resolved color buffer - Holger
 	phase_bloom(); // HDR RT invalidated here
 
@@ -543,6 +579,10 @@ void CRenderTarget::phase_combine()
 		phase_3DSSReticle(); // Redotix99: for 3D Shader Based Scopes
 	}
 
+#ifdef RAYLINK_DX12
+    dx12::MarkPass(Pass::Atmosphere, false);
+    dx12::MarkPass(Pass::Blur, true);
+#endif
 	//Compute blur textures
 	if (!Device.m_SecondViewport.IsSVPFrame()) // Temp fix for blur buffer and SVP
 	{
@@ -563,6 +603,10 @@ void CRenderTarget::phase_combine()
 		phase_pp_bloom();
 	}
 	
+#ifdef RAYLINK_DX12
+    dx12::MarkPass(Pass::Blur, false);
+    dx12::MarkPass(Pass::Final, true);
+#endif
 	if (ps_r2_ls_flags.test(R2FLAG_DOF))
 	{
 		PIX_EVENT(phase_dof);
@@ -596,6 +640,9 @@ void CRenderTarget::phase_combine()
 		phase_fakescope(); //crookr
 	}
 
+#ifdef RAYLINK_DX12
+    dx12::MarkPass(Pass::Antialias, true);
+#endif
     //SMAA
 	if (!RayLinkFsr::Temporal() && ps_smaa_quality)
 	{
@@ -609,8 +656,11 @@ void CRenderTarget::phase_combine()
 		phase_ssfx_taa();
 	}
 
+#ifdef RAYLINK_DX12
+    dx12::MarkPass(Pass::Antialias, false);
+#endif
 	if (ssfx_PrevPos_Requiered)
-		HW.pContext->CopyResource(rt_ssfx_prevPos->pTexture->surface_get(), rt_Position->pTexture->surface_get());
+		HW.pContext->CopyResource(rt_ssfx_prevPos->pTexture->surface_borrow(), rt_Position->pTexture->surface_borrow());
 
 	// PP enabled ?
 	//	Render to RT texture to be able to copy RT even in windowed mode.
@@ -746,11 +796,11 @@ void CRenderTarget::phase_combine()
 	if (RImplementation.o.dx11_hdr10) {
 		// TODO: we should be able to avoid a copy if both are enabled
 		if (ps_r4_hdr10_bloom_on) {
-			HW.pContext->CopyResource(rt_Generic_0->pTexture->surface_get(), rt_Color->pTexture->surface_get());
+			HW.pContext->CopyResource(rt_Generic_0->pTexture->surface_borrow(), rt_Color->pTexture->surface_borrow());
 			phase_hdr10_bloom(); // samples from rt_Generic_0, writes to rt_Color
 		}
 		if (ps_r4_hdr10_flare_on) {
-			HW.pContext->CopyResource(rt_Generic_0->pTexture->surface_get(), rt_Color->pTexture->surface_get());
+			HW.pContext->CopyResource(rt_Generic_0->pTexture->surface_borrow(), rt_Color->pTexture->surface_borrow());
 			phase_hdr10_lens_flare(); // samples from rt_Generic_0, writes to rt_Color
 		}
 	}
@@ -764,7 +814,13 @@ void CRenderTarget::phase_combine()
 	if (PP_Complex)
 	{
 		PIX_EVENT_C(phase_pp, dx10_marker_post);
+#ifdef RAYLINK_DX12
+		dx12::MarkPass(Pass::Post, true);
+#endif
 		phase_pp();
+#ifdef RAYLINK_DX12
+		dx12::MarkPass(Pass::Post, false);
+#endif
 	}
 
 	//	Re-adapt luminance
@@ -879,6 +935,9 @@ void CRenderTarget::phase_combine()
 	dbg_spheres.clear	();
 	dbg_lines.clear		();
 	dbg_planes.clear	();
+#endif
+#ifdef RAYLINK_DX12
+    dx12::MarkPass(Pass::Final, false);
 #endif
 }
 

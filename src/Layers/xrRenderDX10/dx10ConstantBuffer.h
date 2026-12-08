@@ -1,9 +1,6 @@
 #ifndef	dx10ConstantBuffer_included
 #define	dx10ConstantBuffer_included
 #pragma once
-#ifdef RAYLINK_DX12
-#include "../xrRenderDX12/ConstantBindings.h" // coop: DX12 snapshot type
-#endif
 
 struct R_constant;
 struct R_constant_load;
@@ -18,9 +15,6 @@ public:
 	ID3DBuffer* GetBuffer() { return m_pBuffer; }
 
 	void Flush();
-#ifdef RAYLINK_DX12
-    dx12::ConstantRange Binding() const { return m_range.binding(m_pBuffer); } // coop: use after Flush
-#endif
 
 	//	Set copy data into constant buffer
 	//	Plain buffer member
@@ -33,16 +27,26 @@ public:
 	void seta(R_constant* C, R_constant_load& L, u32 e, const Fvector4& A);
 
 	void* AccessDirect(R_constant_load& L, u32 DataSize);
+#ifdef RAYLINK_DX12
+	u32 MemberSize(u16 offset) const;
+	void SetVectorBanks(const R_constant_load& load, u32 stride, u32 count,
+		const Fvector4* first, const Fvector4* second);
+#endif
 
 private:
 	Fvector4* Access(u16 offset);
+#ifdef RAYLINK_DX12
+	bool Matches(u32 offset, const void* value, u32 bytes) const;
+#endif
 
 private:
 	shared_str m_strBufferName;
 	D3D_CBUFFER_TYPE m_eBufferType;
 
 	//	Buffer data description
+#ifndef RAYLINK_DX12
 	u32 m_uiMembersCRC;
+#endif
 	xr_vector<D3D_SHADER_TYPE_DESC> m_MembersList;
 	xr_vector<shared_str> m_MembersNames;
 
@@ -51,7 +55,8 @@ private:
 	void* m_pBufferData;
 	bool m_bChanged;
 #ifdef RAYLINK_DX12
-    dx12::ConstantRange m_range; // coop: snapshot belongs to this logical buffer
+	bool m_directAccess = false; // coop: a writable pointer can survive Flush
+	xr_vector<std::pair<u32, u32>> m_memberRanges; // reflected offset and size, in member order
 #endif
 
 	static const u32 lineSize = sizeof(Fvector4);

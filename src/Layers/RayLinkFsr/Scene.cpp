@@ -1,6 +1,7 @@
 #include "../xrRenderPC_R4/stdafx.h"
 #include "../xrRenderDX12/Device.h"
 #include "Fsr.h"
+#include "../xrRenderDX12/Scene/Context.h"
 #include "Scene.h"
 #include "GeometrySampler.h"
 #include "Settings.h"
@@ -13,8 +14,8 @@ namespace RayLinkFsr
 namespace
 {
 Targets targets{};
-ID3D11RenderTargetView* displayColor{};
-ID3D11DepthStencilView* displayDepth{};
+dx12::scene::RenderTargetView* displayColor{};
+dx12::scene::DepthStencilView* displayDepth{};
 bool scene{}, temporalScene{};
 float jitterX{}, jitterY{}, sceneBias{};
 
@@ -86,7 +87,7 @@ void Allocate()
         log("MSAA or HDR10 active. Keeping native rendering");
         return;
     }
-    targets = Initialize(HW.pDevice, HW.pContext, dx12::Device(), dx12::Queue(),
+    targets = Initialize(HW.pContext,
         Device.dwWidth, Device.dwHeight, HW.m_ChainDesc.Format, log);
     if (targets.color)
     {
@@ -103,7 +104,7 @@ void FinishAllocation()
 
 void BeginScene(bool temporal)
 {
-    if (!targets.color) return;
+    if (!targets.color || FAILED(PrepareScene())) return;
     selectScene();
     RImplementation.Target->u_setrt(SceneWidth(), SceneHeight(), HW.pBaseRT, nullptr, nullptr, HW.pBaseZB);
     RImplementation.rmNormal();

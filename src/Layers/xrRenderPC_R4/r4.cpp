@@ -17,6 +17,10 @@
 
 #include "../../xrCore/profiler.h"
 #include "../../xrCore/ShaderSourceCRC.h"
+#include "../xrRenderDX12/ShaderLoadTimings.h"
+#ifdef RAYLINK_DX12
+#include "ShaderAdapter.h"
+#endif
 
 #include "D3DX10Core.h"
 
@@ -126,8 +130,19 @@ static class cl_pos_decompress_params : public R_constant_setup
 		float VertTan = -1.0f * tanf(deg2rad(Device.fFOV / 2.0f));
 		float HorzTan = - VertTan / Device.fASPECT;
 
-		RCache.set_c(C, HorzTan, VertTan, (2.0f * HorzTan) / (float)RayLinkFsr::SceneWidth(),
-		             (2.0f * VertTan) / (float)RayLinkFsr::SceneHeight());
+		const float stepX = (2.0f * HorzTan) / (float)RayLinkFsr::SceneWidth();
+		const float stepY = (2.0f * VertTan) / (float)RayLinkFsr::SceneHeight();
+#ifdef RAYLINK_DX12
+		// The G-buffer reconstructs a ray as pixel * step - origin. Undo only
+		// the camera's temporal offset, preserving the pixel step and SSFX path.
+		Fmatrix projection = Device.mProject;
+		if (RayLinkFsr::JitterProjection(projection))
+		{
+			HorzTan += HorzTan * (projection._31 - Device.mProject._31);
+			VertTan -= VertTan * (projection._32 - Device.mProject._32);
+		}
+#endif
+		RCache.set_c(C, HorzTan, VertTan, stepX, stepY);
 	}
 } binder_pos_decompress_params;
 
@@ -996,6 +1011,7 @@ static HRESULT create_shader(
 {
 	result->sh = ShaderTypeTraits<T>::CreateHWShader(buffer, buffer_size);
 
+	RL_SHADER_TIME(reflectionTime, reflect);
 	ID3DShaderReflection* pReflection = 0;
 
 	HRESULT const _hr = D3DReflect(buffer, buffer_size, IID_PPV_ARGS(&pReflection));
@@ -1023,6 +1039,7 @@ static HRESULT create_shader(
 	bool const disasm
 )
 {
+	RL_SHADER_TIME(createTime, create);
 	HRESULT _result = E_FAIL;
 	if (pTarget[0] == 'p')
 	{
@@ -1039,6 +1056,7 @@ static HRESULT create_shader(
 			return E_FAIL;
 		}
 
+		RL_SHADER_TIME(reflectionTime, reflect);
 		ID3DShaderReflection* pReflection = 0;
 
 #ifdef USE_DX11
@@ -1078,6 +1096,7 @@ static HRESULT create_shader(
 			return E_FAIL;
 		}
 
+		RL_SHADER_TIME(reflectionTime, reflect);
 		ID3DShaderReflection* pReflection = 0;
 #ifdef USE_DX11
         _result = D3DReflect(buffer, buffer_size, IID_PPV_ARGS(&pReflection));
@@ -1127,6 +1146,7 @@ static HRESULT create_shader(
 			return E_FAIL;
 		}
 
+		RL_SHADER_TIME(reflectionTime, reflect);
 		ID3DShaderReflection* pReflection = 0;
 
 #ifdef USE_DX11
@@ -1268,6 +1288,7 @@ HRESULT CRender::shader_compile(
 	DWORD Flags,
 	void*& result)
 {
+	RL_SHADER_TIME(variantTime, variants);
 	D3D_SHADER_MACRO defines [128];
 	int def_it = 0;
 	char c_smapsize [32];
@@ -1991,19 +2012,59 @@ HRESULT CRender::shader_compile(
 	strncpy_s(extension, pTarget, 2);
 	xr_strcat(folder, extension);
 
+#ifdef RAYLINK_DX12
+    std::string corrected;
+    const bool pixel = extension[0] == 'p' && extension[1] == 's';
+    const bool vertex = extension[0] == 'v' && extension[1] == 's';
+    if (pixel || vertex)
+    {
+        bool foundRule = false;
+        auto read = [&](const std::string& file) {
+            std::string contents;
+            const auto path = getShaderPath() + file;
+            if (IReader* input = FS.r_open("$game_shaders$", path.c_str()))
+            {
+                foundRule = true;
+                if (input->length())
+                    contents.assign(static_cast<const char*>(input->pointer()), size_t(input->length()));
+                FS.r_close(input);
+            }
+            return contents;
+        };
+        const std::string_view source(reinterpret_cast<const char*>(pSrcData), SrcDataLen);
+        const auto file = vertex ? std::string(std::string_view(name).substr(0, std::string_view(name).find('('))) + ".vs" :
+            dx12::PixelRuleName(name, m_MSAASample);
+        corrected = vertex ? dx12::AdaptVertexShader(file, source, read) : dx12::AdaptPixelShader(source, read(file));
+        if (!corrected.empty())
+        {
+            pSrcData = reinterpret_cast<const DWORD*>(corrected.data());
+            SrcDataLen = UINT(corrected.size());
+            Msg("* [DX12] Applied shader rule '%s%s'", file.c_str(), vertex ? ".dx12" : "");
+        }
+        else if (foundRule)
+            Msg("~ [DX12] Shader rule '%s%s' did not match, keeping original source", file.c_str(), vertex ? ".dx12" : "");
+    }
+    const bool adapted = !corrected.empty();
+#else
+    constexpr bool adapted = false;
+#endif
+
 	FS.update_path(folder_name, "$game_shaders$", folder);
 	xr_strcat(folder_name, "\\");
 
+	// coop: Skip package enumeration when the result cannot be selected.
+	const bool generatedOnly = adapted || psDeviceFlags2.test(rsPrecompiledShaders);
 	m_file_set.clear();
-	FS.file_list(m_file_set, folder_name, FS_ListFiles | FS_RootOnly, "*");
+	if (!generatedOnly)
+		FS.file_list(m_file_set, folder_name, FS_ListFiles | FS_RootOnly, "*");
 
 	string_path temp_file_name, file_name;
 	bool const useGeneratedShaderCache =
-		psDeviceFlags2.test(rsPrecompiledShaders) || !match_shader_id(name, sh_name, m_file_set, temp_file_name);
+		generatedOnly || !match_shader_id(name, sh_name, m_file_set, temp_file_name);
 	if (useGeneratedShaderCache)
 	{
 		string_path file;
-		xr_strcpy(file, "shaders_cache\\r4\\");
+		xr_strcpy(file, adapted ? "shaders_cache\\r4_dx12\\" : "shaders_cache\\r4\\");
 		xr_strcat(file, name);
 		xr_strcat(file, ".");
 		xr_strcat(file, extension);
@@ -2023,6 +2084,7 @@ HRESULT CRender::shader_compile(
 
 	if (FS.exist(file_name))
 	{
+		RL_SHADER_TIME(cacheTime, cache);
 		IReader* file = FS.r_open(file_name);
 		if (useGeneratedShaderCache)
 		{
@@ -2036,6 +2098,7 @@ HRESULT CRender::shader_compile(
 
 					if (real_crc == crc)
 					{
+						RL_SHADER_STOP(cacheTime);
 						_result = create_shader(pTarget, (DWORD*)file->pointer(), file->elapsed(), file_name, result, o.disasm);
 					}
 				}
@@ -2054,6 +2117,7 @@ HRESULT CRender::shader_compile(
 
 			if (real_crc == crc)
 			{
+				RL_SHADER_STOP(cacheTime);
 				_result = create_shader(pTarget, (DWORD*)file->pointer(), file->elapsed(), file_name, result, o.disasm);
 			}
 		}
@@ -2065,6 +2129,7 @@ HRESULT CRender::shader_compile(
 		includer Includer;
 		LPD3DBLOB pShaderBuf = NULL;
 		LPD3DBLOB pErrorBuf = NULL;
+		RL_SHADER_TIME(compileTime, compile);
 		_result =
 			D3DCompile(
 				pSrcData,
@@ -2076,6 +2141,7 @@ HRESULT CRender::shader_compile(
 				&pShaderBuf,
 				&pErrorBuf
 			);
+		RL_SHADER_STOP(compileTime);
 
 		if (SUCCEEDED(_result))
 		{

@@ -8,6 +8,7 @@
 
 #if defined(USE_DX11)
 #include <d3d11_4.h>
+#include "../xrRenderDX10/RenderTypes.h"
 #include <dxgi1_4.h>
 #endif
 
@@ -71,11 +72,11 @@ public:
     IDXGIFactory2*          m_pFactory; //  DXGI factory
 	IDXGIAdapter1*			m_pAdapter;	//	pD3D equivalent
 	IDXGIOutput*			m_pOutput;	//	the output we render to (belongs to m_pAdapter)
-	ID3D11Device1*			pDevice;	//	combine with DX9 pDevice via typedef
-	ID3D11DeviceContext1*   pContext;	//	combine with DX9 pDevice via typedef
+	r4gpu::Device1*			pDevice;	//	combine with DX9 pDevice via typedef
+	r4gpu::DeviceContext1*   pContext;	//	combine with DX9 pDevice via typedef
 	IDXGISwapChain1*        m_pSwapChain;
-	ID3D11RenderTargetView*	pBaseRT;	//	combine with DX9 pBaseRT via typedef
-	ID3D11DepthStencilView*	pBaseZB;
+	r4gpu::RenderTargetView*	pBaseRT;	//	combine with DX9 pBaseRT via typedef
+	r4gpu::DepthStencilView*	pBaseZB;
 	ID3DUserDefinedAnnotation* pAnnotation;
 
 	CHWCaps					Caps;

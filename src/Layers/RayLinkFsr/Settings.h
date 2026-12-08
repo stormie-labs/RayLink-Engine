@@ -14,6 +14,8 @@ inline int nvidiaBuild = 1;
 #else
 inline int nvidiaBuild = 0;
 #endif
+// Last completed temporal GPU interval and most recent CPU wait, in microseconds.
+inline int temporalGpuUs = 0, temporalWaitUs = 0, proxyWaitUs = 0;
 inline int dlssAvailable = 0, dlssFgMax = 0, reflexAvailable = 0;
 
 inline unsigned RequestedGeneration()

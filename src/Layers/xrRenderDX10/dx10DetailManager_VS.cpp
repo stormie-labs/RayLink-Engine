@@ -5,6 +5,10 @@
 #include "../../xrEngine/environment.h"
 
 #include "../xrRenderDX10/dx10BufferUtils.h"
+#ifdef RAYLINK_DX12
+#include "GrassConstants.h"
+#include "../xrRenderDX12/GrassInstances.h"
+#endif
 
 // Vars to store wind prev frame data ( Motion vectors )
 static u32 prev_frame = -1;
@@ -217,6 +221,9 @@ void CDetailManager::hw_Render_dump(const Fvector4& consts, const Fvector4& wave
 				{
 					RCache.set_c(strGrassSetup, ps_ssfx_int_grass_params_1);
 
+#ifdef RAYLINK_DX12
+					dx12::SetGrassBenders(RCache.get_c(strPos), RCache.get_c(strPrevPos), BendersQty, player_pos, GData);
+#else
 					Fvector4* c_grass;
 					{
 						void* GrassData;
@@ -253,8 +260,19 @@ void CDetailManager::hw_Render_dump(const Fvector4& consts, const Fvector4& wave
 							c_prev_grass[Bend + 16].set(GData.prev_dir[Bend]);
 						}
 					}
+#endif
 				}
 
+#ifdef RAYLINK_DX12
+				const dx12::GrassArray matrices(RCache.get_c(strArray), dx12::GrassArray::InstanceRows);
+				const dx12::GrassArray extra(RCache.get_c(strExData));
+				const u32 batchSize = matrices.BatchSize(hw_BatchSize, extra);
+				if (!batchSize)
+					continue;
+				Fvector4* c_storage = nullptr;
+				Fvector4* c_ExData = nullptr;
+#else
+				const u32 batchSize = hw_BatchSize;
 				Fvector4* c_ExData = 0;
 				{
 					void* pExtraData;
@@ -278,9 +296,15 @@ void CDetailManager::hw_Render_dump(const Fvector4& consts, const Fvector4& wave
 					c_storage = (Fvector4*)pVData;
 				}
 				VERIFY(c_storage);
+#endif
 
 				u32 dwBatch = 0;
 
+#ifdef RAYLINK_DX12
+				if (!dx12::GrassVisible(RImplementation.GMBase, RImplementation.pOutdoorSector,
+					RImplementation.phase == CRender::PHASE_SMAP, L))
+					continue;
+#endif
 				xr_vector<SlotItemVec*>::iterator _vI = vis.begin();
 				xr_vector<SlotItemVec*>::iterator _vE = vis.end();
 				for (; _vI != _vE; _vI++)
@@ -292,14 +316,18 @@ void CDetailManager::hw_Render_dump(const Fvector4& consts, const Fvector4& wave
 					{
 						SlotItem& Instance = **_iI;
 
+#ifndef RAYLINK_DX12
 						if (!RImplementation.GMBase.is_sector_visible(RImplementation.pOutdoorSector))
 							continue;
 
+#endif
 						if (RImplementation.phase == CRender::PHASE_SMAP && L)
 						{
+#ifndef RAYLINK_DX12
 							if (!L->GMLight.is_sector_visible(RImplementation.pOutdoorSector))
 								continue;
 
+#endif
 							if (L->position.distance_to_sqr(Instance.position) >= _sqr(L->range))
 								continue;
 						}
@@ -320,6 +348,18 @@ void CDetailManager::hw_Render_dump(const Fvector4& consts, const Fvector4& wave
 						if (scale <= 0 || Instance.alpha <= 0)
 							break;
 
+#ifdef RAYLINK_DX12
+						// Mark both buffers dirty for each nonempty batch, even when
+						// the shader stores the optional normals in a separate buffer.
+						if (!dwBatch)
+						{
+							c_storage = matrices.Map(batchSize * 4);
+							c_ExData = extra.Map(batchSize);
+							if (!c_storage)
+								break;
+						}
+						dx12::PackGrass(Instance, scale, c_storage + base, c_ExData ? c_ExData + dwBatch : nullptr);
+#else
 						// Build matrix ( 3x4 matrix, last row - color )
 						Fmatrix& M = Instance.mRotY_calculated;
 						c_storage[base + 0].set(M._11 * scale, M._21 * scale, M._31 * scale, M._41);
@@ -339,8 +379,9 @@ void CDetailManager::hw_Render_dump(const Fvector4& consts, const Fvector4& wave
 							c_ExData[dwBatch].set(Instance.normal.x, Instance.normal.y, Instance.normal.z, Instance.alpha);
 
 						//RCache.set_ca(&*constArray, base+3, s,				s,				s,				h		);
+#endif
 						dwBatch ++;
-						if (dwBatch == hw_BatchSize)
+						if (dwBatch == batchSize)
 						{
 							// flush
 							Device.Statistic->RenderDUMP_DT_Count += dwBatch;
@@ -354,6 +395,7 @@ void CDetailManager::hw_Render_dump(const Fvector4& consts, const Fvector4& wave
 							// restart
 							dwBatch = 0;
 
+#ifndef RAYLINK_DX12
 							//	Remap constants to memory directly (just in case anything goes wrong)
 							{
 								void* pVData;
@@ -363,6 +405,7 @@ void CDetailManager::hw_Render_dump(const Fvector4& consts, const Fvector4& wave
 								c_storage = (Fvector4*)pVData;
 							}
 							VERIFY(c_storage);
+#endif
 						}
 					}
 				}

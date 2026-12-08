@@ -1,5 +1,6 @@
 #include "stdafx.h"
 #include "EngineThreading.h"
+#include "frame_trace_scope.h"
 #include "../xrGame/script_sound_deferred.h" // coop: mark the parallel collector on its worker
 #include "CustomHUD.h"
 #include "IGame_Persistent.h"
@@ -16,6 +17,7 @@ BOOL mt_SchedulerRT = FALSE;
 
 void XRay::Engine::PreRenderThread()
 {
+    RL_FRAME_SPAN(PreRender);
 	PROF_THREAD("Secondary Task 1");
 
 	if (g_pGamePersistent && g_pGamePersistent->pEnvironment && g_pGamePersistent->pEnvironment->eff_Rain)
@@ -33,6 +35,7 @@ void XRay::Engine::PreRenderThread()
 
 void XRay::Engine::PreRenderPostTransformsThread()
 {
+    RL_FRAME_SPAN(Transforms);
     PROF_THREAD("Secondary Task 1.1");
     {
         PROF_EVENT("seqParallelRender");
@@ -51,6 +54,7 @@ struct SpatialSnapshot
 };
 void XRay::Engine::CalculateBonesThread()
 {
+    RL_FRAME_SPAN(Bones);
 	PROF_THREAD("Secondary Task 3");
 
 	PROF_EVENT("CalculateBones");
@@ -124,6 +128,7 @@ extern BOOL psLua_ParallelGC;
 int psLua_ParallelGC_CallAmount = 25;
 void XRay::Engine::GameThread()
 {
+    RL_FRAME_SPAN(Game);
 	PROF_THREAD("Secondary Task 2")
 		
 	// we has granted permission to execute
@@ -167,6 +172,7 @@ void XRay::Engine::GameThread()
     // Reduces stutters since less work will be done in main GC step or no work at all
     static auto LuaGC = []()
     {
+        RL_FRAME_SPAN(LuaGC);
         PROF_EVENT("seqLuaGC");
         script_sound_deferred::ParallelGCScope gc_scope; // coop: only these GC steps may overlap the sound update
         // Do at least once
@@ -182,7 +188,10 @@ void XRay::Engine::GameThread()
         } while (Device.isRendering && Device.LuaGCCount < psLua_ParallelGC_CallAmount);
     };
     if (psLua_ParallelGC && Device.LuaGC)
+    {
+        RL_FRAME_QUEUE(LuaGC);
         Device.secondary_tasks.run(LuaGC);
+    }
 
 	{
 		PROF_EVENT("seqFrameMT");

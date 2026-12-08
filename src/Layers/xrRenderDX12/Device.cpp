@@ -1,14 +1,15 @@
 #include "Device.h"
-#include "ConstantBindings.h"
-#include <d3d11_1.h>
-#include <d3d12.h>
+#include "FrameTrace.h"
+#include "Scene/Context.h"
+#include "Scene/Recorder.h"
 #include <d3d12sdklayers.h>
-#include <d3d11on12.h>
 #include <dxgi1_6.h>
-#include <wrl/client.h>
-#include <array>
+#include <chrono>
+#include <memory>
+#include <mutex>
 #ifndef RAYLINK_DX12_STANDALONE
 #include "../RayLinkFsr/Fsr.h"
+#include "../RayLinkFsr/Settings.h"
 #ifdef RAYLINK_NVIDIA
 #include "../RayLinkNv/Nvidia.h"
 #endif
@@ -17,218 +18,164 @@
 namespace dx12
 {
 using Microsoft::WRL::ComPtr;
-
+using Clock = std::chrono::steady_clock;
+#define DX_TRY(call) do { const HRESULT result_ = (call); if (FAILED(result_)) return result_; } while (false)
 namespace
 {
-#define DX_TRY(call) do { const HRESULT result = (call); if (FAILED(result)) return result; } while (false)
-
-struct Frame
+// The console can run synchronously on a network or scheduler worker. Exchange
+// only values here, never call the renderer or logger while holding this lock.
+class FrameReports
 {
-    ComPtr<ID3D12CommandAllocator> allocator;
-    UINT64 complete = 0;
-};
-
-struct ConstantPage
-{
-    static constexpr UINT capacity = 8u * 1024u * 1024u;
-    ComPtr<ID3D12Resource> native;
-    ComPtr<ID3D11Buffer> wrapped;
-    unsigned char* cpu = nullptr;
-    UINT used = 0;
-    UINT64 complete = 0;
-
-    HRESULT create(ID3D12Device* device, ID3D11On12Device* bridge)
+    std::mutex mutex;
+    FrameReport latest;
+    FarSunTimings farSun;
+    bool requested{};
+    UINT remaining{};
+    UINT64 afterSubmission{};
+public:
+    // Level load can reset these counters concurrently with Present.
+    void SetFarSun(FarSunTimings value)
     {
-        D3D12_HEAP_PROPERTIES heap{};
-        heap.Type = D3D12_HEAP_TYPE_UPLOAD;
-        D3D12_RESOURCE_DESC desc{};
-        desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        desc.Width = capacity;
-        desc.Height = 1;
-        desc.DepthOrArraySize = 1;
-        desc.MipLevels = 1;
-        desc.SampleDesc.Count = 1;
-        desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        constexpr auto state = D3D12_RESOURCE_STATE_GENERIC_READ;
-        DX_TRY(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state,
-            nullptr, IID_PPV_ARGS(&native)));
-        D3D12_RANGE noReads{};
-        void* address = nullptr;
-        DX_TRY(native->Map(0, &noReads, &address));
-        cpu = static_cast<unsigned char*>(address);
-        D3D11_RESOURCE_FLAGS flags{};
-        flags.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-        return bridge->CreateWrappedResource(native.Get(), &flags, state, state, IID_PPV_ARGS(&wrapped));
+        std::lock_guard<std::mutex> guard(mutex);
+        farSun = value;
+    }
+
+    FrameReport Request()
+    {
+        std::lock_guard<std::mutex> guard(mutex);
+        requested = true;
+        return latest;
+    }
+
+    bool Publish(FrameReport report, UINT64 submitted)
+    {
+        std::lock_guard<std::mutex> guard(mutex);
+        if (requested)
+        {
+            if (!remaining) afterSubmission = submitted;
+            remaining = 600;
+            requested = false;
+        }
+        else if (remaining) --remaining;
+        if (!remaining || report.passes.submission <= afterSubmission) report.passes = {};
+        report.farSun = farSun;
+        latest = report;
+        return remaining != 0;
+    }
+
+    void Reset()
+    {
+        std::lock_guard<std::mutex> guard(mutex);
+        latest = {};
+        farSun = {};
+        requested = false;
+        remaining = 0;
+        afterSubmission = 0;
     }
 };
-
-// Monotonic across device recreation. Zero denotes the ordinary D3D11 path.
-UINT64 generation = 1;
+FrameReports reports;
 
 struct Graphics
 {
-    ComPtr<ID3D12Device> device;
-    ComPtr<ID3D12CommandQueue> queue;
-    ComPtr<ID3D12Fence> fence;
-    UINT64 serial = 0;
-    std::array<ConstantPage, 3> constants{};
-    bool offsets = false;
-    ComPtr<ID3D11On12Device> bridge;
-    ComPtr<ID3D11DeviceContext> context;
-    ComPtr<ID3D12Resource> color;
-    ComPtr<ID3D11Texture2D> wrapped;
-    ComPtr<ID3D12GraphicsCommandList> list;
-    std::array<Frame, DXGI_MAX_SWAP_CHAIN_BUFFERS> frames{};
-    bool acquired = false;
-} gpu;
+    scene::Recorder recorder;
+    ComPtr<scene::Context> context;
+    ComPtr<scene::Image> color;
+    OutputTimings timings;
+    unsigned treeInstances{}, treeDraws{};
+    unsigned canopyInstances{}, canopyDraws{};
+    bool samplePasses{};
+};
+std::unique_ptr<Graphics> gpu;
 
-HRESULT Wait(UINT64 value)
+double ElapsedUs(Clock::time_point start)
 {
-    const UINT64 done = gpu.fence->GetCompletedValue();
-    if (done == UINT64_MAX) return gpu.device->GetDeviceRemovedReason();
-    if (done < value)
-    {
-        // A null event makes this a synchronous wait without a per-frame OS handle.
-        DX_TRY(gpu.fence->SetEventOnCompletion(value, nullptr));
-        return gpu.device->GetDeviceRemovedReason();
-    }
-    return S_OK;
+    return std::chrono::duration<double, std::micro>(Clock::now() - start).count();
 }
 
-void ReleaseColor()
+HRESULT open(IUnknown* adapter, UINT flags, scene::Context** device, scene::Context** context,
+    D3D_FEATURE_LEVEL* level)
+try
 {
-    if (gpu.acquired)
-    {
-        ID3D11Resource* input = gpu.wrapped.Get();
-        gpu.bridge->ReleaseWrappedResources(&input, 1);
-        gpu.acquired = false;
-    }
-}
-
-D3D12_RESOURCE_BARRIER Transition(ID3D12Resource* image, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to)
-{
-    D3D12_RESOURCE_BARRIER barrier{};
-    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    barrier.Transition = {image, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, from, to};
-    return barrier;
-}
-}
-
-ID3D12Device* Device() { return gpu.device.Get(); }
-ID3D12CommandQueue* Queue() { return gpu.queue.Get(); }
-
-UINT64 ConstantGeneration() { return gpu.offsets ? generation : 0; }
-
-HRESULT UploadConstant(ConstantRange& range, const void* shadow, UINT bytes)
-{
-    auto& page = gpu.constants[generation % gpu.constants.size()];
-    if (!page.used)
-    {
-        if (!page.wrapped)
-        {
-            const HRESULT status = page.create(Device(), gpu.bridge.Get());
-            if (FAILED(status))
-            {
-                page = ConstantPage{};
-                DX_TRY(Device()->GetDeviceRemovedReason());
-                gpu.offsets = false;
-                OutputDebugStringA("DX12 constant page unavailable. Using dynamic buffers.\n");
-                return S_FALSE;
-            }
-        }
-        else
-        {
-            // Submit's allocator wait happens too late to protect these CPU writes.
-            DX_TRY(Wait(page.complete));
-            ID3D11Resource* resource = page.wrapped.Get();
-            gpu.bridge->AcquireWrappedResources(&resource, 1);
-        }
-    }
-    if (!range.append(generation, page.cpu, page.capacity, page.used, shadow, bytes))
-        return S_FALSE;
-    range.buffer = page.wrapped.Get();
-    return S_OK;
-}
-
-// Preserve unrelated bindings, including direct effect buffers. The renderer
-// restores its own ranges on every draw even when the logical table is unchanged.
-template<class Get, class Set>
-static void UnbindPage(ID3D11Buffer* page, Get get, Set set)
-{
-    ID3D11Buffer* slots[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT]{};
-    auto* context = gpu.context.Get();
-    (context->*get)(0, ARRAYSIZE(slots), slots);
-    ID3D11Buffer* empty = nullptr;
-    for (UINT i = 0; i < ARRAYSIZE(slots); ++i)
-    {
-        if (slots[i] == page) (context->*set)(i, 1, &empty);
-        if (slots[i]) slots[i]->Release();
-    }
-}
-
-static void ReleaseConstants()
-{
-    auto& page = gpu.constants[generation % gpu.constants.size()];
-    if (!page.used) return;
-    UnbindPage(page.wrapped.Get(), &ID3D11DeviceContext::VSGetConstantBuffers, &ID3D11DeviceContext::VSSetConstantBuffers);
-    UnbindPage(page.wrapped.Get(), &ID3D11DeviceContext::PSGetConstantBuffers, &ID3D11DeviceContext::PSSetConstantBuffers);
-    UnbindPage(page.wrapped.Get(), &ID3D11DeviceContext::GSGetConstantBuffers, &ID3D11DeviceContext::GSSetConstantBuffers);
-    UnbindPage(page.wrapped.Get(), &ID3D11DeviceContext::HSGetConstantBuffers, &ID3D11DeviceContext::HSSetConstantBuffers);
-    UnbindPage(page.wrapped.Get(), &ID3D11DeviceContext::DSGetConstantBuffers, &ID3D11DeviceContext::DSSetConstantBuffers);
-    UnbindPage(page.wrapped.Get(), &ID3D11DeviceContext::CSGetConstantBuffers, &ID3D11DeviceContext::CSSetConstantBuffers);
-    ID3D11Resource* resource = page.wrapped.Get();
-    gpu.bridge->ReleaseWrappedResources(&resource, 1);
-}
-
-static void RetireConstants(UINT64 complete)
-{
-    auto& page = gpu.constants[generation % gpu.constants.size()];
-    if (page.used)
-    {
-        page.complete = complete;
-        page.used = 0;
-    }
-    ++generation;
-}
-
-static HRESULT Open(Graphics& target, IDXGIAdapter1* adapter, UINT flags, ID3D11Device** device,
-    ID3D11DeviceContext** context, D3D_FEATURE_LEVEL* level)
-{
+    if (gpu || !device || !context || !level) return E_INVALIDARG;
+    *device = nullptr;
+    *context = nullptr;
     if (flags & D3D11_CREATE_DEVICE_DEBUG)
     {
         ComPtr<ID3D12Debug> debug;
         DX_TRY(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)));
         debug->EnableDebugLayer();
     }
-    Graphics next;
-    constexpr D3D_FEATURE_LEVEL required = D3D_FEATURE_LEVEL_11_0;
-    DX_TRY(D3D12CreateDevice(adapter, required, IID_PPV_ARGS(&next.device)));
+    ComPtr<ID3D12Device> native;
+    DX_TRY(D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&native)));
+    ComPtr<ID3D12CommandQueue> queue;
     D3D12_COMMAND_QUEUE_DESC desc{};
-    desc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
-    DX_TRY(next.device->CreateCommandQueue(&desc, IID_PPV_ARGS(&next.queue)));
-    DX_TRY(next.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&next.fence)));
-    IUnknown* queues[] = {next.queue.Get()};
-    ComPtr<ID3D11Device> scene;
-    DX_TRY(D3D11On12CreateDevice(next.device.Get(), flags, &required, 1, queues, 1, 0,
-        &scene, &next.context, level));
-    DX_TRY(scene.As(&next.bridge));
-    ComPtr<ID3D11Device1> device1;
-    ComPtr<ID3D11DeviceContext1> context1;
-    DX_TRY(scene.As(&device1));
-    DX_TRY(next.context.As(&context1));
-    D3D11_FEATURE_DATA_D3D11_OPTIONS options{};
-    next.offsets = SUCCEEDED(scene->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS,
-        &options, sizeof(options))) && options.ConstantBufferOffsetting;
-    target = std::move(next);
-    *device = scene.Detach();
-    return target.context.CopyTo(context);
+    DX_TRY(native->CreateCommandQueue(&desc, IID_PPV_ARGS(&queue)));
+    auto next = std::make_unique<Graphics>();
+    DX_TRY(next->recorder.Initialize(native.Get(), queue.Get()));
+    next->context.Attach(new scene::Context(next->recorder));
+    DX_TRY(next->context->Initialize());
+    *level = D3D_FEATURE_LEVEL_11_0; // The renderer selects SM5 shader permutations from this value.
+    reports.Reset();
+    gpu = std::move(next);
+    DX_TRY(gpu->context.CopyTo(device));
+    return gpu->context.CopyTo(context);
+}
+catch (const std::bad_alloc&) { return E_OUTOFMEMORY; }
 }
 
-HRESULT Create(IDXGIAdapter1* adapter, UINT flags, ID3D11Device** device,
-    ID3D11DeviceContext** context, D3D_FEATURE_LEVEL* level)
+ID3D12Device* Device() { return gpu ? gpu->recorder.Device() : nullptr; }
+ID3D12CommandQueue* Queue() { return gpu ? gpu->recorder.Queue() : nullptr; }
+scene::Context* SceneContext() { return gpu ? gpu->context.Get() : nullptr; }
+scene::Image* SceneColor() { return gpu ? gpu->color.Get() : nullptr; }
+DXGI_FORMAT SceneFormat() { return SceneColor() ? SceneColor()->Native()->GetDesc().Format : DXGI_FORMAT_UNKNOWN; }
+OutputTimings GetOutputTimings() { return gpu ? gpu->timings : OutputTimings{}; }
+
+FrameReport RequestFrameReport() { return reports.Request(); }
+
+void SetFarSunTimings(unsigned frames, unsigned saved, unsigned reused, unsigned failures)
 {
-    if (Device()) return DXGI_ERROR_INVALID_CALL;
-    return Open(gpu, adapter, flags, device, context, level);
+    reports.SetFarSun({frames, saved, reused, failures});
+}
+
+void RecordCanopyDraw(unsigned instances)
+{
+    gpu->canopyInstances += instances;
+    ++gpu->canopyDraws;
+}
+
+void RecordTreeShadowDraw(unsigned instances)
+{
+    gpu->treeInstances += instances;
+    ++gpu->treeDraws;
+}
+
+void MarkPass(native::Pass pass, bool begin)
+{
+    // Never open a list or wait just to place a diagnostic timestamp.
+    auto* row = trace::capture.Current();
+    if (row && UINT(pass) < UINT(native::Pass::Count))
+    {
+        auto& span = row->passes[UINT(pass)];
+        if (begin) span.Start();
+        else span.end = trace::Now();
+    }
+    if (gpu && (gpu->samplePasses || row)) gpu->recorder.Frames().MarkPass(pass, begin);
+}
+
+// public API: hardware startup takes a DXGI adapter. The private initializer also serves software startup.
+HRESULT Create(IDXGIAdapter1* adapter, UINT flags, scene::Context** device, scene::Context** context,
+    D3D_FEATURE_LEVEL* level)
+{
+    return open(adapter, flags, device, context, level);
+}
+
+HRESULT CreateHeadless(scene::Context** device, scene::Context** context, D3D_FEATURE_LEVEL* level)
+{
+    ComPtr<IDXGIFactory4> factory;
+    ComPtr<IDXGIAdapter> adapter;
+    DX_TRY(CreateDXGIFactory1(IID_PPV_ARGS(&factory)));
+    DX_TRY(factory->EnumWarpAdapter(IID_PPV_ARGS(&adapter)));
+    return open(adapter.Get(), 0, device, context, level);
 }
 
 // S_FALSE continues enumeration. Any other visitor result stops it.
@@ -278,23 +225,26 @@ HRESULT SelectOutput(IDXGIFactory2* factory, HMONITOR target, IDXGIAdapter1** ad
 
 bool Probe()
 {
+    return SUCCEEDED(CheckDisplays());
+}
+
+HRESULT CheckDisplays()
+{
     // The launcher has no profile monitor. Every selectable adapter must work.
     ComPtr<IDXGIFactory2> factory;
-    if (FAILED(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory)))) return false;
+    DX_TRY(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory)));
     bool found = false;
     const HRESULT result = VisitDisplays(factory.Get(), [&](IDXGIAdapter1* adapter, IDXGIOutput*,
         HMONITOR, bool first) -> HRESULT
     {
         if (!first) return S_FALSE;
-        Graphics probe;
-        ComPtr<ID3D11Device> scene;
-        ComPtr<ID3D11DeviceContext> context;
-        D3D_FEATURE_LEVEL level{};
-        DX_TRY(Open(probe, adapter, D3D11_CREATE_DEVICE_BGRA_SUPPORT, &scene, &context, &level));
+        ComPtr<ID3D12Device> probe;
+        DX_TRY(D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&probe)));
         found = true;
         return S_FALSE;
     });
-    return SUCCEEDED(result) && found;
+    if (FAILED(result)) return result;
+    return found ? S_OK : DXGI_ERROR_NOT_FOUND;
 }
 
 HRESULT CreateSwapChain(IDXGIFactory2* factory, HWND window, DXGI_SWAP_CHAIN_DESC1& desc,
@@ -312,75 +262,51 @@ HRESULT CreateSwapChain(IDXGIFactory2* factory, HWND window, DXGI_SWAP_CHAIN_DES
     return factory->CreateSwapChainForHwnd(Queue(), window, &desc, &fullscreen, nullptr, chain);
 }
 
-HRESULT CreateColor(IDXGISwapChain1* chain, ID3D11Texture2D** texture)
+HRESULT CreateColor(IDXGISwapChain1* chain, scene::Image** texture)
 {
-    if (gpu.wrapped) return DXGI_ERROR_INVALID_CALL;
+    if (!gpu || !chain || !texture || gpu->color) return E_INVALIDARG;
     DXGI_SWAP_CHAIN_DESC1 swap{};
     DX_TRY(chain->GetDesc1(&swap));
-    D3D12_RESOURCE_DESC image{};
-    image.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-    image.Width = swap.Width;
-    image.Height = swap.Height;
-    image.DepthOrArraySize = image.MipLevels = 1;
-    image.Format = swap.Format;
-    image.SampleDesc.Count = 1;
-    image.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
-    D3D12_HEAP_PROPERTIES heap{};
-    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
-    DX_TRY(Device()->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &image,
-        D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&gpu.color)));
-    D3D11_RESOURCE_FLAGS flags{};
-    flags.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-    DX_TRY(gpu.bridge->CreateWrappedResource(gpu.color.Get(), &flags, D3D12_RESOURCE_STATE_RENDER_TARGET,
-        D3D12_RESOURCE_STATE_COPY_SOURCE, IID_PPV_ARGS(&gpu.wrapped)));
-    // CreateWrappedResource hands the first frame to D3D11 already acquired.
-    gpu.acquired = true;
-    return gpu.wrapped.CopyTo(texture);
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = swap.Width;
+    desc.Height = swap.Height;
+    desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
+    desc.Format = swap.Format;
+    desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    DX_TRY(gpu->context->CreateTexture2D(&desc, nullptr, &gpu->color));
+    return gpu->color.CopyTo(texture);
 }
 
 HRESULT Submit(IDXGISwapChain1* chain)
 {
-    if (!gpu.acquired) return DXGI_ERROR_INVALID_CALL;
+    if (!SceneColor() || !chain) return DXGI_ERROR_INVALID_CALL;
+    DX_TRY(gpu->context->Status());
     ComPtr<IDXGISwapChain3> swap;
     DX_TRY(chain->QueryInterface(IID_PPV_ARGS(&swap)));
-    const UINT index = swap->GetCurrentBackBufferIndex();
-    if (index >= gpu.frames.size()) return E_UNEXPECTED;
-    Frame& frame = gpu.frames[index];
     ComPtr<ID3D12Resource> output;
-    DX_TRY(swap->GetBuffer(index, IID_PPV_ARGS(&output)));
-    DX_TRY(Wait(frame.complete));
-    if (!frame.allocator)
-        DX_TRY(Device()->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&frame.allocator)));
-    DX_TRY(frame.allocator->Reset());
-    if (!gpu.list)
-        DX_TRY(Device()->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, frame.allocator.Get(),
-            nullptr, IID_PPV_ARGS(&gpu.list)));
-    else
-        DX_TRY(gpu.list->Reset(frame.allocator.Get(), nullptr));
+    DX_TRY(swap->GetBuffer(swap->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&output)));
 
-    ReleaseColor();
-    ReleaseConstants();
-    gpu.context->Flush();
-    const auto begin = Transition(output.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST);
-    gpu.list->ResourceBarrier(1, &begin);
-    gpu.list->CopyResource(output.Get(), gpu.color.Get());
-    const D3D12_RESOURCE_BARRIER end[] = {
-        Transition(output.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT),
-        Transition(gpu.color.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET)
-    };
-    gpu.list->ResourceBarrier(2, end);
-    DX_TRY(gpu.list->Close());
-    ID3D12CommandList* commands[] = {gpu.list.Get()};
-    Queue()->ExecuteCommandLists(1, commands);
-    frame.complete = ++gpu.serial;
-    DX_TRY(Queue()->Signal(gpu.fence.Get(), frame.complete));
-
-    RetireConstants(frame.complete);
-
-    // Further scene work is ordered after these barriers on the very same queue.
-    ID3D11Resource* input = gpu.wrapped.Get();
-    gpu.bridge->AcquireWrappedResources(&input, 1);
-    gpu.acquired = true;
+    // The renderer samples the composed color for captures and secondary views. Its
+    // identity survives flips, while the provider may rotate the display image.
+    auto& rec = gpu->recorder;
+    DX_TRY(rec.Begin());
+    auto& frames = rec.Frames();
+    DX_TRY(frames.KeepAlive(output.Get()));
+    DX_TRY(gpu->color->Surface().Transition(frames, D3D12_RESOURCE_STATE_COPY_SOURCE));
+    D3D12_RESOURCE_BARRIER barrier{};
+    barrier.Transition = {output.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+        D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST};
+    rec.List()->ResourceBarrier(1, &barrier);
+    rec.List()->CopyResource(output.Get(), gpu->color->Native());
+    std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+    rec.List()->ResourceBarrier(1, &barrier);
+    gpu->timings.waitUs = frames.LastWaitMs() * 1000.0;
+    gpu->timings.gpuBatchUs = frames.LastGpuMs() * 1000.0;
+    if (auto* row = trace::capture.Current()) frames.FinishPasses(row->ticket, trace::Receive);
+    else if (gpu->samplePasses) frames.FinishPasses();
+    const auto start = Clock::now();
+    DX_TRY(rec.Submit(false));
+    gpu->timings.submitUs = ElapsedUs(start);
     return S_OK;
 }
 
@@ -393,55 +319,73 @@ HRESULT Present(IDXGISwapChain1* chain, UINT interval, UINT flags)
 #ifdef RAYLINK_NVIDIA
     DX_TRY(RayLinkNv::PresentStart());
 #endif
+    const auto start = Clock::now();
     const HRESULT status = chain->Present(interval, flags);
+    gpu->timings.presentUs = ElapsedUs(start);
 #ifdef RAYLINK_NVIDIA
     RayLinkNv::PresentEnd();
 #endif
+    if (SUCCEEDED(status))
+    {
+        auto& frames = gpu->recorder.Frames();
+        FrameReport report;
+        if (auto* row = trace::capture.Current())
+        {
+            row->presentUs = gpu->timings.presentUs;
+            row->submitUs = gpu->timings.submitUs;
+            row->totalWaitUs = frames.TotalWaitMs() * 1000.0;
+        }
+        report.available = true;
+        report.output = gpu->timings;
+        report.treeInstances = gpu->treeInstances;
+        report.treeDraws = gpu->treeDraws;
+        gpu->treeInstances = gpu->treeDraws = 0;
+        report.canopyInstances = gpu->canopyInstances;
+        report.canopyDraws = gpu->canopyDraws;
+        gpu->canopyInstances = gpu->canopyDraws = 0;
+        report.passes = frames.LastPasses();
+#ifndef RAYLINK_DX12_STANDALONE
+        report.temporalGpuUs = RayLinkFsr::temporalGpuUs;
+        report.temporalWaitUs = RayLinkFsr::temporalWaitUs;
+        report.proxyWaitUs = RayLinkFsr::proxyWaitUs;
+#endif
+        gpu->samplePasses = reports.Publish(report, frames.LastSubmission());
+    }
     return status;
 }
 
 HRESULT WaitIdle()
 {
-    if (!Queue()) return S_OK;
-    ReleaseConstants();
-    gpu.context->Flush();
-    DX_TRY(Queue()->Signal(gpu.fence.Get(), ++gpu.serial));
-    RetireConstants(gpu.serial);
-    return Wait(gpu.serial);
+    if (!gpu) return S_OK;
+    DX_TRY(gpu->recorder.Submit(false));
+    return gpu->recorder.Frames().WaitIdle();
 }
 
 HRESULT BeforeResize(bool keepSceneViews)
 {
-    if (!Device()) return S_OK;
-    if (!keepSceneViews)
-    {
-        gpu.context->OMSetRenderTargets(0, nullptr, nullptr);
-        ReleaseColor();
-    }
+    if (!gpu) return S_OK;
+    reports.Reset();
+    gpu->samplePasses = false;
+    if (!keepSceneViews) gpu->context->ClearState();
     DX_TRY(WaitIdle());
 #ifndef RAYLINK_DX12_STANDALONE
     DX_TRY(keepSceneViews ? RayLinkFsr::Suspend() : RayLinkFsr::BeforeResize());
 #endif
-    gpu.list.Reset();
-    gpu.frames = {};
-    if (keepSceneViews) return S_OK;
-    gpu.wrapped.Reset();
-    gpu.context->Flush();
-    gpu.color.Reset();
+    if (!keepSceneViews) gpu->color.Reset();
     return S_OK;
 }
 
 HRESULT Shutdown()
 {
-    if (!Device()) return S_OK;
-    DX_TRY(gpu.wrapped ? BeforeResize() : WaitIdle());
+    if (!gpu) return S_OK;
+    DX_TRY(BeforeResize());
 #ifndef RAYLINK_DX12_STANDALONE
     DX_TRY(RayLinkFsr::Shutdown());
 #ifdef RAYLINK_NVIDIA
     DX_TRY(RayLinkNv::Shutdown());
 #endif
 #endif
-    gpu = Graphics{};
+    gpu.reset();
     return S_OK;
 }
 #undef DX_TRY

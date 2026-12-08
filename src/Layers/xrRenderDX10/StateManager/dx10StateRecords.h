@@ -1,5 +1,5 @@
 // The records of the D3D state caches (samplers, rasterizer, depth-stencil, blend) and what a failed create leaves in them.
-// A create call that fails (ID3D11Device::CreateSamplerState and its kin answer an error code) leaves a null
+// A create call that fails (r4gpu::Device::CreateSamplerState and its kin answer an error code) leaves a null
 // object, and the caches check nothing in release. A record with that null state was kept, and the next shader whose state
 // had the same hash met it first and called GetDesc through the null pointer: an access violation, a read of the address 0,
 // in dx10SamplerStateCache::FindState. So a record holds a live state or does not exist: a failed create keeps no record

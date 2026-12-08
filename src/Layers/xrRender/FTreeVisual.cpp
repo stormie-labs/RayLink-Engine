@@ -9,6 +9,11 @@
 #include "../../build_config_defines.h"
 
 #include "ftreevisual.h"
+#ifdef RAYLINK_DX12
+#include "../xrRenderDX10/GrassConstants.h"
+#include "../xrRenderDX12/TreeShadowBatch.h"
+#include "../xrRenderDX12/Device.h"
+#endif
 
 shared_str m_xform;
 shared_str m_xform_v;
@@ -169,8 +174,15 @@ void FTreeVisual::Render(float LOD)
 	RCache.tree.set_wave(tvs.wave); // wave
 	RCache.tree.set_wind(tvs.wind); // wind
 
+#ifdef RAYLINK_DX12
+	auto& bindings = RCache.tree.bindings;
+	bindings.resolve(RCache, c_prev_wave, c_prev_wind, c_c_BendersSetup, c_c_BendersPos, c_c_PrevBendersPos);
+	RCache.set_c(bindings.prevWave, prev_tvs.wave);
+	RCache.set_c(bindings.prevWind, prev_tvs.wind);
+#else
 	RCache.set_c(c_prev_wave, prev_tvs.wave);
 	RCache.set_c(c_prev_wind, prev_tvs.wind);
+#endif
 
 #if RENDER!=R_R1
 	s *= 1.3333f;
@@ -189,7 +201,11 @@ void FTreeVisual::Render(float LOD)
 	if (ps_ssfx_grass_interactive.y > 0)
 	{
 		// Inter grass Settings
+#ifdef RAYLINK_DX12
+		RCache.set_c(bindings.setup, ps_ssfx_int_grass_params_1);
+#else
 		RCache.set_c(c_c_BendersSetup, ps_ssfx_int_grass_params_1);
+#endif
 
 		// Grass benders data ( Player + Characters )
 		IGame_Persistent::grass_data& GData = g_pGamePersistent->grass_shader_data;
@@ -202,6 +218,9 @@ void FTreeVisual::Render(float LOD)
 			player_pos.set(Device.vCameraPosition.x, Device.vCameraPosition.y, Device.vCameraPosition.z, -1);
 		}
 
+#ifdef RAYLINK_DX12
+		dx12::SetGrassBenders(bindings.current, bindings.previous, BendersQty, player_pos, GData);
+#else
 		Fvector4* c_grass;
 		{
 			void* GrassData;
@@ -240,6 +259,7 @@ void FTreeVisual::Render(float LOD)
 				c_prevgrass[Bend + 16].set(GData.prev_dir[Bend]);
 			}
 		}
+#endif
 	}
 #endif
 }
@@ -300,6 +320,50 @@ void FTreeVisual_ST::Render(float LOD)
 	RCache.Render(D3DPT_TRIANGLELIST, vBase, 0, vCount, iBase, dwPrimitives);
 	RCache.stat.r.s_flora.add(vCount);
 }
+
+#ifdef RAYLINK_DX12
+#include "../xrRenderDX12/CanopyDraw.inl"
+
+R_constant* FTreeVisual_ST::ShadowRows()
+{
+    const auto& tree = RCache.tree;
+    if (RCache.LOD.c_LOD || tree.c_m_xform_v || tree.c_c_scale || tree.c_c_bias || tree.c_c_sun)
+        return nullptr;
+    auto vertexOnly = [](const R_constant* c) {
+        return c && (c->destination & ~RC_dest_vertex_cb_index_mask) == RC_dest_vertex;
+    };
+    if (!vertexOnly(tree.c_m_xform) || tree.c_m_xform->vs.cls != RC_3x4)
+        return nullptr;
+    static shared_str name("rl_tree_rows");
+    auto* rows = RCache.get_c(name);
+    return vertexOnly(rows) && dx12::GrassArray(rows).Count() == 3 * (dx12::TreeShadowLimit - 1) ? rows : nullptr;
+}
+
+void FTreeVisual_ST::RenderSunBatch(FTreeVisual_ST* const* trees, u32 count, R_constant* rows)
+{
+    VERIFY(count && count <= dx12::TreeShadowLimit);
+    auto* first = trees[0];
+    auto* extra = count > 1 ? dx12::GrassArray(rows).Map(3 * (count - 1)) : nullptr;
+    if (!extra)
+    {
+        for (u32 i = 0; i < count; ++i)
+        {
+            trees[i]->Render(0.f);
+            dx12::RecordTreeShadowDraw(1);
+        }
+        return;
+    }
+    for (u32 i = 1; i < count; ++i)
+        dx12::TreeRows(extra + 3 * (i - 1), trees[i]->xform);
+
+    // Instance zero keeps the ordinary transform and all shared wind inputs.
+    first->FTreeVisual::Render(0.f);
+    RCache.set_Geometry(first->rm_geom);
+    RCache.Render(D3DPT_TRIANGLELIST, first->vBase, 0, first->vCount, first->iBase, first->dwPrimitives, count);
+    RCache.stat.r.s_flora.add(first->vCount * count);
+    dx12::RecordTreeShadowDraw(count);
+}
+#endif
 
 void FTreeVisual_ST::Copy(dxRender_Visual* pSrc)
 {

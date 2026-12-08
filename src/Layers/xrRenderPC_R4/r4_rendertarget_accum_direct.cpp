@@ -540,7 +540,7 @@ void CRenderTarget::accum_direct_cascade(u32 sub_phase, Fmatrix& xform, Fmatrix&
 		m_Texgen.identity();
 		RCache.xforms.set_W(m_Texgen);
 		RCache.xforms.set_V(Device.mView);
-		RCache.xforms.set_P(Device.mProject);
+		RCache.set_xform_project(Device.mProject);
 		u_compute_texgen_screen(m_Texgen);
 
 
@@ -1278,7 +1278,7 @@ void CRenderTarget::accum_direct_volumetric(u32 sub_phase, const u32 Offset, con
 		m_Texgen.identity();
 		RCache.xforms.set_W(m_Texgen);
 		RCache.xforms.set_V(Device.mView);
-		RCache.xforms.set_P(Device.mProject);
+		RCache.set_xform_project(Device.mProject);
 		u_compute_texgen_screen(m_Texgen);
 
 		RCache.set_c("m_texgen", m_Texgen);

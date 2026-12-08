@@ -85,13 +85,17 @@ void __cdecl dummy(void)
 	#pragma comment(lib, "xrRender_R4_DX12.lib")
 #endif
 	#pragma comment(lib, "d3d12.lib")
+	#pragma comment(lib, "windowscodecs.lib")
+	#pragma comment(lib, "ole32.lib")
 #else
 	#pragma comment(lib, "xrRender_R4.lib")
 #endif
 	#pragma comment(lib, "dxguid.lib")
-	#pragma comment(lib, "d3dx11.lib")
 	#pragma comment(lib, "D3DCompiler.lib")
+#ifndef RAYLINK_DX12
+	#pragma comment(lib, "d3dx11.lib")
 	#pragma comment(lib, "d3d11.lib")
+#endif
 	#pragma comment(lib, "dxgi.lib")
 	#pragma comment(lib, "d3d10.lib")
 #endif

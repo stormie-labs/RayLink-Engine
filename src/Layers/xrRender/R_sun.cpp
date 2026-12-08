@@ -4,6 +4,11 @@
 #include "FBasicVisual.h"
 
 #include "R_sun_support.h"
+#ifdef RAYLINK_DX12
+#include "../RayLinkFsr/Scene.h"
+#include "../xrRenderDX12/Device.h"
+#include <chrono>
+#endif
 
 constexpr float tweak_COP_initial_offs = 1200.f;
 
@@ -39,10 +44,38 @@ Fvector3 wform(Fmatrix& m, Fvector3 const& v)
 	return r3;
 }
 
+#ifdef RAYLINK_DX12
+static void snap_sun_cascade(Fmatrix& map, const Fmatrix& inverse, Fvector& shift, float resolution,
+	double phaseX = 0, double phaseY = 0)
+{
+	const double half = resolution * 0.5;
+	const auto snap = [half](float offset, float direction, double phase)
+	{
+		// Round towards the incoming rays so the next cascade still covers them.
+		const double texels = offset * half - phase;
+		return float(((direction > 0.f ? std::ceil(texels) : std::floor(texels)) + phase) / half);
+	};
+	Fvector direction = shift;
+	map.transform_dir(direction);
+	const float x = snap(map._41, direction.x, phaseX);
+	const float y = snap(map._42, direction.y, phaseY);
+	Fvector correction = {x - map._41, y - map._42, 0.f};
+	inverse.transform_dir(correction);
+	shift.sub(correction);
+	map._41 = x;
+	map._42 = y;
+}
+#endif
+
 void CRender::init_cacades()
 {
 	u32 cascade_count = 3;
 	m_sun_cascades.resize(cascade_count);
+#ifdef RAYLINK_DX12
+	for (auto& cascade : m_sun_cascades)
+		for (auto& grid : cascade.grids)
+			grid = {};
+#endif
 
 	float fBias = -0.0000025f;
 	//	float size = MAP_SIZE_START;
@@ -73,6 +106,10 @@ void CRender::render_sun_cascades()
 
 	for (u32 i = 0; i < m_sun_cascades.size(); ++i)
 		render_sun_cascade(i);
+#ifdef RAYLINK_DX12
+	const auto& history = Target->farSun;
+	dx12::SetFarSunTimings(history.frames, history.saved, history.reused, history.failures);
+#endif
 
 	if (b_need_to_render_sunshafts)
 		m_sun_cascades[m_sun_cascades.size() - 1].reset_chain = last_cascade_chain_mode;
@@ -171,6 +208,7 @@ void CRender::render_sun_cascade(u32 cascade_ind)
 			D3DXMatrixOrthoOffCenterLH((D3DXMATRIX*)&mdir_Project, -map_size * 0.5f, map_size * 0.5f, -map_size * 0.5f,
 																map_size * 0.5f, 0.1, dist + map_size);
 
+#ifndef RAYLINK_DX12
 			// build viewport xform
 			float view_dim = float(o.smapsize);
 			Fmatrix m_viewport = {
@@ -181,8 +219,9 @@ void CRender::render_sun_cascade(u32 cascade_ind)
 			};
 			Fmatrix m_viewport_inv;
 			D3DXMatrixInverse((D3DXMATRIX*)&m_viewport_inv, 0, (D3DXMATRIX*)&m_viewport);
+#endif
 
-			// snap view-position to pixel
+			// Build the initial light volume before fitting it to the camera rays.
 			cull_xform.mul(mdir_Project, mdir_View);
 			Fmatrix cull_xform_inv;
 			cull_xform_inv.invert(cull_xform);
@@ -201,11 +240,23 @@ void CRender::render_sun_cascade(u32 cascade_ind)
 
 
 			Fvector lightXZshift;
-			light_cuboid.compute_caster_model_fixed(cull_planes, lightXZshift, cascade.size, cascade.reset_chain);
-			Fvector proj_view = Device.vCameraDirection;
-			proj_view.y = 0;
-			proj_view.normalize();
-			//			lightXZshift.mad(proj_view, 20);
+			const bool aligned = light_cuboid.align_caster_model(lightXZshift);
+			Fvector cam_shifted = L_pos;
+			cam_shifted.add(lightXZshift);
+			mdir_View.build_camera_dir(cam_shifted, L_dir, L_up);
+			cull_xform.mul(mdir_Project, mdir_View);
+#ifdef RAYLINK_DX12
+			// Only the translation changed, so the inverse linear transform is still valid.
+			auto& grid = cascade.grids[Device.m_SecondViewport.IsSVPFrame() ? 1 : 0];
+			const auto& eye = Device.vCameraPosition;
+			const double phaseX = grid.x.update({cull_xform._11, cull_xform._21, cull_xform._31}, eye, o.smapsize);
+			const double phaseY = grid.y.update({cull_xform._12, cull_xform._22, cull_xform._32}, eye, o.smapsize);
+			snap_sun_cascade(cull_xform, cull_xform_inv, lightXZshift, float(o.smapsize), phaseX, phaseY);
+#endif
+			if (aligned)
+			{
+				light_cuboid.compute_caster_model_fixed(cull_planes, lightXZshift, cascade.size, cascade.reset_chain);
+			}
 
 			// Initialize rays for the next cascade
 			if (cascade_ind < m_sun_cascades.size() - 1)
@@ -218,23 +269,14 @@ void CRender::render_sun_cascade(u32 cascade_ind)
 					Target->dbg_addplane(cull_planes[it], it * 0xFFF);
 #endif
 
-			Fvector cam_shifted = L_pos;
-			cam_shifted.add(lightXZshift);
-
-			// rebuild the view transform with the shift.
-			mdir_View.identity();
-			mdir_View.build_camera_dir(cam_shifted, L_dir, L_up);
-			cull_xform.identity();
-			cull_xform.mul(mdir_Project, mdir_View);
-			cull_xform_inv.invert(cull_xform);
-
-
 			// Create frustum for query
 			cull_frustum._clear();
 			for (u32 p = 0; p < cull_planes.size(); p++)
 				cull_frustum._add(cull_planes[p]);
 
+#ifndef RAYLINK_DX12
 			{
+				cull_xform_inv.invert(cull_xform);
 				Fvector cam_proj = Device.vCameraPosition;
 				const float align_aim_step_coef = 4.f;
 				cam_proj.set(floorf(cam_proj.x / align_aim_step_coef) + align_aim_step_coef / 2,
@@ -269,6 +311,7 @@ void CRender::render_sun_cascade(u32 cascade_ind)
 				adjust.translate(diff);
 				cull_xform.mulB_44(adjust);
 			}
+#endif
 
 			cascade.xform = cull_xform;
 
@@ -302,13 +345,74 @@ void CRender::render_sun_cascade(u32 cascade_ind)
         {
             bool bDeffered_Shadows = cascade.GMCascade.RGraph.mapStaticPasses[0][0].size() || cascade.GMCascade.RGraph.mapDynamicPasses[0][0].size();
             bool bForward_Shadows = cascade.GMCascade.RGraph.mapStaticPasses[1][0].size() || cascade.GMCascade.RGraph.mapDynamicPasses[1][0].size() || cascade.GMCascade.RGraph.mapStaticSorted.Sorted.size() || cascade.GMCascade.RGraph.mapDynamicSorted.Sorted.size();
+#ifdef RAYLINK_DX12
+            // Capture today's queues first. Empty or translucent passes cannot
+            // reuse opaque depth, and the middle boundary must stay current.
+            const bool isFarCascade = cascade_ind == 2 && m_sun_cascades.size() == 3;
+            auto& history = Target->farSun;
+            auto* depth = Target->rt_smap_depth ? Target->rt_smap_depth->pSurface : nullptr;
+            sun::FarSunView view{};
+            bool restored = false;
+            if (isFarCascade)
+            {
+                view.enabled = bDeffered_Shadows && !bForward_Shadows && pOutdoorSector && !cull_planes.empty() &&
+                    o.HW_smap && !o.Tshadows && !o.sunfilter && !o.noshadows &&
+                    !Device.m_SecondViewport.IsSVPActive() && !Device.m_SecondViewport.IsSVPFrame() &&
+                    !(psDeviceFlags2.test(rsGrassShadow) && cascade_ind <= ps_ssfx_grass_shadows.x);
+                view.frame = Device.dwFrame;
+                view.ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count();
+                view.position = Device.vCameraPosition;
+                view.direction = Device.vCameraDirection;
+                view.up = Device.vCameraTop;
+                view.sun = fuckingsun->direction;
+                view.projection = Device.mProject;
+                view.fov = Device.fFOV;
+                view.width = RayLinkFsr::SceneWidth();
+                view.height = RayLinkFsr::SceneHeight();
+                view.nearSize = m_sun_cascades[0].size;
+                view.middleSize = m_sun_cascades[1].size;
+                view.farSize = cascade.size;
+                view.resolution = o.smapsize;
+                view.quality = ps_r_sun_quality;
+                view.shafts = cascade.reset_chain;
+                view.minmax = Target->use_minmax_sm_this_frame();
+                restored = history.restore(*HW.pContext, depth, view, cascade.xform);
+            }
+            if (restored)
+            {
+                // Discard exactly the queues that render_graph(0) would drain.
+                // The old light matrix belongs to the copied depth, never to
+                // the current camera fit. Continue into normal accumulation.
+                auto& graph = cascade.GMCascade.RGraph;
+                graph.clear_graph<false>(graph.mapStaticPasses, 0);
+                graph.clear_graph<false>(graph.mapDynamicPasses, 0);
+                cull_xform = cascade.xform;
+                fuckingsun->X.D.combine = cascade.xform;
+                fuckingsun->X.D.transluent = FALSE;
+                RCache.set_Stencil(FALSE);
+                RCache.set_xform_world(Fidentity);
+                RCache.set_xform_view(Fidentity);
+                RCache.set_xform_project(cascade.xform);
+            }
+            else
+#endif
             if (bDeffered_Shadows || bForward_Shadows)
             {
+#ifdef RAYLINK_DX12
+                const auto before = RCache.stat.polys;
+#endif
                 Target->phase_smap_direct(fuckingsun, SE_SUN_FAR);
                 RCache.set_xform_world(Fidentity);
                 RCache.set_xform_view(Fidentity);
                 RCache.set_xform_project(fuckingsun->X.D.combine);
+#ifdef RAYLINK_DX12
+                auto& graph = cascade.GMCascade;
+                graph.r_dsgraph_render_graph(graph.RGraph.mapStaticPasses, 0, true, true, true);
+                graph.r_dsgraph_render_dynamic(0);
+#else
                 cascade.GMCascade.r_dsgraph_render_graph(0);
+#endif
 
                 if (psDeviceFlags2.test(rsGrassShadow) && cascade_ind <= ps_ssfx_grass_shadows.x)
                 {
@@ -324,6 +428,10 @@ void CRender::render_sun_cascade(u32 cascade_ind)
                     cascade.GMCascade.r_dsgraph_render_graph(1);			// normal level, secondary priority
                     cascade.GMCascade.r_dsgraph_render_sorted();			// strict-sorted geoms
                 }
+#ifdef RAYLINK_DX12
+                if (isFarCascade && view.enabled && RCache.stat.polys != before)
+                    history.save(*HW.pContext, depth, HW.m_pAdapter, view, cascade.xform);
+#endif
             }
         }
 

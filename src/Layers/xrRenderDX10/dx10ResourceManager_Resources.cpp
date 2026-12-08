@@ -12,6 +12,10 @@
 #include <D3DX10Core.h>
 
 #include "../xrRender/ResourceManager.h"
+#include "../xrRenderDX12/ShaderLoadTimings.h"
+#ifdef RAYLINK_DX12
+#include "../xrRender/dxRenderDeviceRender.h"
+#endif
 #include "../xrRender/tss.h"
 #include "../xrRender/blenders/blender.h"
 #include "../xrRender/blenders/blender_recorder.h"
@@ -155,9 +159,11 @@ SVS* CResourceManager::_CreateVS(LPCSTR _name)
 	LPCSTR name = res_name.c_str();
 	LPSTR N = LPSTR(name);
 	map_VS::iterator I = m_vs.find(N);
+	RL_SHADER_COUNT(requests);
 	if (I != m_vs.end()) return I->second;
 	else
 	{
+		RL_SHADER_COUNT(misses);
 		SVS* _vs = xr_new<SVS>();
 		_vs->skinning = m_skinning;
 		_vs->dwFlags |= xr_resource_flagged::RF_REGISTERED;
@@ -273,9 +279,11 @@ SPS* CResourceManager::_CreatePS(LPCSTR _name)
 	if (7 == ::Render->m_MSAASample) xr_strcat(name, "_7");
 	LPSTR N = LPSTR(name);
 	map_PS::iterator I = m_ps.find(N);
+	RL_SHADER_COUNT(requests);
 	if (I != m_ps.end()) return I->second;
 	else
 	{
+		RL_SHADER_COUNT(misses);
 		SPS* _ps = xr_new<SPS>();
 		_ps->dwFlags |= xr_resource_flagged::RF_REGISTERED;
 		m_ps.insert(mk_pair(_ps->set_name(name), _ps));
@@ -621,8 +629,38 @@ void CResourceManager::DeleteGeom(const SGeometry* Geom)
 
 //--------------------------------------------------------------------------------------------------------------
 xr_task_group textures_load_tasks;
-CTexture* CResourceManager::_CreateTexture(LPCSTR _Name)
+#ifdef RAYLINK_DX12
+void CResourceManager::QueueTexture(CTexture* texture, bool preloaded)
 {
+    xrCriticalSectionGuard guard(creationGuard);
+    char why[256]{};
+    if (!textureLoads.Queue(textures_load_tasks, ref_texture(texture), why, sizeof(why), preloaded))
+        Msg("! [texture] cannot queue '%s': %s", texture->cName.c_str(), why);
+}
+
+void CResourceManager::PrefetchTexture(LPCSTR name)
+{
+    xrCriticalSectionGuard guard(creationGuard);
+    ref_texture owner = _CreateTexture(name);
+    if (owner._get()) prefetched.emplace(owner._get(), owner);
+}
+
+void CResourceManager::DrainTextureLoads()
+{
+    textures_load_tasks.wait();
+    decltype(textureLoads.Collect()) completed;
+    decltype(prefetched) owners;
+    xrCriticalSectionGuard guard(creationGuard);
+    completed = textureLoads.Collect();
+    owners.swap(prefetched);
+}
+
+ref_texture CResourceManager::_CreateTexture(LPCSTR _Name)
+#else
+CTexture* CResourceManager::_CreateTexture(LPCSTR _Name)
+#endif
+{
+	RL_SHADER_TIME(textureTime, textures);
 	PROF_EVENT("_CreateTexture");
 	// DBG_VerifyTextures	();
 	if (0 == xr_strcmp(_Name, "null")) return 0;
@@ -635,6 +673,25 @@ CTexture* CResourceManager::_CreateTexture(LPCSTR _Name)
 	// ***** first pass - search already loaded texture
 	LPSTR N = LPSTR(Name);
 	map_TextureIt I = m_textures.find(N);
+#ifdef RAYLINK_DX12
+    if (I != m_textures.end())
+    {
+        ref_texture owner(I->second);
+        prefetched.erase(I->second);
+        return owner;
+    }
+    ref_texture owner(xr_new<CTexture>());
+    owner->dwFlags |= xr_resource_flagged::RF_REGISTERED;
+    m_textures.insert(mk_pair(owner->set_name(Name), owner._get()));
+    owner->Preload();
+    if (Device.b_is_Ready)
+    {
+        if (strstr(Name, "$user$") || !stricmp(Name, "$null")) owner->Load();
+        // coop: Only this first submission follows Preload under the registry lock.
+        else QueueTexture(owner._get(), dx12::shader_load::EarlyBump());
+    }
+    return owner;
+#else
 	if (I != m_textures.end()) return I->second;
 	else
 	{
@@ -654,8 +711,42 @@ CTexture* CResourceManager::_CreateTexture(LPCSTR _Name)
 		}
 		return T;
 	}
+#endif
 }
 
+#ifdef RAYLINK_DX12
+template<>
+void resptr_base<CTexture>::_dec()
+{
+    if (!p_) return;
+    auto& refs = p_->dwReference;
+    auto count = refs.load(std::memory_order_relaxed);
+    while (count > 1)
+    {
+        if (refs.compare_exchange_weak(count, count - 1, std::memory_order_acq_rel, std::memory_order_relaxed))
+            return;
+    }
+
+    // A lookup can acquire another reference while we wait. Only unlink if the
+    // decrement is still final, before destruction can wait for a loader.
+    auto* manager = DEV;
+    {
+        xrCriticalSectionGuard guard(manager->creationGuard);
+        if (refs.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
+        if (p_->dwFlags & xr_resource_flagged::RF_REGISTERED)
+        {
+            auto& textures = manager->m_textures;
+            const auto it = textures.find(p_->cName.c_str());
+            if (it != textures.end() && it->second == p_)
+                textures.erase(it);
+            else
+                Msg("! ERROR: Failed to find texture surface '%s'", p_->cName.c_str());
+            p_->dwFlags &= ~xr_resource_flagged::RF_REGISTERED;
+        }
+    }
+    xr_delete(p_);
+}
+#else
 void CResourceManager::_DeleteTexture(const CTexture* T)
 {
 	// DBG_VerifyTextures	();
@@ -671,10 +762,14 @@ void CResourceManager::_DeleteTexture(const CTexture* T)
 	}
 	Msg("! ERROR: Failed to find texture surface '%s'", *T->cName);
 }
+#endif
 
 #ifdef DEBUG
 void	CResourceManager::DBG_VerifyTextures	()
 {
+#ifdef RAYLINK_DX12
+    xrCriticalSectionGuard guard(creationGuard);
+#endif
 	map_Texture::iterator I		= m_textures.begin	();
 	map_Texture::iterator E		= m_textures.end	();
 	for (; I!=E; I++) 

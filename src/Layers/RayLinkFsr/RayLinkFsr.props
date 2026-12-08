@@ -5,10 +5,17 @@
   <ItemGroup>
     <ClCompile Include="$(RayLinkFsrDir)Fsr.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <ExceptionHandling>Sync</ExceptionHandling>
+      <ForcedIncludeFiles></ForcedIncludeFiles>
+    </ClCompile>
+    <ClCompile Include="$(RayLinkFsrDir)Motion.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <ExceptionHandling>Sync</ExceptionHandling>
       <ForcedIncludeFiles></ForcedIncludeFiles>
     </ClCompile>
     <ClCompile Include="$(RayLinkFsrDir)SkinMotion.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <ExceptionHandling>Sync</ExceptionHandling>
     </ClCompile>
     <ClCompile Include="$(RayLinkFsrDir)Scene.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>

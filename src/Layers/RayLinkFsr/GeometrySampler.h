@@ -1,6 +1,7 @@
 #pragma once
 
 #include "MipBias.h"
+#include "../xrRenderDX12/Scene/Context.h"
 
 namespace RayLinkFsr
 {
@@ -10,7 +11,7 @@ float GeometryMipBias();
 // the base state and when clearing the cache. A zero bias means no cached lookup.
 struct GeometrySampler
 {
-    ID3D11SamplerState* state{};
+    dx12::scene::SamplerState* state{};
     float cachedBias{};
 
     void Reset()
@@ -20,7 +21,7 @@ struct GeometrySampler
         cachedBias = 0.f;
     }
 
-    ID3D11SamplerState* Select(ID3D11Device* device, ID3D11SamplerState* base, float bias,
+    dx12::scene::SamplerState* Select(dx12::scene::Context* device, dx12::scene::SamplerState* base, float bias,
         void (*report)(const char*, long))
     {
         if (cachedBias != bias)
@@ -43,8 +44,8 @@ struct GeometrySampler
 };
 
 template<class Records, class Handles>
-void ApplyGeometrySamplers(ID3D11Device* device, Records& records, const Handles& handles,
-    ID3D11SamplerState** bound, float configured, void (*report)(const char*, long))
+void ApplyGeometrySamplers(dx12::scene::Context* device, Records& records, const Handles& handles,
+    dx12::scene::SamplerState** bound, float configured, void (*report)(const char*, long))
 {
     const float bias = MaterialBias(configured, GeometryMipBias());
     if (bias == configured) return;

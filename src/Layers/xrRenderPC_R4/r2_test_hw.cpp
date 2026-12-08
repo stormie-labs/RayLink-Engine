@@ -1,5 +1,15 @@
 #include "stdafx.h"
 
+#ifdef RAYLINK_DX12
+#include "../xrRenderDX12/Device.h"
+#include "../xrRenderDX12/Failure.h"
+BOOL xrRender_test_hw()
+{
+    dx12::RequireStartup(dx12::CheckDisplays(), "display discovery");
+    return TRUE;
+}
+#else
+
 LRESULT CALLBACK WndProc2(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam)
 {
 	return DefWindowProc(hWnd, message, wParam, lParam);
@@ -115,3 +125,4 @@ BOOL xrRender_test_hw()
 
 	return TestDX11Present(); //SUCCEEDED(hr);
 }
+#endif

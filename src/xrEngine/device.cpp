@@ -24,6 +24,9 @@
 #include "render.h"
 #include "renderdoc_integration.h"
 #include <chrono>
+#if defined(ECO_RENDER) && defined(RAYLINK_DX12)
+#include "frame_limiter.h"
+#endif
 
 // must be defined before include of FS_impl.h
 #define INCLUDE_FROM_ENGINE
@@ -40,6 +43,10 @@
 
 #include "CustomHUD.h"
 #include "EngineThreading.h"
+#include "frame_trace_scope.h"
+#ifdef RAYLINK_DX12
+#include "frame_trace_output.h"
+#endif
 #include "../xrGame/script_sound_deferred.h" // coop: release collected sounds at the task joins
 #include "cursor_policy.h" // Anomaly Coop: free cursor in windowed menus
 #include "../xrCoop/coop_device_rules.h" // Anomaly Coop: the pause at the start honours g_always_active
@@ -71,9 +78,13 @@ extern bool use_discord;
 extern Fvector4 ps_ssfx_grass_interactive;
 
 #ifdef ECO_RENDER
+#ifdef RAYLINK_DX12
+static auto last_limited_frame = std::chrono::steady_clock::now();
+#else
 std::chrono::high_resolution_clock::time_point tlastf = std::chrono::high_resolution_clock::now(), tcurrentf = std::
 	                                               chrono::high_resolution_clock::now();
 std::chrono::duration<float> time_span;
+#endif
 ENGINE_API float refresh_rate = 0;
 #endif // ECO_RENDER
 
@@ -182,7 +193,12 @@ void CRenderDevice::End(void)
 	// Present goes here, so call OA Frame end.
 	if (g_SASH.IsBenchmarkRunning())
 		g_SASH.DisplayFrame(Device.fTimeGlobal);
-	m_pRender->End();
+	{
+#ifdef RAYLINK_DX12
+		PROF_EVENT("Render: submit and present");
+#endif
+		m_pRender->End();
+	}
 
 # ifdef INGAME_EDITOR
     if (load_finished && m_editor)
@@ -319,6 +335,9 @@ float GetMonitorRefresh()
 }
 
 extern int ps_framelimiter;
+#ifdef RAYLINK_DX12
+extern int ps_background_framelimiter;
+#endif
 extern int g_free_cursor; // Anomaly Coop: console g_free_cursor 0/1 (xr_ioc_cmd.cpp)
 
 CTimer FreezeTimer;
@@ -386,6 +405,10 @@ void CRenderDevice::on_idle()
 		return;
 	}
 
+#ifdef RAYLINK_DX12
+	dx12::trace::BeginFrame();
+#endif
+
 	if (!Device.dwPrecacheFrame && !g_SASH.IsBenchmarkRunning() && g_bLoaded)
 	{
 		PROF_EVENT("Start xrSASH Benchmark");
@@ -421,13 +444,17 @@ void CRenderDevice::on_idle()
 #ifdef RAYLINK_NVIDIA
 	RayLinkNv::SimulationStart();
 #endif
-	FrameMove();
+	{
+		RL_FRAME_SPAN(Move);
+		FrameMove();
+	}
 
     if (g_pGamePersistent != nullptr)
     {
         PROF_EVENT("Update Particles");
         g_pGamePersistent->UpdateParticles();
     }
+    RL_FRAME_QUEUE(PreRender);
     secondary_tasks.run(&XRay::Engine::PreRenderThread);
 
 	// Precache
@@ -501,9 +528,13 @@ void CRenderDevice::on_idle()
 	STOP_PROFILE;
 
     // TODO: Try to move this upper
+    RL_FRAME_QUEUE(Transforms);
     secondary_tasks.run(&XRay::Engine::PreRenderPostTransformsThread);
 	if (mt_calc_bones)
+	{
+		RL_FRAME_QUEUE(Bones);
 		secondary_tasks.run(&XRay::Engine::CalculateBonesThread);
+	}
 	else
 		XRay::Engine::CalculateBonesThread();
 
@@ -511,23 +542,35 @@ void CRenderDevice::on_idle()
 	Device.LuaGCDone = false;
 	Device.LuaGCCount = 0;
 
+	RL_FRAME_QUEUE(Game);
 	secondary_tasks.run(&XRay::Engine::GameThread);
 	
 #ifdef ECO_RENDER // ECO_RENDER START
-	if (!g_dedicated_server && (Device.Paused() || IsMainMenuActive() || ps_framelimiter)) // Anomaly Coop: this one spins, a map server sleeps below
+#ifdef RAYLINK_DX12
+	// A background launch can miss WA_INACTIVE after creation initializes the cursor flag.
+	const bool focused = !g_dedicated_server && m_hWnd && GetForegroundWindow() == m_hWnd && !IsIconic(m_hWnd);
+	const int cap = frame_limiter::effective_cap(focused, ps_framelimiter, ps_background_framelimiter);
+#else
+	const int cap = ps_framelimiter;
+#endif
+	const bool menuLimit = !g_dedicated_server && (Device.Paused() || IsMainMenuActive());
+	if (!g_dedicated_server && (menuLimit || cap))
 	{
 		PROF_EVENT("Eco Render");
 
-		if (refresh_rate == 0)
-			refresh_rate = GetMonitorRefresh();
+		float rr = cap ? 1.f / cap : 0.f;
+		if (!ps_framelimiter && menuLimit)
+		{
+			if (refresh_rate == 0)
+				refresh_rate = GetMonitorRefresh();
+			if (refresh_rate > rr)
+				rr = refresh_rate;
+		}
 
-		float rr;
-
-		if (ps_framelimiter)
-			rr = 1.f / ps_framelimiter;
-		else
-			rr = refresh_rate;
-
+#ifdef RAYLINK_DX12
+		static frame_limiter::Timer timer;
+		frame_limiter::wait<std::chrono::steady_clock>(last_limited_frame, rr, timer, focused);
+#else
 		time_span = std::chrono::duration_cast<std::chrono::duration<float>>(tcurrentf - tlastf);
 		while (time_span.count() < rr)
 		{
@@ -535,6 +578,7 @@ void CRenderDevice::on_idle()
 			time_span = std::chrono::duration_cast<std::chrono::duration<float>>(tcurrentf - tlastf);
 		}
 		tlastf = std::chrono::high_resolution_clock::now();
+#endif
 	}
 #endif // ECO_RENDER END
 
@@ -545,7 +589,10 @@ void CRenderDevice::on_idle()
 	if (b_is_Active && Begin())
 	{
 		START_PROFILE("Process seqRender");
-		seqRender.Process(rp_Render);
+		{
+			RL_FRAME_SPAN(Render);
+			seqRender.Process(rp_Render);
+		}
 		STOP_PROFILE;
 
 		if (psDeviceFlags.test(rsCameraPos) || psDeviceFlags.test(rsStatistic) || Statistic->errors.size())
@@ -554,7 +601,10 @@ void CRenderDevice::on_idle()
 			Statistic->Show();
 		}
 
-		End();
+		{
+			RL_FRAME_SPAN(Output);
+			End();
+		}
 		g_rendered_frames.completed();
 	}
 	Statistic->RenderTOTAL_Real.End();
@@ -563,8 +613,20 @@ void CRenderDevice::on_idle()
 #endif 
 	Device.isRendering = false;
 
-	secondary_tasks.wait();
-	script_sound_deferred::drain(); // coop: the sound processor has finished this frame
+#ifdef RAYLINK_DX12
+	START_PROFILE("Frame task join and sound drain");
+#endif
+	{
+		RL_FRAME_SPAN(Join);
+		secondary_tasks.wait();
+	}
+	{
+		RL_FRAME_SPAN(Sound);
+		script_sound_deferred::drain(); // coop: the sound processor has finished this frame
+	}
+#ifdef RAYLINK_DX12
+	STOP_PROFILE;
+#endif
 
 	if (psLua_ParallelGC_debug && psLua_ParallelGC && Device.LuaGCDebug)
 	{
@@ -578,10 +640,23 @@ void CRenderDevice::on_idle()
 	{
 		const u32 DSUpdateDelta = 1000 / g_svDedicateServerUpdateReate;
 		if (FrameTime < DSUpdateDelta)
+		{
+#ifdef RAYLINK_DX12
+			PROF_EVENT("Map server tick sleep");
+#endif
 			Sleep(DSUpdateDelta - FrameTime);
+		}
 	}
 	if (!b_is_Active)
+	{
+#ifdef RAYLINK_DX12
+		PROF_EVENT("Inactive sleep");
+#endif
 		Sleep(1);
+	}
+#ifdef RAYLINK_DX12
+	dx12::trace::EndFrame(dwFrame);
+#endif
 }
 
 #ifdef INGAME_EDITOR

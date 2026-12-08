@@ -9,7 +9,11 @@
 #include <d3dx9.h>
 #pragma warning(default:4995)
 
+#ifdef RAYLINK_DX12
+#include "dx10TextureUtils.h"
+#else
 #include <D3DX10Tex.h>
+#endif
 
 #include "../xrRender/dxRenderDeviceRender.h"
 
@@ -130,6 +134,7 @@ IC void Reduce(UINT& w, UINT& h, int l, int skip)
 	if (h < 1) h = 1;
 }
 
+#ifndef RAYLINK_DX12
 void TW_Save(ID3DTexture2D* T, LPCSTR name, LPCSTR prefix, LPCSTR postfix)
 {
 	string256 fn;
@@ -146,6 +151,7 @@ void TW_Save(ID3DTexture2D* T, LPCSTR name, LPCSTR prefix, LPCSTR postfix)
 #endif
 }
 
+#endif
 /*
 ID3DTexture2D*	TW_LoadTextureFromTexture
 (
@@ -307,6 +313,18 @@ IC u32 it_height_rev_base(u32 d, u32 s)	{	return	color_rgba	(
 	(color_get_R(s)+color_get_G(s)+color_get_B(s))/3	);	// height
 }
 */
+#ifdef RAYLINK_DX12
+ID3DBaseTexture* CRender::texture_load(LPCSTR name, u32& size, bool)
+{
+    return LoadMaterialImage(name, size, nullptr);
+}
+
+ID3DBaseTexture* LoadMaterialImage(LPCSTR fRName, u32& ret_msize,
+    std::unique_ptr<dx12::scene::StagedImage>* staged)
+{
+    ret_msize = 0;
+    if (staged) staged->reset();
+#else
 ID3DBaseTexture* CRender::texture_load(LPCSTR fRName, u32& ret_msize, bool bStaging)
 {
 	//	Moved here just to avoid warning
@@ -321,14 +339,19 @@ ID3DBaseTexture* CRender::texture_load(LPCSTR fRName, u32& ret_msize, bool bStag
 	static bool bAllowStaging = !RImplementation.o.no_ram_textures;
 	bStaging &= bAllowStaging;
 
+#endif
+#ifndef RAYLINK_DX12
 	ID3DBaseTexture* pTexture2D = NULL;
+#endif
 	//IDirect3DCubeTexture9*	pTextureCUBE	= NULL;
 	string_path fn;
 	//u32						dwWidth,dwHeight;
 	u32 img_size = 0;
+#ifndef RAYLINK_DX12
 	int img_loaded_lod = 0;
 	//D3DFORMAT				fmt;
 	u32 mip_cnt = u32(-1);
+#endif
 	// validation
 	R_ASSERT(fRName);
 	R_ASSERT(fRName[0]);
@@ -394,11 +417,35 @@ _DDS:
 		// Load and get header
 
 		S = FS.r_open(fn);
+#ifdef RAYLINK_DX12
+        if (!S) { Msg("! Cannot open DDS %s", fn); return nullptr; }
+#endif
 #ifdef DEBUG
 		Msg						("* Loaded: %s[%d]",fn,S->length());
 #endif // DEBUG
 		img_size = S->length();
 		R_ASSERT(S);
+#ifdef RAYLINK_DX12
+    _DDS_2D:
+        {
+            auto source = std::make_unique<dx12::scene::StagedImage>();
+            strlwr(fn);
+            HRESULT hr = source->Assign(S->pointer(), img_size, get_texture_load_lod(fn));
+            FS.r_close(S);
+            dx12::scene::Image* image = nullptr;
+            const bool defer = staged && !RImplementation.o.no_ram_textures;
+            if (SUCCEEDED(hr) && !defer)
+                hr = HW.pDevice->images.Load(*HW.pDevice, *source, &image);
+            if (FAILED(hr))
+            {
+                Msg("! Cannot load DDS %s (0x%08X)", fn, unsigned(hr));
+                return nullptr;
+            }
+            ret_msize = static_cast<u32>((std::min)(source->bytes, UINT64(UINT_MAX)));
+            if (defer) *staged = std::move(source);
+            return image;
+        }
+#else
 		//R_CHK2					(D3DXGetImageInfoFromFileInMemory	(S->pointer(),S->length(),&IMG), fn);
 #ifdef USE_DX11
 		R_CHK2(D3DX11GetImageInfoFromMemory(S->pointer(),S->length(), 0, &IMG, 0), fn);
@@ -550,6 +597,7 @@ _DDS:
 			ret_msize = calc_texture_size(img_loaded_lod, mip_cnt, img_size);
 			return pTexture2D;
 		}
+#endif
 	}
 
 _BUMP_from_base:

@@ -20,19 +20,19 @@ public:
 
 private:
 	void Construct(
-		ID3D11ComputeShader* cs,
+		r4gpu::ComputeShader* cs,
 		ref_ctable ctable,
-		xr_vector<ID3D11SamplerState*>& Samplers,
-		xr_vector<ID3D11ShaderResourceView*>& Textures,
-		xr_vector<ID3D11UnorderedAccessView*>& Outputs
+		xr_vector<r4gpu::SamplerState*>& Samplers,
+		xr_vector<r4gpu::ShaderResourceView*>& Textures,
+		xr_vector<r4gpu::UnorderedAccessView*>& Outputs
 	);
 
 private:
-	ID3D11ComputeShader* m_cs;
+	r4gpu::ComputeShader* m_cs;
 	ref_ctable m_ctable;
-	xr_vector<ID3D11SamplerState*> m_Samplers;
-	xr_vector<ID3D11ShaderResourceView*> m_Textures;
-	xr_vector<ID3D11UnorderedAccessView*> m_Outputs;
+	xr_vector<r4gpu::SamplerState*> m_Samplers;
+	xr_vector<r4gpu::ShaderResourceView*> m_Textures;
+	xr_vector<r4gpu::UnorderedAccessView*> m_Outputs;
 }; // class ComputeShader
 
 #endif // #ifndef COMPUTESHADER_H_INCLUDED

@@ -283,6 +283,10 @@ void R_constant_table::clear()
 
 BOOL R_constant_table::equal(R_constant_table& C)
 {
+#ifdef RAYLINK_DX12
+	// coop: identical names can refer to different layouts or reflected registers.
+	if (m_CBTable != C.m_CBTable) return FALSE;
+#endif
 	if (table.size() != C.table.size()) return FALSE;
 	u32 size = table.size();
 	for (u32 it = 0; it < size; it++)
