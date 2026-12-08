@@ -580,6 +580,8 @@ void Manager::install_world_callbacks(Session& session)
 	session.on_disconnected = [this, &session](const std::string& reason)
 	{
 		const std::string& end_code = session.end_code();
+		if (end_code == reject_reason_name(RejectReason::Kicked))
+			g_auto.connect.clear(); // an explicit kick needs a new, manual connection
 		if (end_code == kEndHostLeft)
 			::Msg("[coop] the host closed the session: %s", reason.c_str());
 		else

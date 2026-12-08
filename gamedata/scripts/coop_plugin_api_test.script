@@ -1,0 +1,201 @@
+-- Dedicated-server smoke tests. Mutating cases require an explicit operator command.
+local OWNER = "api_test"
+local COMMAND = "api_test"
+local PROBE = "api_test_probe"
+local sdk
+local saved_connections = {}
+local save_requests = {}
+local event_counts = {}
+local serial = 0
+
+local function log(format, ...)
+	printf("[plugin-api-test] %s", string.format(format, ...))
+end
+
+local function check(name, ok, detail)
+	log("%s %s%s", ok and "PASS" or "FAIL", name, detail and (": " .. tostring(detail)) or "")
+	return ok
+end
+
+local function player_at(peer)
+	for _, player in ipairs(coop.plugin_players()) do
+		if player.session_slot == peer then return player end
+	end
+end
+
+local function snapshots(peer, generation, connection_id)
+	local status = coop.plugin_server_status()
+	local players = coop.plugin_players()
+	local maps = coop.plugin_maps()
+	local session, world = coop.session_identity()
+	local self = player_at(peer)
+	check("server status", status.active and status.connected_players == #players and status.running_maps >= 0)
+	check("session identity", session == status.session_serial and type(world) == "number")
+	check("player snapshot", self and self.ready and self.connection_id == connection_id and
+		self.join_generation == generation and coop.join_generation(peer) == generation)
+	local raw = coop.session_info()
+	local listed = false
+	for _, row in ipairs(raw.players) do
+		if row.id == peer and row.joined then listed = true end
+	end
+	check("session_info roster", listed)
+	for _, map in ipairs(maps) do
+		log("map=%d state=%s ready=%s assigned=%d avg_ms=%s max_ms=%s memory=%s held=%s",
+			map.level_id, map.state, tostring(map.ready), map.assigned_players, tostring(map.frame_interval_avg_ms),
+			tostring(map.frame_interval_max_ms), tostring(map.private_memory_mb), tostring(map.online_objects))
+	end
+	check("map snapshot", self and self.level_id and #maps > 0)
+	check("server-side invalid recipient", select(2, coop.plugin_chat_tell_connection(peer, "0", "probe")) == "stale_connection")
+	check("history defaults and bounds", #coop.plugin_chat_history() <= 128 and #coop.plugin_chat_history(0) == 0
+		and not pcall(coop.plugin_chat_history, 129))
+end
+
+local function chat(peer, generation, connection_id)
+	serial = serial + 1
+	local public = "[api-test] public " .. serial
+	local personal = "[api-test] private " .. serial
+	local targeted = "[api-test] connection " .. serial
+	local before = #coop.plugin_chat_history()
+	check("chat broadcast", coop.plugin_chat_broadcast(public))
+	check("chat tell", coop.plugin_chat_tell(peer, generation, personal))
+	check("chat tell_connection", sdk.tell_connection({ session_slot = peer, connection_id = connection_id }, targeted))
+	local history = coop.plugin_chat_history()
+	local found, private = 0, false
+	for _, row in ipairs(history) do
+		if row.text == public then found = found + 1 end
+		if row.text == personal or row.text == targeted then private = true end
+	end
+	check("public history only", found == 1 and not private and #history == math.min(128, before + 1))
+	check("empty message rejected", select(2, coop.plugin_chat_broadcast("")) == "invalid_text")
+	check("oversize rejected", select(2, coop.plugin_chat_tell(peer, generation, string.rep("x", 513))) == "text_too_long")
+	log("client check: both clients see public; only caller sees the two private lines")
+end
+
+local function timers()
+	local owner = OWNER .. ":timers"
+	local once, repeats, cancelled = 0, 0, false
+	local baseline = (sdk.handler_stats()[owner] or {}).calls or 0
+	local errors = (sdk.handler_stats()[owner] or {}).errors or 0
+	check("after scheduled", sdk.after(40, function() once = once + 1 end, owner) ~= nil)
+	check("every scheduled", sdk.every(40, function(id)
+		repeats = repeats + 1
+		if repeats == 2 then check("cancel repeating timer", sdk.cancel_timer(id)) end
+	end, owner) ~= nil)
+	local doomed = sdk.after(100, function() cancelled = true end, owner)
+	check("cancel pending timer", doomed and sdk.cancel_timer(doomed) and not sdk.cancel_timer(doomed))
+	sdk.after(40, function() error("intentional test error") end, owner)
+	sdk.after(750, function()
+		local row = sdk.handler_stats()[owner]
+		check("timer delivery", once == 1 and repeats == 2 and not cancelled)
+		check("handler stats", row and row.calls >= baseline + 4 and row.errors == errors + 1 and
+			row.total_us >= row.max_us and row.max_us >= row.last_us)
+	end, OWNER)
+end
+
+local function command_registry()
+	local function probe() log("probe handler ran") end
+	local token = sdk.register_command(PROBE, probe, "player", OWNER)
+	if not check("register command", type(token) == "number") then return end
+	check("duplicate rejected", sdk.register_command(PROBE, probe) == false)
+	check("unregister command", sdk.unregister_command(PROBE, token))
+	local replacement = sdk.register_command(PROBE, probe, "player", OWNER)
+	check("stale token rejected", type(replacement) == "number" and replacement ~= token and not sdk.unregister_command(PROBE, token))
+	if replacement then check("replacement removed", sdk.unregister_command(PROBE, replacement)) end
+end
+
+local function save()
+	local id, reason = sdk.request_save()
+	if check("save requested", type(id) == "number", reason) then save_requests[id] = true end
+end
+
+local function reward(peer, generation, id)
+	if not id or not id:match("^[%w_.-]+$") or #id > 80 then
+		log("usage: /api_test reward CONFIRM <unique-test-id>")
+		return
+	end
+	local key = OWNER .. ":" .. id
+	local added, reason = coop.plugin_grant_money(peer, generation, 1, key)
+	if not check("reward accepted or replayed", type(added) == "number", reason) then return end
+	local repeated, replay_error = coop.plugin_grant_money(peer, generation, 1, key)
+	check("reward replay receipt", repeated == added, replay_error)
+	check("reward conflict", select(2, coop.plugin_grant_money(peer, generation, 2, key)) == "operation_conflict")
+	coop.plugin_chat_tell(peer, generation, string.format("Reward %s: receipt=%d. Use a new ID for a new reward.", id, added))
+	log("reward id=%s receipt=%d; verify balance once, save, reload, repeat with the same id", id, added)
+end
+
+local function run(peer, generation, args, connection_id)
+	local action, rest = args:match("^%s*(%S+)%s*(.-)%s*$")
+	if not action or action == "help" then
+		sdk.tell_connection({ session_slot = peer, connection_id = connection_id },
+			"/api_test snapshots | chat | timers | commands | save | reward CONFIRM <id> | remember <slot> | stale <slot> | kick CONFIRM <slot> | events")
+	elseif action == "snapshots" then snapshots(peer, generation, connection_id)
+	elseif action == "chat" then chat(peer, generation, connection_id)
+	elseif action == "timers" then timers()
+	elseif action == "commands" then command_registry()
+	elseif action == "save" then save()
+	elseif action == "reward" then reward(peer, generation, rest:match("^CONFIRM%s+(.+)$"))
+	elseif action == "remember" then
+		local slot = tonumber(rest)
+		local player = slot and player_at(slot)
+		if check("connection remembered", player and player.connection_id) then saved_connections[slot] = player end
+	elseif action == "stale" then
+		local slot = tonumber(rest)
+		local earlier, current = saved_connections[slot], player_at(slot)
+		if not earlier or not current or earlier.connection_id == current.connection_id then
+			log("use remember first, then reconnect a client into the same slot")
+			return
+		end
+		check("old connection rejected", select(2, sdk.tell_connection(earlier, "[api-test] stale")) == "stale_connection")
+		local operator = { session_slot = peer, connection_id = connection_id }
+		check("old kick target rejected", select(2, sdk.kick(operator, earlier, "API stale target test")) == "stale_connection")
+	elseif action == "kick" then
+		local slot = tonumber(rest:match("^CONFIRM%s+(%d+)$") or "")
+		local target = slot and player_at(slot)
+		if not target then log("usage: /api_test kick CONFIRM <test-client-slot>"); return end
+		local ok, reason = sdk.kick({ session_slot = peer, connection_id = connection_id }, target, "API test kick")
+		check("test kick accepted", ok, reason)
+	elseif action == "events" then
+		for name, count in pairs(event_counts) do log("%s=%d", name, count) end
+	else
+		log("unknown action %s; use /api_test help", action)
+	end
+end
+
+local function on_started()
+	saved_connections, save_requests, event_counts = {}, {}, {}
+	check("operator test command", type(sdk.register_command(COMMAND, run, "operator", OWNER)) == "number")
+end
+
+local function save_result(ok, reason, detail, id)
+	if id and save_requests[id] then
+		save_requests[id] = nil
+		check("save result " .. id, ok, detail)
+	end
+	log("save=%s reason=%s detail=%s request=%s", tostring(ok), tostring(reason), tostring(detail), tostring(id))
+end
+
+function on_game_start()
+	if not coop or type(coop.is_dedicated) ~= "function" or not coop.is_dedicated() then return end
+	sdk = coop_srv_plugins
+	if not sdk then log("FAIL SDK module unavailable"); return end
+	local function subscribe(name, callback)
+		AddScriptCallback(name)
+		RegisterScriptCallback(name, callback)
+	end
+	for _, name in ipairs({ "coop_plugin_peer_connected", "coop_plugin_peer_disconnected", "coop_player_ready",
+		"coop_plugin_level_changed", "coop_plugin_map_ready", "coop_plugin_map_retired", "coop_plugin_player_died",
+		"coop_plugin_player_revived", "coop_plugin_command", "coop_events_lost" }) do
+		local event_name = name
+		subscribe(event_name, function(...)
+			if event_name == "coop_plugin_command" and select(3, ...) ~= COMMAND then return end
+			event_counts[event_name] = (event_counts[event_name] or 0) + 1
+			local args = {}
+			for i = 1, select("#", ...) do args[i] = tostring(select(i, ...)) end
+			if event_name == "coop_plugin_command" then args[4] = "[omitted]" end
+			log("event %s(%s)", event_name, table.concat(args, ", "))
+		end)
+	end
+	subscribe("coop_plugin_session_started", on_started)
+	subscribe("coop_plugin_world_saved", function(...) save_result(true, ...) end)
+	subscribe("coop_plugin_world_save_failed", function(...) save_result(false, ...) end)
+end
