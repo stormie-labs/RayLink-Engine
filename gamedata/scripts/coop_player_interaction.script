@@ -1,4 +1,23 @@
 local window
+local next_party_check = 0
+
+local function dedicated_party()
+	return coop and coop.party_state and coop.levels and coop.levels.split and coop.levels.split()
+end
+
+local function in_party(party, peer)
+	for _, id in ipairs(party.members) do
+		if id == peer then return true end
+	end
+	return false
+end
+
+local function peer_name(peer)
+	for _, player in ipairs(coop.players()) do
+		if player.id == peer then return player.nick end
+	end
+	return "#" .. tostring(peer)
+end
 local WINDOW_NAME = "UICoopPlayerInteraction"
 local function tr(key)
 	return game.translate_string("st_coop_interaction_" .. key)
@@ -74,7 +93,25 @@ function UICoopPlayerInteraction:Open(ticket, state, can_heal)
 	for _, control in ipairs(self.money_controls) do control:Show(false) end
 	self.wheel:Show(true)
 	self.title:Show(true)
-	self.actions = actions[state] or {}
+	self.actions = {}
+	for _, action in ipairs(actions[state] or {}) do self.actions[#self.actions + 1] = action end
+	if state == "alive" and dedicated_party() then
+		local party = coop.party_state()
+		local peer = coop.player_interaction_peer(ticket)
+		if peer then
+			if in_party(party, peer) then
+				self.actions[#self.actions + 1] = { id = "party_manage", label = "party_manage" }
+			elseif #party.members < 5 then
+				self.actions[#self.actions + 1] = { id = "party_invite", label = "party_invite" }
+			end
+		end
+	end
+	self:RenderWheel(can_heal)
+	self:ShowDialog(true)
+	Register_UI(WINDOW_NAME, "coop_player_interaction")
+end
+
+function UICoopPlayerInteraction:RenderWheel(can_heal)
 	self.can_heal = can_heal
 	local count = #self.actions
 	self.title:SetText(tr(count > 0 and "title" or "no_actions"))
@@ -89,11 +126,13 @@ function UICoopPlayerInteraction:Open(ticket, state, can_heal)
 			button:Enable(available)
 		end
 	end
-	self:ShowDialog(true)
-	Register_UI(WINDOW_NAME, "coop_player_interaction")
 end
 
 function UICoopPlayerInteraction:Close()
+	if self.party_invite_id then
+		coop.party_answer(self.party_invite_id, false)
+		self.party_invite_id = nil
+	end
 	if self.invite_id then
 		coop.player_invitation_answer(self.invite_id, false)
 		self.invite_id = nil
@@ -111,6 +150,35 @@ end
 function UICoopPlayerInteraction:Choose(index)
 	local action = self.actions[index]
 	if not self.ticket or not action or (action.needs_medkit and not self.can_heal) then return end
+	if action.id == "party_invite" then
+		local peer = coop.player_interaction_peer(self.ticket)
+		local submitted = peer and coop.party_invite(peer)
+		self:Close()
+		notify(submitted and "party_requested" or "party_unavailable")
+		return
+	end
+	if action.id == "party_manage" then
+		local party = coop.party_state()
+		local peer = coop.player_interaction_peer(self.ticket)
+		self.actions = { { id = "party_leave", label = "party_leave" } }
+		if in_party(party, peer) and party.leader == coop.self_id() then
+			self.actions[#self.actions + 1] = { id = "party_kick", label = "party_kick" }
+		end
+		self:RenderWheel(true)
+		self.title:SetText(tr("party_manage"))
+		return
+	end
+	if action.id == "party_leave" then
+		coop.party_leave()
+		self:Close()
+		return
+	end
+	if action.id == "party_kick" then
+		local peer = coop.player_interaction_peer(self.ticket)
+		if peer then coop.party_kick(peer) end
+		self:Close()
+		return
+	end
 	if action.id == "money" then
 		if not coop.player_interaction_peer(self.ticket) then self:Close() return end
 		self.money_open = true
@@ -147,7 +215,11 @@ function UICoopPlayerInteraction:ShowPrompt(title, status, accept, decline)
 end
 
 function UICoopPlayerInteraction:Submit()
-	if self.invite_id then
+	if self.party_invite_id then
+		coop.party_answer(self.party_invite_id, true)
+		self.party_invite_id = nil
+		self:Close()
+	elseif self.invite_id then
 		coop.player_invitation_answer(self.invite_id, true)
 		self.invite_id = nil
 		self:Close()
@@ -180,11 +252,11 @@ end
 
 function UICoopPlayerInteraction:OnKeyboard(dik, keyboard_action)
 	if keyboard_action == ui_events.WINDOW_KEY_PRESSED then
-		if dik == DIK_keys.DIK_ESCAPE or (not self.money_open and not self.invite_id and dik_to_bind(dik) == key_bindings.kUSE) then
+		if dik == DIK_keys.DIK_ESCAPE or (not self.money_open and not self.invite_id and not self.party_invite_id and dik_to_bind(dik) == key_bindings.kUSE) then
 			self:Close()
 			return true
 		end
-		if self.money_open or self.invite_id then
+		if self.money_open or self.invite_id or self.party_invite_id then
 			if dik == DIK_keys.DIK_RETURN or dik == DIK_keys.DIK_NUMPADENTER then
 				self:Submit()
 				return true
@@ -203,13 +275,13 @@ end
 
 function open(ticket, state, can_heal)
 	if not window then window = UICoopPlayerInteraction() end
-	if window.ticket then window:Close() end
+	if window:IsShown() then window:Close() end
 	window:Open(ticket, state, can_heal)
 end
 
 function invite(id, sender)
 	if not window then window = UICoopPlayerInteraction() end
-	if window.ticket or window.invite_id then window:Close() end
+	if window:IsShown() then window:Close() end
 	window.invite_id = id
 	window:ShowPrompt(tr("trade_invite"), sender, tr("accept"), tr("decline"))
 	window:ShowDialog(true)
@@ -228,4 +300,22 @@ function trade_closed(reason)
 	local labels = { "trade_done", "trade_declined", "trade_cancelled", "trade_unavailable", "trade_expired", "trade_failed" }
 	local key = labels[reason + 1]
 	if key then notify(key) end
+end
+
+function update_party(tg)
+	if tg < next_party_check and next_party_check - tg <= 250 then return end
+	next_party_check = tg + 250
+	if not dedicated_party() or not coop.is_active() or not coop_mode.is_player_mirror() then return end
+	local party = coop.party_state(true)
+	if party.result == 6 then notify("party_hostile") end
+	if window and window.party_invite_id and window.party_invite_id ~= party.invite_id then
+		window.party_invite_id = nil
+		window:Close()
+	end
+	if not party.invite_id or (window and window:IsShown()) then return end
+	if not window then window = UICoopPlayerInteraction() end
+	window.party_invite_id = party.invite_id
+	window:ShowPrompt(tr("party_prompt"), peer_name(party.inviter), tr("accept"), tr("decline"))
+	window:ShowDialog(true)
+	Register_UI(WINDOW_NAME, "coop_player_interaction")
 end

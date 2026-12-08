@@ -98,6 +98,7 @@ inline bool scope_row(Msg type, Scope& out)
 	case Msg::PlayerDied:
 	case Msg::PlayerRules:
 	// money (the world server's book), time, the emission
+	case Msg::PartyOp:
 	case Msg::ReqMoney:
 	case Msg::MoneyBalance:
 	case Msg::TimeSync:

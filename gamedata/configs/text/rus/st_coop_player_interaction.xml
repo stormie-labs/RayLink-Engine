@@ -29,4 +29,12 @@
 	<string id="st_coop_interaction_trade_expired"><text>Время на обмен истекло</text></string>
 	<string id="st_coop_interaction_trade_failed"><text>Сервер не смог завершить обмен</text></string>
 	<string id="st_coop_interaction_trade_requested"><text>Ждём ответа на приглашение к обмену</text></string>
+	<string id="st_coop_interaction_party_invite"><text>В отряд</text></string>
+	<string id="st_coop_interaction_party_manage"><text>Отряд</text></string>
+	<string id="st_coop_interaction_party_leave"><text>Выйти из отряда</text></string>
+	<string id="st_coop_interaction_party_kick"><text>Исключить</text></string>
+	<string id="st_coop_interaction_party_prompt"><text>Приглашение в отряд</text></string>
+	<string id="st_coop_interaction_party_requested"><text>Приглашение отправлено</text></string>
+	<string id="st_coop_interaction_party_unavailable"><text>Приглашение недоступно</text></string>
+	<string id="st_coop_interaction_party_hostile"><text>Враждебные фракции не могут быть в одном отряде</text></string>
 </string_table>

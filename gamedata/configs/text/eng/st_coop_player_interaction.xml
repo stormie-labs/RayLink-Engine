@@ -29,4 +29,12 @@
 	<string id="st_coop_interaction_trade_expired"><text>Trade timed out</text></string>
 	<string id="st_coop_interaction_trade_failed"><text>The server could not complete the trade</text></string>
 	<string id="st_coop_interaction_trade_requested"><text>Waiting for the player to accept the trade</text></string>
+	<string id="st_coop_interaction_party_invite"><text>Invite to squad</text></string>
+	<string id="st_coop_interaction_party_manage"><text>Squad</text></string>
+	<string id="st_coop_interaction_party_leave"><text>Leave squad</text></string>
+	<string id="st_coop_interaction_party_kick"><text>Remove player</text></string>
+	<string id="st_coop_interaction_party_prompt"><text>Squad invitation</text></string>
+	<string id="st_coop_interaction_party_requested"><text>Squad invitation sent</text></string>
+	<string id="st_coop_interaction_party_unavailable"><text>Squad invitation unavailable</text></string>
+	<string id="st_coop_interaction_party_hostile"><text>Hostile factions cannot share a squad</text></string>
 </string_table>

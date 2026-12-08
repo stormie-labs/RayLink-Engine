@@ -1,6 +1,7 @@
 #include "stdafx.h"
 #include "pch_script.h"
 #include "coop_join_impl.h"
+#include "coop_party.h"
 #include "coop_death.h"
 #include "coop_debug.h"
 #include "coop_manager.h"
@@ -525,6 +526,7 @@ void player_world_loaded(PeerId from, Reader&)
 	if (from != kHostPeer) // the host player's own process has his world up when his screen goes: nothing to wait for
 		guard_begin(from, it->second.proxy);
 	mgr().session().send(from, Lane::Reliable, Msg::JoinComplete, Writer());
+	party::on_ready(from);
 	if (from != kHostPeer && from < kMaxPeerSlots)
 	{
 		const u64 generation = g_completed_joins[from] = ++g_join_serial;

@@ -150,6 +150,7 @@ enum class Msg : uint16_t
 	DialogPhrases = 0x0183, // host -> client: available phrases
 	DialogSelect = 0x0184, // client -> host: chosen phrase
 	TradeOp = 0x0185,
+	PartyOp = 0x0186,
 
 	// Mod layer (0x0190-0x019F)
 	MoneyBalance = 0x0190, // host -> the player it belongs to: u32 balance, u32 acked seq, a note (coop_ledger.h)

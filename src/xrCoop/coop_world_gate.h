@@ -171,6 +171,7 @@ inline Need need_of(Msg type)
 	case Msg::DialogUnlock:
 	case Msg::DialogPhrases:
 	case Msg::DialogSelect:
+	case Msg::PartyOp:
 	case Msg::TradeOp:
 	case Msg::CheckpointClaim:
 	case Msg::RestRequest:

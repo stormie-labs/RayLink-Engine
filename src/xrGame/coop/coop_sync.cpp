@@ -13,6 +13,7 @@
 #include "coop_events.h"
 #include "coop_requests.h"
 #include "coop_dialog.h"
+#include "coop_party.h"
 #include "coop_trade.h"
 #include "coop_survival.h"
 #include "coop_presence.h"
@@ -124,6 +125,7 @@ const ServerInstall kInstallServer[] = {
 	&events::install_server,
 	&requests::install_server,
 	&dialog::install_server,
+	&party::install_server,
 	&trade::install_server,
 	&money::install_server,
 	&survival::install_server,
@@ -150,6 +152,7 @@ const ClientInstall kInstallClient[] = {
 	&events::install_client,
 	&requests::install_client,
 	&dialog::install_client,
+	&party::install_client,
 	&trade::install_client,
 	&money::install_client,
 	&survival::install_client,
@@ -177,6 +180,7 @@ const Step kSessionStart[] = {
 	&events::reset,
 	&requests::reset,
 	&dialog::reset,
+	&party::reset,
 	&trade::reset,
 	&money::on_session_started, // characters from the save keep full allowances
 	&survival::reset,
@@ -199,6 +203,7 @@ const PeerStep kPeerLeft[] = {
 	&players::on_peer_left,
 	&entities::on_peer_left,
 	&dialog::on_peer_left,
+	&party::on_peer_left,
 	&trade::on_peer_left,
 	&money::on_peer_left,
 	&requests::on_peer_left, // his queued spawn requests
@@ -210,6 +215,7 @@ const PeerStep kPeerLeft[] = {
 };
 
 const Step kReset[] = {
+	&party::reset,
 	&vehicles::session_over, // the cars clients drove parked, their proxies on their feet, the seat table forgotten
 	&vehicles::ride_session_over, // a passenger seated in this world stands up, the ride is forgotten
 	&npc_ai::viewers_clear, // the scheduler looks at the host's camera alone again
@@ -270,6 +276,7 @@ const FrameStep kFrame[] = {
 	{"vehicles::ride_frame", Gate::Up, &vehicles::ride_frame}, // a passenger follows his seat, after objects::frame posed the copy of the car
 	{"requests::frame", Gate::Always, &requests::frame},
 	{"dialog::frame", Gate::Up, &dialog::frame},
+	{"party::frame", Gate::Always, &party::frame},
 	{"trade::frame", Gate::Up, &trade::frame},
 	{"money::frame", Gate::Always, &money::frame},
 	{"worldstate::frame", Gate::Always, &worldstate::frame},

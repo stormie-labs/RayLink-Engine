@@ -110,6 +110,7 @@ constexpr RateRule kClientRateRules[] = {
 	{Msg::ItemState, 4096, 10},
 	// One deal per press of the Sell, Buy or donate control (coop_trade.cpp:645): a human, estimate 8 presses in the first
 	// second then 5 a second, 4 x that.
+	{Msg::PartyOp, 8, 500},
 	{Msg::TradeOp, 32, 50},
 	// Pushes of bodies in contact: one per body per 100 ms (kPushIntervalMs, coop_objects.cpp:68, :897), estimate 3 bodies =
 	// 30 a second and a pile of 8 in a check, 4 x the rate. Uses, artefact activations and throws are single presses.

@@ -4,7 +4,7 @@
 
 namespace coop::consent
 {
-enum class Kind : uint8_t { Trade = 1 };
+enum class Kind : uint8_t { Trade = 1, Party = 2 };
 enum class State : uint8_t { Pending, Accepted, Declined, Cancelled, Expired };
 
 // The transport supplies the sender. The recipient alone can answer an invitation.

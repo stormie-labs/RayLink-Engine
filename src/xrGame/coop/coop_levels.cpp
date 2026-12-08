@@ -1,6 +1,7 @@
 #include "stdafx.h"
 #include "pch_script.h"
 #include "coop_levels.h"
+#include "coop_party.h"
 #include "coop_entities.h"
 #include "coop_manager.h"
 #include "srv/coop_dedicated.h"
@@ -317,6 +318,7 @@ void host_player_moves(PeerId peer, LevelId target)
 {
 	if (!mgr().is_host() || !split())
 		return;
+	party::on_level_change(peer);
 	host_seat(peer, target, false);
 }
 

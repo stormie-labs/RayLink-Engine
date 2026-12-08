@@ -28,6 +28,11 @@
 
 #include "inventory_item.h"
 #include "inventory.h"
+#include "coop/coop_join.h"
+#include "coop/coop_survival.h"
+#include "coop/coop_world.h"
+#include "coop/coop_levels.h"
+#include "coop/coop_party.h"
 
 #include <ai/monsters/poltergeist/poltergeist.h>
 
@@ -103,7 +108,11 @@ void CHUDRecon::Update(const SPickParam& pp)
 
 					if (our_inv_owner && others_inv_owner)
 					{
-						switch (RELATION_REGISTRY().GetRelationType(others_inv_owner, our_inv_owner))
+						const bool player = coop::world::avatar_peer(O->ID()) != coop::kInvalidPeer;
+						const bool faction_enemy = player && coop::levels::split() &&
+						    coop::party::factions_hostile(our_inv_owner->Community(), others_inv_owner->Community());
+						switch (faction_enemy ? ALife::eRelationTypeEnemy :
+						    RELATION_REGISTRY().GetRelationType(others_inv_owner, our_inv_owner))
 						{
 						case ALife::eRelationTypeEnemy:
 							color = C_ON_ENEMY;
@@ -119,7 +128,13 @@ void CHUDRecon::Update(const SPickParam& pp)
 						if (fuzzyShowInfo > 0.5f)
 						{
 							CStringTable strtbl;
-							line1 = strtbl.translate(others_inv_owner->Name()).c_str();
+							if (player)
+							{
+								player_name = coop::survival::nick_of(coop::join::to_host(O->ID()));
+								line1 = player_name.c_str();
+							}
+							else
+								line1 = strtbl.translate(others_inv_owner->Name()).c_str();
 							line2 = strtbl.translate(others_inv_owner->CharacterInfo().Community().id()).c_str();
 						}
 					}

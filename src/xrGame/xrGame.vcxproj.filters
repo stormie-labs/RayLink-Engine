@@ -7841,6 +7841,9 @@
     <ClCompile Include="coop\coop_events.cpp">
       <Filter>Coop</Filter>
     </ClCompile>
+    <ClCompile Include="coop\coop_party.cpp">
+      <Filter>Coop</Filter>
+    </ClCompile>
     <ClCompile Include="coop\coop_trade.cpp">
       <Filter>Coop</Filter>
     </ClCompile>

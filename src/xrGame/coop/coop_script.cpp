@@ -15,6 +15,7 @@
 #include "coop_dialog.h" // dialog::host_talk_holder
 #include "coop_requests.h" // requests::lua_explode_as, lua_lease_ids, lua_lease_waiting
 #include "coop_writer.h" // writing::lua_writes
+#include "coop_party.h"
 #include "coop_trade.h" // trade::lua_search_window, lua_trade_deal
 #include "coop_money.h" // the tables of the other modules: their register_lua
 #include "coop_router.h"
@@ -2629,6 +2630,11 @@ void register_raw(lua_State* L)
 		{"bleed_left", &l_bleed_left},
 		{"player_interaction_select", &l_player_interaction_select},
 		{"player_interaction_close", &l_player_interaction_close},
+		{"party_invite", &party::lua_invite},
+		{"party_answer", &party::lua_answer},
+		{"party_leave", &party::lua_leave},
+		{"party_kick", &party::lua_kick},
+		{"party_state", &party::lua_state},
 		{"player_interaction_peer", &l_player_interaction_peer},
 		{"player_interaction_trade", &l_player_interaction_trade},
 		{"player_invitation_answer", &l_player_invitation_answer},

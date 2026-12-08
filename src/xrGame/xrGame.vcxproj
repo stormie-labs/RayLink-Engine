@@ -2228,6 +2228,7 @@
     <ClCompile Include="coop\hostplay\coop_hostplay_mode.cpp" />
     <ClCompile Include="coop\srv\coop_srv_mode.cpp" />
     <ClCompile Include="coop\coop_events.cpp" />
+    <ClCompile Include="coop\coop_party.cpp" />
     <ClCompile Include="coop\coop_trade.cpp" />
     <ClCompile Include="coop\coop_dialog.cpp" />
     <ClCompile Include="coop\coop_story.cpp" />

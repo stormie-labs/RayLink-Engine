@@ -1,6 +1,7 @@
 // Anomaly Coop — presence of other players. See coop_presence.h.
 #include "stdafx.h"
 #include "coop_presence.h"
+#include "coop_party.h"
 #include "coop_survival.h"
 #include "coop_manager.h"
 #include "xrCoop/coop_mode.h"
@@ -765,7 +766,7 @@ void build_tags()
 	const Fvector& cam = Device.vCameraPosition;
 	for (const survival::PlayerRef& p : g_tag_players)
 	{
-		if (p.self)
+		if (p.self || !party::client_shows_peer(p.peer))
 			continue;
 		CGameObject* o = world::object_here(p.local_id);
 		if (!o || !o->getVisible())

@@ -534,14 +534,17 @@ void host_make_new_character(PeerId from, const PeerInfo& p, const CharChoiceMsg
 		return;
 	}
 
-	// The faction is part of creating the world, a joining client does not choose it: the character gets the world's
-	// faction. What the client sent in m.faction is only logged, never used - not for the plan,
-	// not for set_faction, not for host_make_character.
-	const std::string faction =
+	// Dedicated validates the requested community and the Lua start/loadout rules.
+	const bool choose_faction = g_coop_dedicated && !exact;
+	const std::string faction = choose_faction ? m.faction :
 	    newchar::character_faction(coop::game::world_faction(), host_actor_faction(), m.faction);
-	if (m.faction != faction)
-		::Msg("! [coop] '%s' sent %s, the world's faction is %s: ignored", p.nick.c_str(), m.faction.c_str(),
-		    faction.c_str());
+	if (choose_faction && (!char_name_valid(faction) ||
+	    CHARACTER_COMMUNITY::IdToIndex(shared_str(faction.c_str()), NO_COMMUNITY_INDEX, true) == NO_COMMUNITY_INDEX))
+	{
+		++g_char.choices_refused;
+		host_ask_again(from, p, "faction");
+		return;
+	}
 
 	const std::string buy = newchar::buy_csv(m);
 	auto push_choice = [&](lua_State* L) {

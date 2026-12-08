@@ -23,6 +23,7 @@ private:
 
 	LPCSTR line1;
 	LPCSTR line2;
+	xr_string player_name;
 
 	float fuzzyShowInfo;
 

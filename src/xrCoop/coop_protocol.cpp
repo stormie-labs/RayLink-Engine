@@ -143,6 +143,7 @@ const char* msg_name(Msg type)
 	case Msg::DialogUnlock: return "DialogUnlock";
 	case Msg::DialogPhrases: return "DialogPhrases";
 	case Msg::DialogSelect: return "DialogSelect";
+	case Msg::PartyOp: return "PartyOp";
 	case Msg::TradeOp: return "TradeOp";
 
 	case Msg::MoneyBalance: return "MoneyBalance";
@@ -324,6 +325,7 @@ MsgSender msg_sender(Msg type)
 	case Msg::Relation:
 	case Msg::Progress:
 	case Msg::DialogUnlock:
+	case Msg::PartyOp:
 	case Msg::TradeOp:
 	case Msg::SyncSet: // a client's own data to the host (checked there), the host's changes to clients
 	case Msg::Tunnel: // both ways over the trunk; the host's process takes it from its bridge only
