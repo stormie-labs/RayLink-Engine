@@ -1,5 +1,4 @@
 #include "stdafx.h"
-#include "../RayLinkFsr/Scene.h"
 
 void CRenderTarget::phase_lut()
 {
@@ -9,8 +8,8 @@ void CRenderTarget::phase_lut()
 
 	float d_Z = EPS_S;
 	float d_W = 1.0f;
-	float w = float(RayLinkFsr::SceneWidth());
-	float h = float(RayLinkFsr::SceneHeight());
+	float w = float(Device.dwRenderWidth);
+	float h = float(Device.dwRenderHeight);
 
 	Fvector2 p0, p1;
 #if defined(USE_DX10) || defined(USE_DX11)	
@@ -49,6 +48,11 @@ void CRenderTarget::phase_lut()
 	RCache.Render(D3DPT_TRIANGLELIST, Offset, 0, 4, 0, 2);
 	
 #if defined(USE_DX10) || defined(USE_DX11)
-	HW.pContext->CopyResource(rt_Generic_0->pTexture->surface_borrow(), dest_rt->pTexture->surface_borrow());
+#ifdef USE_DX11
+	post_result(dest_rt); // ping-pong in the post chain (r4_post_pingpong)
+#else
+	HW.pContext->CopyResource(rt_Generic_0->pTexture->surface_get(), dest_rt->pTexture->surface_get());
+	svp_copy_end(SVP_CP_TAIL);
+#endif
 #endif
 };

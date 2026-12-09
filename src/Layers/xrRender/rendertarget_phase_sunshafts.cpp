@@ -1,5 +1,4 @@
 #include "stdafx.h"
-#include "../RayLinkFsr/Scene.h"
 
 void CRenderTarget::phase_sunshafts()
 {
@@ -16,8 +15,8 @@ void CRenderTarget::phase_sunshafts()
 		Fvector2 uv0;
 	};
 
-	float _w = float(RayLinkFsr::SceneWidth());
-	float _h = float(RayLinkFsr::SceneHeight());
+	float _w = float(Device.dwRenderWidth);
+	float _h = float(Device.dwRenderHeight);
 	//float	ddw = 1.f / _w;
 	//float	ddh = 1.f / _h;
 	p0.set(.5f / _w, .5f / _h);
@@ -201,6 +200,8 @@ void CRenderTarget::phase_sunshafts()
 
 	RCache.set_Stencil(FALSE);
 #if defined(USE_DX10) || defined(USE_DX11)
-	HW.pContext->CopyResource(rt_Generic_0->pTexture->surface_borrow(), rt_Generic->pTexture->surface_borrow());
+	svp_copy_begin(SVP_CP_TAIL, rt_copy_bytes(rt_Generic_0));
+	HW.pContext->CopyResource(rt_Generic_0->pTexture->surface_get(), rt_Generic->pTexture->surface_get());
+	svp_copy_end(SVP_CP_TAIL);
 #endif
 };

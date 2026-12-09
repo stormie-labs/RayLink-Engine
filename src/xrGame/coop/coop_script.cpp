@@ -1,8 +1,6 @@
 #include "stdafx.h"
 #include "pch_script.h"
 #include "coop_script.h"
-#include "coop_inventory_query.h"
-#include "coop_voice.h"
 
 #include "coop_manager.h"
 #include "coop_net.h"
@@ -12,6 +10,7 @@
 #include "coop_story.h"
 #include "coop_survival.h"
 #include "coop_players.h" // players::avatar_safemode (coop_equip.cpp)
+#include "coop_voice.h"
 #include "coop_instrument.h"
 #include "coop_dialog.h" // dialog::host_talk_holder
 #include "coop_requests.h" // requests::lua_explode_as, lua_lease_ids, lua_lease_waiting
@@ -653,6 +652,153 @@ int l_self_id()
 // A number 0 .. 0xffffffff, fractions kept (each caller checks its own range and wholeness).
 bool arg_id(lua_State* L, int idx, lua_Number& out) { return lua_api::arg_number_in(L, idx, 0.0, double(0xffffffffu), out); }
 
+int l_voice_speaking(lua_State* L)
+{
+	lua_Number id = 0;
+	if (!arg_id(L, 1, id) || id > 0xffff)
+	{
+		lua_pushboolean(L, false);
+		return 1;
+	}
+	lua_pushboolean(L, voice::is_speaking(u16(id)));
+	return 1;
+}
+
+int l_voice_peer_speaking(lua_State* L)
+{
+	double peer = 0;
+	if (!mgr().active() || !lua_api::arg_whole(L, 1, 0, double(kInvalidPeer - 1), peer))
+	{
+		lua_pushboolean(L, false);
+		return 1;
+	}
+	const PeerId id = PeerId(peer);
+	const bool known = id == mgr().self() || mgr().session().peer(id) != nullptr;
+	lua_pushboolean(L, known && voice::is_peer_speaking(id));
+	return 1;
+}
+
+int l_voice_self_speaking(lua_State* L)
+{
+	lua_pushboolean(L, voice::is_local_speaking());
+	return 1;
+}
+
+int l_voice_tune_radio(lua_State* L)
+{
+	double item = 0, frequency = 0;
+	const bool valid = lua_api::arg_whole(L, 1, 0, double(kNoId), item) &&
+		lua_api::arg_whole(L, 2, 0, double(voice_radio::kMaxFrequency), frequency);
+	lua_pushboolean(L, valid && voice::tune_radio(u16(item), u16(frequency)));
+	return 1;
+}
+
+int l_voice_radio_panel_requested(lua_State* L)
+{
+	lua_pushboolean(L, voice::take_radio_panel_request());
+	return 1;
+}
+
+int l_voice_radio_status(lua_State* L)
+{
+	lua_createtable(L, 0, 8);
+	lua_pushboolean(L, voice::radio_transmitting()); lua_setfield(L, -2, "tx");
+	lua_pushinteger(L, voice::radio_signal()); lua_setfield(L, -2, "signal");
+	lua_pushinteger(L, voice::microphone_db()); lua_setfield(L, -2, "level");
+	lua_pushinteger(L, voice::speech_range()); lua_setfield(L, -2, "range");
+	lua_pushinteger(L, voice::radio_tuned_frequency()); lua_setfield(L, -2, "tuned_frequency");
+	lua_pushinteger(L, voice::radio_effective_frequency()); lua_setfield(L, -2, "effective_frequency");
+	lua_pushinteger(L, voice::radio_event()); lua_setfield(L, -2, "event");
+	return 1;
+}
+
+int l_voice_radio_set_events(lua_State* L)
+{
+	if (!lua_isboolean(L, 1) || !lua_isboolean(L, 2))
+	{
+		lua_pushboolean(L, false);
+		return 1;
+	}
+	lua_pushboolean(L, voice::set_radio_events(lua_toboolean(L, 1) != 0, lua_toboolean(L, 2) != 0));
+	return 1;
+}
+
+int l_voice_radio_steps(lua_State* L)
+{
+	lua_pushinteger(L, voice::take_radio_steps());
+	return 1;
+}
+
+int l_voice_peer_radio_speaking(lua_State* L)
+{
+	double peer = 0;
+	lua_pushboolean(L, lua_api::arg_whole(L, 1, 0, double(kMaxPeerSlots - 1), peer) &&
+		voice::is_peer_radio_speaking(PeerId(peer)));
+	return 1;
+}
+
+int l_voice_calibration_capture(lua_State* L)
+{
+	voice::set_calibration_capture(lua_toboolean(L, 1) != 0);
+	return 0;
+}
+
+int l_voice_player_volume(lua_State* L)
+{
+	double peer = 0;
+	if (!mgr().active() || !lua_api::arg_whole(L, 1, 0, double(kInvalidPeer - 1), peer))
+	{
+		lua_pushnil(L);
+		return 1;
+	}
+	const PeerId id = PeerId(peer);
+	if (id != mgr().self() && !mgr().session().peer(id))
+	{
+		lua_pushnil(L);
+		return 1;
+	}
+	lua_pushnumber(L, lua_Number(voice::player_volume(id)));
+	return 1;
+}
+
+int l_voice_set_player_volume(lua_State* L)
+{
+	double peer = 0, volume = 0;
+	if (!mgr().active() || !lua_api::arg_whole(L, 1, 0, double(kInvalidPeer - 1), peer) ||
+		!lua_api::arg_whole(L, 2, 0, 200, volume))
+	{
+		lua_pushboolean(L, 0);
+		return 1;
+	}
+	const PeerId id = PeerId(peer);
+	const bool known = id == mgr().self() || mgr().session().peer(id) != nullptr;
+	lua_pushboolean(L, known && voice::set_player_volume(id, int(volume)));
+	return 1;
+}
+
+int l_voice_devices(lua_State* L)
+{
+	const bool input = lua_toboolean(L, 1) != 0;
+	const u32 count = input ? voice::input_device_count() : voice::output_device_count();
+	lua_createtable(L, int(count) + 1, 0);
+	lua_createtable(L, 0, 2);
+	lua_pushnumber(L, -1); lua_setfield(L, -2, "id");
+	lua_pushstring(L, "Windows default"); lua_setfield(L, -2, "name");
+	lua_rawseti(L, -2, 1);
+	int table_index = 1;
+	for (u32 i = 0; i < count; ++i)
+	{
+		char name[256]{};
+		const bool ok = input ? voice::input_device_name(i, name, sizeof(name)) : voice::output_device_name(i, name, sizeof(name));
+		if (!ok) continue;
+		lua_createtable(L, 0, 2);
+		lua_pushnumber(L, i); lua_setfield(L, -2, "id");
+		lua_pushstring(L, name); lua_setfield(L, -2, "name");
+		lua_rawseti(L, -2, ++table_index);
+	}
+	return 1;
+}
+
 // Whether the host's seat is a player (xrCoop/coop_roster.h). A host knows its own (a dedicated host's is not), a client from peer 0's
 // row (Welcome flags HostSeatPlays); a session with no row 0 (a map server's) counts as an ordinary host. The rule of
 // roster::host_plays_in, read from the session's own row 0 without copying its rows.
@@ -888,8 +1034,7 @@ int l_owners_known(lua_State* L)
 }
 
 // Ids on the wire are in host numbering; only the pair (0, my proxy) differs on a client.
-template <typename Translate>
-int translate_id(lua_State* L, Translate translate)
+int l_to_host_id(lua_State* L)
 {
 	lua_Number v = 0;
 	if (!arg_id(L, 1, v) || v > 0xffff)
@@ -897,13 +1042,21 @@ int translate_id(lua_State* L, Translate translate)
 		lua_pushnil(L);
 		return 1;
 	}
-	const u16 id = u16(v);
-	lua_pushnumber(L, lua_Number(net::client() ? translate(id) : id));
+	lua_pushnumber(L, lua_Number(net::client() ? join::to_host(u16(v)) : u16(v)));
 	return 1;
 }
 
-int l_to_host_id(lua_State* L) { return translate_id(L, join::to_host); }
-int l_to_local_id(lua_State* L) { return translate_id(L, join::to_local); }
+int l_to_local_id(lua_State* L)
+{
+	lua_Number v = 0;
+	if (!arg_id(L, 1, v) || v > 0xffff)
+	{
+		lua_pushnil(L);
+		return 1;
+	}
+	lua_pushnumber(L, lua_Number(net::client() ? join::to_local(u16(v)) : u16(v)));
+	return 1;
+}
 
 int send_fail(lua_State* L, const char* why, PeerId recent_departure = kHostPeer, const char* event = nullptr)
 {
@@ -1115,8 +1268,9 @@ int l_stash_get(lua_State* L)
 	return 1;
 }
 
-// coop.world_epoch() -> the session's world number, or nil outside a session. A load that continues it keeps the stash
-// for that number; coop_mods_pdata reads it back only in that world.
+// coop.world_epoch() -> number, or nil outside a session. Build 56: the number of the world this machine is in (a client:
+// the one its session told the host; the world server: the one it runs). A load that continues a world keeps what a script
+// stashed for it under this number (coop_mods_pdata), and the script reads it back only in that world.
 int l_world_epoch(lua_State* L)
 {
 	if (!mgr().active())
@@ -1129,8 +1283,9 @@ int l_world_epoch(lua_State* L)
 	return 1;
 }
 
-// coop.condition_carried() -> whether the engine kept the client's wounds, alcohol and timed boosters through this load.
-// Scripts must not reapply their booster list over the carried condition (players::condition_carry_take).
+// coop.condition_carried() -> bool. Build 56: true on a client whose condition in this world (wounds, alcohol, boosters
+// with their seconds ...) is the one this process held through the load (players::condition_carry_take). The scripts'
+// own booster list is then not applied on top (coop_core_player): the engine's is the exact one.
 int l_condition_carried(lua_State* L)
 {
 	lua_pushboolean(L, mgr().active() && players::condition_carried() ? 1 : 0);
@@ -2013,6 +2168,19 @@ void register_raw(lua_State* L)
 {
 	g_mode_stamp.bump(); // a new Lua state: a level starts or is loaded
 	static const luaL_Reg fns[] = {
+		{"voice_speaking", &l_voice_speaking},
+		{"voice_peer_speaking", &l_voice_peer_speaking},
+		{"voice_self_speaking", &l_voice_self_speaking},
+		{"voice_tune_radio", &l_voice_tune_radio},
+		{"voice_radio_panel_requested", &l_voice_radio_panel_requested},
+		{"voice_radio_steps", &l_voice_radio_steps},
+		{"voice_radio_status", &l_voice_radio_status},
+		{"voice_radio_set_events", &l_voice_radio_set_events},
+		{"voice_peer_radio_speaking", &l_voice_peer_radio_speaking},
+		{"voice_calibration_capture", &l_voice_calibration_capture},
+		{"voice_player_volume", &l_voice_player_volume},
+		{"voice_set_player_volume", &l_voice_set_player_volume},
+		{"voice_devices", &l_voice_devices},
 		{"players", &l_players},
 		{"server_link", &l_server_link},
 		{"has_host_rights", &l_has_host_rights},
@@ -2039,8 +2207,6 @@ void register_raw(lua_State* L)
 		{"event_tick", &l_event_tick}, // weapon riders bound to the instance (scripts\coop_mods_item_state)
 		{"released_after", &l_released_after},
 		{"release_serial", &l_release_serial},
-		{"inventory_item_names", &inventory_query::lua_item_names},
-		{"current_entity_name", &inventory_query::lua_current_name},
 		{"session_info", &l_session_info},
 		{"prepare_session", &l_prepare_session},
 		{"host", &l_host},
@@ -2089,7 +2255,6 @@ void register_raw(lua_State* L)
 	register_layers_lua(L); // the layers' own tables: the server's srv.* (srv/coop_srv_script.cpp)
 	debug::register_lua(L); // coop.debug.* (coop_debug.h)
 	objects::register_lua(L); // coop.loop_path, coop.loop_path_rule (coop_objects.h)
-	voice::register_lua(L);
 	vehicles::register_lua(L); // coop.vehicle.status / exit (coop_vehicles.h)
 	progress::register_lua(L); // coop.progress.* (coop_progress.h)
 	items::register_lua(L); // coop.items.set_initial(id, t) (coop_initial_state.h)

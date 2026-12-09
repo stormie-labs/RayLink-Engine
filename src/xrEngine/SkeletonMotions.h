@@ -171,6 +171,9 @@ DEFINE_VECTOR(CMotion, MotionVec, MotionVecIt);
 DEFINE_VECTOR(MotionVec*, BoneMotionsVec, BoneMotionsVecIt);
 DEFINE_MAP(shared_str, MotionVec, BoneMotionMap, BoneMotionMapIt);
 
+// bone mismatch detail from the last failed motion bind, the model fatal prompt reads it
+extern ENGINE_API string2048 g_motions_bind_fail_reason;
+
 // partition
 class ENGINE_API CPartDef
 {
@@ -220,6 +223,8 @@ struct ENGINE_API motions_value
 {
 	accel_map m_motion_map; // motion associations
 	accel_map m_cycle; // motion data itself (shared)
+	// m_cycle by its names' shared string (one per text): the same answers as m_cycle.find, no string compares
+	xr_unordered_flat_map<const void*, u16> m_cycle_index;
 	accel_map m_fx; // motion data itself (shared)
 	CPartition m_partition; // partition
 	// Anomaly Coop: atomic. The main thread, the spawn-prefetch thread and the prefetch task all take and drop
@@ -323,6 +328,12 @@ public:
 	{
 		VERIFY(p_);
 		return &p_->m_cycle;
+	}
+
+	const xr_unordered_flat_map<const void*, u16>* cycle_index()
+	{
+		VERIFY(p_);
+		return &p_->m_cycle_index;
 	}
 
 	accel_map* fx()

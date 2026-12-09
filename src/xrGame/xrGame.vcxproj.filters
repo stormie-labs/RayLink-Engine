@@ -1,4 +1,4 @@
-<?xml version="1.0" encoding="utf-8"?>
+﻿<?xml version="1.0" encoding="utf-8"?>
 <Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup>
     <Filter Include="coop">
@@ -2629,6 +2629,9 @@
       <Filter>Coop</Filter>
     </ClInclude>
     <ClInclude Include="coop\coop_sound.h">
+      <Filter>Coop</Filter>
+    </ClInclude>
+    <ClInclude Include="coop\coop_voice.h">
       <Filter>Coop</Filter>
     </ClInclude>
     <ClInclude Include="coop\coop_objects.h">
@@ -5367,7 +5370,7 @@
     <ClInclude Include="console_registrator.h">
       <Filter>AI\AScript\ScriptClasses\Console</Filter>
     </ClInclude>
-    <ClInclude Include="shader_bus_script.h">
+    <ClInclude Include="svp_optic_config_script.h">
       <Filter>AI\AScript\ScriptClasses\Console</Filter>
     </ClInclude>
     <ClInclude Include="base_client_classes.h">
@@ -5938,6 +5941,9 @@
       <Filter>Core\Client\Objects\items &amp; weapons\Weapons\Custom Weapon\Weapon Generic</Filter>
     </ClInclude>
     <ClInclude Include="Weapon.h">
+      <Filter>Core\Client\Objects\items &amp; weapons\Weapons\Custom Weapon\Weapon Generic</Filter>
+    </ClInclude>
+    <ClInclude Include="svp_mags.h">
       <Filter>Core\Client\Objects\items &amp; weapons\Weapons\Custom Weapon\Weapon Generic</Filter>
     </ClInclude>
     <ClInclude Include="WeaponAmmo.h">
@@ -7338,6 +7344,12 @@
     <ClInclude Include="UICursor.h">
       <Filter>UI\Cursor</Filter>
     </ClInclude>
+    <ClInclude Include="camera_flight.h">
+      <Filter>Core\Common\Console Commands</Filter>
+    </ClInclude>
+    <ClInclude Include="gamepad.h">
+      <Filter>UI\Cursor</Filter>
+    </ClInclude>
     <ClInclude Include="ui\UIGameTutorial.h">
       <Filter>UI\Tutorial</Filter>
     </ClInclude>
@@ -7800,6 +7812,9 @@
       <Filter>Coop</Filter>
     </ClCompile>
     <ClCompile Include="coop\coop_sound.cpp">
+      <Filter>Coop</Filter>
+    </ClCompile>
+    <ClCompile Include="coop\coop_voice.cpp">
       <Filter>Coop</Filter>
     </ClCompile>
     <ClCompile Include="coop\coop_objects.cpp">
@@ -9263,7 +9278,7 @@
     <ClCompile Include="console_registrator_script.cpp">
       <Filter>AI\AScript\ScriptClasses\Console</Filter>
     </ClCompile>
-    <ClCompile Include="shader_bus_script.cpp">
+    <ClCompile Include="svp_optic_config_script.cpp">
       <Filter>AI\AScript\ScriptClasses\Console</Filter>
     </ClCompile>
     <ClCompile Include="base_client_classes_script.cpp">
@@ -9785,6 +9800,12 @@
     <ClCompile Include="Weapon.cpp">
       <Filter>Core\Client\Objects\items &amp; weapons\Weapons\Custom Weapon\Weapon Generic</Filter>
     </ClCompile>
+    <ClCompile Include="svp_weapon.cpp">
+      <Filter>Core\Client\Objects\items &amp; weapons\Weapons\Custom Weapon\Weapon Generic</Filter>
+    </ClCompile>
+    <ClCompile Include="svp_mags.cpp">
+      <Filter>Core\Client\Objects\items &amp; weapons\Weapons\Custom Weapon\Weapon Generic</Filter>
+    </ClCompile>
     <ClCompile Include="WeaponDispersion.cpp">
       <Filter>Core\Client\Objects\items &amp; weapons\Weapons\Custom Weapon\Weapon Generic</Filter>
     </ClCompile>
@@ -10245,6 +10266,9 @@
       <Filter>Core\Client\Spectator\Cameras</Filter>
     </ClCompile>
     <ClCompile Include="console_commands.cpp">
+      <Filter>Core\Common\Console Commands</Filter>
+    </ClCompile>
+    <ClCompile Include="camera_flight.cpp">
       <Filter>Core\Common\Console Commands</Filter>
     </ClCompile>
     <ClCompile Include="console_commands_mp.cpp">
@@ -11339,6 +11363,9 @@
     <ClCompile Include="UICursor.cpp">
       <Filter>UI\Cursor</Filter>
     </ClCompile>
+    <ClCompile Include="gamepad.cpp">
+      <Filter>UI\Cursor</Filter>
+    </ClCompile>
     <ClCompile Include="ui\UIGameTutorial.cpp">
       <Filter>UI\Tutorial</Filter>
     </ClCompile>
@@ -11633,8 +11660,17 @@
     </CustomBuild>
   </ItemGroup>
   <ItemGroup>
-    <ClCompile Include="coop\coop_voice.cpp" />
-    <ClCompile Include="coop\coop_voice_lua.cpp" />
-    <ClInclude Include="coop\coop_voice.h" />
+    <ClInclude Include="shader_bus_script.h">
+      <Filter>AI\AScript\ScriptClasses\Console</Filter>
+    </ClInclude>
+    <ClCompile Include="shader_bus_script.cpp">
+      <Filter>AI\AScript\ScriptClasses\Console</Filter>
+    </ClCompile>
+  </ItemGroup>
+  <ItemGroup>
+
+  </ItemGroup>
+  <ItemGroup>
+
   </ItemGroup>
 </Project>

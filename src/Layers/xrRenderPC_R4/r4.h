@@ -119,6 +119,11 @@ public:
 		
 		// HDR10
 		u32 dx11_hdr10 : 1;
+		// HDR output's scene highlights (r4_hdr_scene): combine_2 writes the scene's brightness to rt_nextray_hdr_scene
+		u32 nextray_hdr_scene : 1;
+
+		// Temporal upscaler in use (EUpscalerType)
+		u32 upscaler : 2;
 		
 		float forcegloss_v;
 	} o;
@@ -171,7 +176,9 @@ public:
 	CModelPool* Models;
 	CWallmarksEngine* Wallmarks;
 
-	CRenderTarget* Target; // Render-target
+	CRenderTarget* Target; // Render-target (currently active, set by SetActive)
+	CRenderTarget* TargetMain; // full-screen main viewport
+	CRenderTarget* TargetSVP; // second viewport (square) for true PiP, created lazily on first SVP use
 
 	CLight_DB Lights;
 	SMAP_Allocator LP_smap_pool;
@@ -187,6 +194,20 @@ public:
 	float o_sun;
 
 	bool m_bMakeAsyncSS;
+
+	// Upscaler: sub-pixel jitter for the frame being rendered, consumed by the ssfx_jitter shader constant
+	bool upscale_jitter_on;
+	Fvector2 upscale_jitter_ndc;
+	// The jitter of the frame before in render pixels, 0 when it wasn't upscaled (3D scope frames, upscaler off): for
+	// shaders that read the previous frame's scene (3DSS's lens magnifies rt_Generic_temp, copied in the frame before)
+	Fvector2 upscale_jitter_prev_px;
+	// 3DSS lenses drawn after the upscaler (r4_upscaler_scope_late): their pixel grid (output w, h, 1/w, 1/h), else 0
+	Fvector4 upscale_lens_res;
+	bool upscale_scene_active; // scene renders at upscaler resolution (also on 3D scope frames, which get no jitter)
+	bool upscale_pda_late; // the PDA screen draws after the upscaler this frame (r4_upscaler_pda_late)
+	u32 upscaler_check();
+	void upscaler_probe();
+
 	bool m_bFirstFrameAfterReset; // Determines weather the frame is the first after resetting device.
 	xr_vector<sun::cascade> m_sun_cascades;
 
@@ -270,7 +291,7 @@ public:
 	
 	IC void apply_lmaterial()
 	{
-		R_constant* C = RCache.get_c(c_sbase); // get sampler
+		R_constant* C = RCache.get_c_sbase(c_sbase); // get sampler
 		if (0 == C) return;
 		VERIFY(RC_dest_sampler == C->destination);
 		VERIFY(RC_dx10texture == C->type);
@@ -328,6 +349,8 @@ public:
 	virtual IRenderVisual* getVisual(int id);
 	virtual IRender_Sector* detectSector(const Fvector& P);
 	virtual IRender_Target* getTarget();
+	void SetMatrices(Fmatrix view, Fmatrix projection, Fmatrix projection_hud);
+	void EnsureTargetSVP(); // pip: lazy-alloc TargetSVP on the first SVP pass (never when off)
 
 	// Main
 	virtual void flush();
@@ -419,6 +442,11 @@ public:
 	// Main
 	virtual void Calculate();
 	virtual void Render();
+	void renderGBuffer(bool clearGraph); // pip per-viewport gbuffer fill, clearGraph false keeps the graph for the SVP pass
+	void renderSceneLighting(BOOL bSUN, bool svp); // pip shared lighting, generate shadows once, accumulate per viewport
+	void ResetSVPHistory(); // pip reset temporal resources after an SVP camera domain change
+	void share_main_smaps(); // pip: re-point the shadow atlas textures at the main maps for the SVP accumulate
+	void deriveScopeLens(); // pip extract the eyepiece/objective lens from the captured scope meshes
 	virtual void Screenshot(ScreenshotMode mode = SM_NORMAL, LPCSTR name = 0);
 	virtual void Screenshot(ScreenshotMode mode, CMemoryWriter& memory_writer);
 	virtual void ScreenshotAsyncBegin();
@@ -435,6 +463,10 @@ public:
 	virtual void rmNormal();
 	virtual u32 active_phase() { return phase; }; //Swartz: actor shadow
 	void RenderToTarget(RRT target) override;
+#ifdef USE_DX12
+	bool BeginPdaUI() override;
+	void EndPdaUI() override;
+#endif
 	// Constructor/destructor/loader
 	CRender();
 	virtual ~CRender();

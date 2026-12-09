@@ -1,5 +1,4 @@
 #include "stdafx.h"
-#include "../RayLinkFsr/Scene.h"
 #include "../../xrEngine/igame_persistent.h"
 #include "../../xrEngine/environment.h"
 
@@ -51,8 +50,8 @@ void CRenderTarget::accum_direct(u32 sub_phase)
 	// Common calc for quad-rendering
 	u32 Offset;
 	u32 C = color_rgba(255, 255, 255, 255);
-	float _w = float(RayLinkFsr::SceneWidth());
-	float _h = float(RayLinkFsr::SceneHeight());
+	float _w = float(Device.dwRenderWidth);
+	float _h = float(Device.dwRenderHeight);
 	Fvector2 p0, p1;
 	p0.set(.5f / _w, .5f / _h);
 	p1.set((_w + .5f) / _w, (_h + .5f) / _h);
@@ -224,8 +223,8 @@ void CRenderTarget::accum_direct(u32 sub_phase)
 
 		// Make jitter texture
 		Fvector2 j0, j1;
-		float scale_X = float(RayLinkFsr::SceneWidth()) / float(TEX_jitter);
-		//float	scale_Y				= float(Device.dwHeight)/ float(TEX_jitter);
+		float scale_X = float(Device.dwRenderWidth) / float(TEX_jitter);
+		//float	scale_Y				= float(Device.dwRenderHeight)/ float(TEX_jitter);
 		float offset = (.5f / float(TEX_jitter));
 		j0.set(offset, offset);
 		j1.set(scale_X, scale_X).add(offset);
@@ -364,8 +363,8 @@ void CRenderTarget::accum_direct_cascade(u32 sub_phase, Fmatrix& xform, Fmatrix&
 	// Common calc for quad-rendering
 	u32 Offset;
 	u32 C = color_rgba(255, 255, 255, 255);
-	float _w = float(RayLinkFsr::SceneWidth());
-	float _h = float(RayLinkFsr::SceneHeight());
+	float _w = float(Device.dwRenderWidth);
+	float _h = float(Device.dwRenderHeight);
 	Fvector2 p0, p1;
 	p0.set(.5f / _w, .5f / _h);
 	p1.set((_w + .5f) / _w, (_h + .5f) / _h);
@@ -461,7 +460,9 @@ void CRenderTarget::accum_direct_cascade(u32 sub_phase, Fmatrix& xform, Fmatrix&
 
 	// Perform lighting
 	{
-		phase_accumulator();
+		// the masking pass above already set the accumulator up, this rebind is a no-op
+		if (!ps_r__light_lean)
+			phase_accumulator();
 		RCache.set_CullMode(CULL_CCW); //******************************************************************
 		RCache.set_ColorWriteEnable();
 
@@ -480,12 +481,14 @@ void CRenderTarget::accum_direct_cascade(u32 sub_phase, Fmatrix& xform, Fmatrix&
 		//float			fBias				= (SE_SUN_NEAR==sub_phase)?ps_r2_sun_depth_near_bias:ps_r2_sun_depth_far_bias;
 		//	TODO: DX10: Remove this when fix inverse culling for far region
 		//		float			fBias				= (SE_SUN_NEAR==sub_phase)?(-ps_r2_sun_depth_near_bias):ps_r2_sun_depth_far_bias;
+		// The cascade may use only a corner of the shadow map (r4_sun_smap_scale)
+		const float smap_scale = m_sun_smap_scale;
 		Fmatrix m_TexelAdjust =
 		{
-			0.5f, 0.0f, 0.0f, 0.0f,
-			0.0f, -0.5f, 0.0f, 0.0f,
+			0.5f * smap_scale, 0.0f, 0.0f, 0.0f,
+			0.0f, -0.5f * smap_scale, 0.0f, 0.0f,
 			0.0f, 0.0f, fRange, 0.0f,
-			0.5f, 0.5f, fBias, 1.0f
+			0.5f * smap_scale, 0.5f * smap_scale, fBias, 1.0f
 		};
 
 		// compute xforms
@@ -540,14 +543,14 @@ void CRenderTarget::accum_direct_cascade(u32 sub_phase, Fmatrix& xform, Fmatrix&
 		m_Texgen.identity();
 		RCache.xforms.set_W(m_Texgen);
 		RCache.xforms.set_V(Device.mView);
-		RCache.set_xform_project(Device.mProject);
+		RCache.xforms.set_P(Device.mProject);
 		u_compute_texgen_screen(m_Texgen);
 
 
 		// Make jitter texture
 		Fvector2 j0, j1;
-		float scale_X = float(RayLinkFsr::SceneWidth()) / float(TEX_jitter);
-		//float	scale_Y				= float(Device.dwHeight)/ float(TEX_jitter);
+		float scale_X = float(Device.dwRenderWidth) / float(TEX_jitter);
+		//float	scale_Y				= float(Device.dwRenderHeight)/ float(TEX_jitter);
 		float offset = (.5f / float(TEX_jitter));
 		j0.set(offset, offset);
 		j1.set(scale_X, scale_X).add(offset);
@@ -590,6 +593,9 @@ void CRenderTarget::accum_direct_cascade(u32 sub_phase, Fmatrix& xform, Fmatrix&
 		RCache.set_c("Ldynamic_dir", L_dir.x, L_dir.y, L_dir.z, 0);
 		RCache.set_c("Ldynamic_color", L_clr.x, L_clr.y, L_clr.z, L_spec);
 		RCache.set_c("m_shadow", m_shadow);
+		// The part of the shadow map the cascade uses (r4_sun_smap_scale): the neXt-Ray patch mod's accum_sun_far fades
+		// the far cascade's edges and treats the rest as outside with it; shaders without the constant ignore it
+		RCache.set_c("nextray_smap_scale", m_sun_smap_scale, 1.f / m_sun_smap_scale, 0.f, 0.f);
 		RCache.set_c("m_sunmask", m_clouds_shadow);
 
 		if (sub_phase == SE_SUN_FAR)
@@ -751,8 +757,8 @@ void CRenderTarget::accum_direct_blend()
 		// Common calc for quad-rendering
 		u32 Offset;
 		u32 C = color_rgba(255, 255, 255, 255);
-		float _w = float(RayLinkFsr::SceneWidth());
-		float _h = float(RayLinkFsr::SceneHeight());
+		float _w = float(Device.dwRenderWidth);
+		float _h = float(Device.dwRenderHeight);
 		
 		Fvector2 p0, p1;
 		p0.set(0.0f, 0.0f);
@@ -834,8 +840,8 @@ void CRenderTarget::accum_direct_f(u32 sub_phase)
 	// Common calc for quad-rendering
 	u32 Offset;
 	u32 C = color_rgba(255, 255, 255, 255);
-	float _w = float(RayLinkFsr::SceneWidth());
-	float _h = float(RayLinkFsr::SceneHeight());
+	float _w = float(Device.dwRenderWidth);
+	float _h = float(Device.dwRenderHeight);
 	Fvector2 p0, p1;
 	p0.set(.5f / _w, .5f / _h);
 	p1.set((_w + .5f) / _w, (_h + .5f) / _h);
@@ -975,8 +981,8 @@ void CRenderTarget::accum_direct_f(u32 sub_phase)
 
 		// Make jitter texture
 		Fvector2 j0, j1;
-		float scale_X = float(RayLinkFsr::SceneWidth()) / float(TEX_jitter);
-		//float	scale_Y				= float(Device.dwHeight)/ float(TEX_jitter);
+		float scale_X = float(Device.dwRenderWidth) / float(TEX_jitter);
+		//float	scale_Y				= float(Device.dwRenderHeight)/ float(TEX_jitter);
 		float offset = (.5f / float(TEX_jitter));
 		j0.set(offset, offset);
 		j1.set(scale_X, scale_X).add(offset);
@@ -1057,8 +1063,8 @@ void CRenderTarget::accum_direct_lum()
 	// Common calc for quad-rendering
 	u32 Offset;
 	// u32		C					= color_rgba	(255,255,255,255);
-	float _w = float(RayLinkFsr::SceneWidth());
-	float _h = float(RayLinkFsr::SceneHeight());
+	float _w = float(Device.dwRenderWidth);
+	float _h = float(Device.dwRenderHeight);
 	Fvector2 p0, p1;
 	p0.set(.5f / _w, .5f / _h);
 	p1.set((_w + .5f) / _w, (_h + .5f) / _h);
@@ -1089,8 +1095,8 @@ void CRenderTarget::accum_direct_lum()
 
 	// Make jitter texture
 	Fvector2 j0, j1;
-	float scale_X = float(RayLinkFsr::SceneWidth()) / float(TEX_jitter);
-	//		float	scale_Y				= float(Device.dwHeight)/ float(TEX_jitter);
+	float scale_X = float(Device.dwRenderWidth) / float(TEX_jitter);
+	//		float	scale_Y				= float(Device.dwRenderHeight)/ float(TEX_jitter);
 	float offset = (.5f / float(TEX_jitter));
 	j0.set(offset, offset);
 	j1.set(scale_X, scale_X).add(offset);
@@ -1206,9 +1212,13 @@ void CRenderTarget::accum_direct_volumetric(u32 sub_phase, const u32 Offset, con
 
 	if ((sub_phase != SE_SUN_NEAR) && (sub_phase != SE_SUN_FAR)) return;
 
+	// the scope replay reruns this pass so only the main pass feeds the row
+	const bool tm_vol = !Device.m_SecondViewport.m_render_pass_is_svp;
+	if (tm_vol) svp_stats_sun_sub_begin(SUN_SUB_VOL);
+
 // SSS : Deprecated
-/*	float w = float(RayLinkFsr::SceneWidth());
-	float h = float(RayLinkFsr::SceneHeight());
+/*	float w = float(Device.dwRenderWidth);
+	float h = float(Device.dwRenderHeight);
 
 	if (RImplementation.o.ssfx_volumetric) 
 		set_viewport_size(HW.pContext, w / ps_ssfx_volumetric.w, h / ps_ssfx_volumetric.w);*/
@@ -1228,30 +1238,37 @@ void CRenderTarget::accum_direct_volumetric(u32 sub_phase, const u32 Offset, con
 	//	Set correct depth surface
 	//	It's slow. Make this when shader is created
 	{
-		char* pszSMapName;
-		BOOL b_HW_smap = RImplementation.o.HW_smap;
-		BOOL b_HW_PCF = RImplementation.o.HW_smap_PCF;
-		if (b_HW_smap)
+		// minmax and non-minmax pick a different Element, cache both by identity
+		static ref_selement resolved_for = nullptr;
+		if (!ps_r__light_lean || resolved_for != Element)
 		{
-			if (b_HW_PCF) pszSMapName = r2_RT_smap_depth;
-			else pszSMapName = r2_RT_smap_depth;
-		}
-		else pszSMapName = r2_RT_smap_surf;
-		//s_smap
-		STextureList* _T = &*Element->passes[0]->T;
-
-		STextureList::iterator _it = _T->begin();
-		STextureList::iterator _end = _T->end();
-		for (; _it != _end; _it++)
-		{
-			std::pair<u32, ref_texture>& loader = *_it;
-			u32 load_id = loader.first;
-			//	Shadowmap texture always uses 0 texture unit
-			if (load_id == 0)
+			char* pszSMapName;
+			BOOL b_HW_smap = RImplementation.o.HW_smap;
+			BOOL b_HW_PCF = RImplementation.o.HW_smap_PCF;
+			if (b_HW_smap)
 			{
-				//	Assign correct texture
-				loader.second.create(pszSMapName);
+				if (b_HW_PCF) pszSMapName = r2_RT_smap_depth;
+				else pszSMapName = r2_RT_smap_depth;
 			}
+			else pszSMapName = r2_RT_smap_surf;
+			//s_smap
+			STextureList* _T = &*Element->passes[0]->T;
+
+			STextureList::iterator _it = _T->begin();
+			STextureList::iterator _end = _T->end();
+			for (; _it != _end; _it++)
+			{
+				std::pair<u32, ref_texture>& loader = *_it;
+				u32 load_id = loader.first;
+				//	Shadowmap texture always uses 0 texture unit
+				if (load_id == 0)
+				{
+					//	Assign correct texture
+					loader.second.create(pszSMapName);
+				}
+			}
+			if (ps_r__light_lean)
+				resolved_for = Element;
 		}
 	}
 
@@ -1278,7 +1295,7 @@ void CRenderTarget::accum_direct_volumetric(u32 sub_phase, const u32 Offset, con
 		m_Texgen.identity();
 		RCache.xforms.set_W(m_Texgen);
 		RCache.xforms.set_V(Device.mView);
-		RCache.set_xform_project(Device.mProject);
+		RCache.xforms.set_P(Device.mProject);
 		u_compute_texgen_screen(m_Texgen);
 
 		RCache.set_c("m_texgen", m_Texgen);
@@ -1388,4 +1405,6 @@ void CRenderTarget::accum_direct_volumetric(u32 sub_phase, const u32 Offset, con
 //		if (RImplementation.o.ssfx_volumetric)
 //			set_viewport_size(HW.pContext, w, h);
 	}
+
+	if (tm_vol) svp_stats_sun_sub_end(SUN_SUB_VOL);
 }

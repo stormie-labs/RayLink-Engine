@@ -1,5 +1,7 @@
 #include "stdafx.h"
-#include "../RayLinkFsr/Scene.h"
+#include "r4_vrs.h"
+#include "r4_sun_cache.h"
+#include "../xrRender/shader_patches.h"
 #include "r4.h"
 #include "../xrRender/fbasicvisual.h"
 #include "../../xrEngine/xr_object.h"
@@ -11,18 +13,24 @@
 #include "../xrRender/dxRenderDeviceRender.h"
 #include "../xrRender/dxWallMarkArray.h"
 #include "../xrRender/dxUIShader.h"
+#include "../xrRender/light_smap_keep.h"
+#include "../xrRender/xrRender_console.h" // r__shader_debug
+#include "svp_stats.h" // pip render-stats overlay, query pool release on reset/destroy
 
 #include "../xrRenderDX10/3DFluid/dx103DFluidManager.h"
 #include "../xrRender/ShaderResourceTraits.h"
 
 #include "../../xrCore/profiler.h"
 #include "../../xrCore/ShaderSourceCRC.h"
-#include "../xrRenderDX12/ShaderLoadTimings.h"
-#ifdef RAYLINK_DX12
-#include "ShaderAdapter.h"
-#endif
 
 #include "D3DX10Core.h"
+#include "r4_upscaler.h"
+#include "r4_perf_overlay.h"
+#include "r4_frame_pacing.h"
+#include <thread>
+#include <atomic>
+#include <mutex>
+#include <condition_variable>
 
 CRender RImplementation;
 
@@ -127,22 +135,27 @@ static class cl_pos_decompress_params : public R_constant_setup
 {
 	virtual void setup(R_constant* C)
 	{
+		const Fmatrix& projection = Device.mProject;
+		const bool svp_projection = Device.true_pip_on
+			&& Device.m_SecondViewport.m_render_pass_is_svp;
+		if (svp_projection && _valid(projection._11) && _valid(projection._22)
+			&& _abs(projection._11) > EPS && _abs(projection._22) > EPS)
+		{
+			const float inv_x = 1.f / projection._11;
+			const float inv_y = 1.f / projection._22;
+			RCache.set_c(C,
+				(1.f + projection._31) * inv_x,
+				(projection._32 - 1.f) * inv_y,
+				2.f * inv_x / (float)Device.dwWidth,
+				-2.f * inv_y / (float)Device.dwHeight);
+			return;
+		}
+
 		float VertTan = -1.0f * tanf(deg2rad(Device.fFOV / 2.0f));
 		float HorzTan = - VertTan / Device.fASPECT;
 
-		const float stepX = (2.0f * HorzTan) / (float)RayLinkFsr::SceneWidth();
-		const float stepY = (2.0f * VertTan) / (float)RayLinkFsr::SceneHeight();
-#ifdef RAYLINK_DX12
-		// The G-buffer reconstructs a ray as pixel * step - origin. Undo only
-		// the camera's temporal offset, preserving the pixel step and SSFX path.
-		Fmatrix projection = Device.mProject;
-		if (RayLinkFsr::JitterProjection(projection))
-		{
-			HorzTan += HorzTan * (projection._31 - Device.mProject._31);
-			VertTan -= VertTan * (projection._32 - Device.mProject._32);
-		}
-#endif
-		RCache.set_c(C, HorzTan, VertTan, stepX, stepY);
+		RCache.set_c(C, HorzTan, VertTan, (2.0f * HorzTan) / (float)Device.dwRenderWidth,
+		             (2.0f * VertTan) / (float)Device.dwRenderHeight);
 	}
 } binder_pos_decompress_params;
 
@@ -150,8 +163,8 @@ static class cl_pos_decompress_params2 : public R_constant_setup
 {
 	virtual void setup(R_constant* C)
 	{
-		RCache.set_c(C, (float)RayLinkFsr::SceneWidth(), (float)RayLinkFsr::SceneHeight(), 1.0f / (float)RayLinkFsr::SceneWidth(),
-		             1.0f / (float)RayLinkFsr::SceneHeight());
+		RCache.set_c(C, (float)Device.dwRenderWidth, (float)Device.dwRenderHeight, 1.0f / (float)Device.dwRenderWidth,
+		             1.0f / (float)Device.dwRenderHeight);
 	}
 } binder_pos_decompress_params2;
 
@@ -426,9 +439,20 @@ void CRender::create()
 	// HDR10
 	o.dx11_hdr10 = !!ps_r4_hdr10_on;
 
+	// Upscaler (DLSS / FSR): needs the SSS motion vectors and a single-sampled scene
+	o.upscaler = upscaler_check();
+	upscaler_probe();
+
 	//	MSAA option dependencies
-	o.dx10_msaa = ps_r3_msaa && !o.dx11_hdr10;
-	o.dx10_msaa_samples = o.dx11_hdr10 ? 1 : (1 << ps_r3_msaa);
+	o.dx10_msaa = ps_r3_msaa && !o.dx11_hdr10 && !o.upscaler;
+	o.dx10_msaa_samples = (o.dx11_hdr10 || o.upscaler) ? 1 : (1 << ps_r3_msaa);
+
+	// HDR output's scene highlights: the DX12 device converts at Present (the swap chain is up by now)
+#ifdef USE_DX12
+	o.nextray_hdr_scene = ps_r4_hdr_scene && HW.pDevice->HdrOutput() && !o.dx11_hdr10 && !o.dx10_msaa;
+#else
+	o.nextray_hdr_scene = false;
+#endif
 
 	o.dx10_msaa_opt = ps_r2_ls_flags.test(R3FLAG_MSAA_OPT);
 	o.dx10_msaa_opt = o.dx10_msaa_opt && o.dx10_msaa && (HW.FeatureLevel >= D3D_FEATURE_LEVEL_10_1)
@@ -555,10 +579,9 @@ void CRender::create()
 
 	m_bMakeAsyncSS = false;
 
-#ifdef RAYLINK_DX12
-	RayLinkFsr::Allocate();
-#endif
 	Target = xr_new<CRenderTarget>(); // Main target
+	TargetMain = Target;
+	TargetSVP = nullptr; // created lazily on first SVP use
 
 	Models = xr_new<CModelPool>();
 	PSLibrary.OnCreate();
@@ -569,23 +592,52 @@ void CRender::create()
 	GMBase.initialize();
 	FluidManager.Initialize(70, 70, 70);
 	//	FluidManager.Initialize( 100, 100, 100 );
-	FluidManager.SetScreenSize(RayLinkFsr::SceneWidth(), RayLinkFsr::SceneHeight());
-#ifdef RAYLINK_DX12
-	RayLinkFsr::FinishAllocation();
-#endif
+	FluidManager.SetScreenSize(Target->upscale_render_width(), Target->upscale_render_height()); // scene resolution
 
 	Device.ModelDefferClear = xr_make_delegate(Models, &CModelPool::DeleteQueuedDeffer);
+
+	// Just before ImGui itself renders (priority -5)
+	Device.seqRender.Add(&g_PerfOverlay, -4);
+	Device.seqRender.Add(&g_ShaderProgressOverlay, -4);
 }
+
+namespace hiz { void destroy(); }
+
+namespace tex_streaming { void update(); void clear(); } // dx10SH_Texture.cpp
+
+namespace shader_warmup { void stop(); }
+namespace shader_precompile { void stop(); }
+extern void tree_instancing_reset();
 
 void CRender::destroy()
 {
+	tree_instancing_reset();
+	shader_warmup::stop(); // before the device goes
+	shader_precompile::stop();
+	tex_streaming::clear();
+	hiz::destroy();
+#ifdef USE_DX12
+	vrs::release();
+#endif
+	light_smap_keep::destroy();
+	sun_cache::destroy();
 	m_bMakeAsyncSS = false;
 	FluidManager.Destroy();
 	GMBase.destroy();
 
 	HWOCC.occq_destroy();
+	svp_stats::release(); // pip drop the stats query pool + font with the device
 	xr_delete(Models);
 	xr_delete(Target);
+	for (u32 type = upscaler_dlss; type < upscaler_count; ++type)
+		if (CUpscaler* upscaler = GetUpscaler(type))
+			ReleaseUpscaler(upscaler);
+	Device.seqRender.Remove(&g_PerfOverlay);
+	Device.seqRender.Remove(&g_ShaderProgressOverlay);
+	g_PerfOverlay.Destroy();
+	frame_pacing::destroy();
+	TargetMain = nullptr;
+	xr_delete(TargetSVP); // pip: only non-null if an SVP pass ran
 	PSLibrary.OnDestroy();
 	Device.seqFrame.Remove(this);
 	Device.ModelDefferClear = nullptr;
@@ -593,6 +645,8 @@ void CRender::destroy()
 
 void CRender::reset_begin()
 {
+	tree_instancing_reset();
+	sun_cache::invalidate();
 	//AVO: let's reload details while changed details options on vid_restart
 	if (b_loaded && ((dm_current_size != dm_size) || (ps_r__Detail_density != ps_current_detail_density) || (
 		ps_r__Detail_height != ps_current_detail_height)))
@@ -603,17 +657,94 @@ void CRender::reset_begin()
 	//-AVO
 
 	xr_delete(Target);
+	TargetMain = nullptr;
+	xr_delete(TargetSVP); // pip: drop the SVP target across vid_restart, re-lazy-alloc after reset
 	HWOCC.occq_destroy();
+	svp_stats::release(); // pip release the stats queries before ResizeBuffers, re-lazy-alloc on next enabled frame
+}
+
+// Upscalers need the Screen Space Shaders motion vectors; DLSS also needs an NVIDIA RTX GPU
+// Which upscalers this GPU supports, for the options menu (r4_upscaler_available). DLSS is only
+// tried on NVIDIA adapters (DXVK reports NVIDIA GPUs as AMD unless NVAPI is enabled) and released
+// again when not in use (ReleaseUpscaler: kept loaded with OptiScaler), so the menu offers it only where it can start
+void CRender::upscaler_probe()
+{
+	ps_r4_upscaler_available = 0;
+	if (CUpscaler* fsr = GetUpscaler(upscaler_fsr))
+		if (fsr->Init())
+			ps_r4_upscaler_available |= 2;
+
+	if (o.upscaler == upscaler_dlss)
+		ps_r4_upscaler_available |= 1;
+	else if (HW.Caps.id_vendor == 0x10DE)
+	{
+		if (CUpscaler* dlss = GetUpscaler(upscaler_dlss))
+		{
+			if (dlss->Init())
+				ps_r4_upscaler_available |= 1;
+			ReleaseUpscaler(dlss);
+		}
+	}
+	// XeSS (DX12 renderer): any GPU with Shader Model 6.4; released again when not in use, like DLSS
+	if (o.upscaler == upscaler_xess)
+		ps_r4_upscaler_available |= 4;
+	else if (CUpscaler* xess = GetUpscaler(upscaler_xess))
+	{
+		if (xess->Init())
+			ps_r4_upscaler_available |= 4;
+		ReleaseUpscaler(xess);
+	}
+	Msg("* Upscalers available: %s%s%s%s", (ps_r4_upscaler_available & 1) ? "DLSS " : "",
+	    (ps_r4_upscaler_available & 2) ? "FSR " : "", (ps_r4_upscaler_available & 4) ? "XeSS" : "",
+	    ps_r4_upscaler_available ? "" : "none");
+}
+
+u32 CRender::upscaler_check()
+{
+	CUpscaler* upscaler = GetUpscaler(ps_r4_upscaler);
+	if (!upscaler)
+		return upscaler_off;
+
+	// The upscalers are set up for tonemapped SDR input; with HDR10 the scene color is not tonemapped yet
+	if (o.dx11_hdr10)
+	{
+		Msg("! %s: disabled, not supported together with HDR10 (r4_hdr10_on)", upscaler->Name());
+		return upscaler_off;
+	}
+
+	string_path mv_fn;
+	if (!FS.exist(mv_fn, "$game_shaders$", "r3\\screenspace_mvectors", ".h"))
+	{
+		Msg("! %s: disabled, Screen Space Shaders motion vectors (r3\\screenspace_mvectors.h) are not installed", upscaler->Name());
+		return upscaler_off;
+	}
+	return upscaler->Init() ? ps_r4_upscaler : upscaler_off;
 }
 
 void CRender::reset_end()
 {
 	HWOCC.occq_create(occq_size);
 
-#ifdef RAYLINK_DX12
-	RayLinkFsr::Allocate();
-#endif
+	// The upscaler can be switched with vid_restart, unless MSAA was enabled when the renderer started
+	if (ps_r4_upscaler != o.upscaler)
+	{
+		const u32 previous = o.upscaler;
+		if (o.dx10_msaa)
+			Msg("! Upscaler: turn off MSAA (r3_msaa) and restart the game to use DLSS or FSR");
+		else
+			o.upscaler = upscaler_check();
+
+		// Free the one no longer used (e.g. NGX when switching from DLSS to FSR)
+		if (previous != o.upscaler)
+			if (CUpscaler* old_upscaler = GetUpscaler(previous))
+				ReleaseUpscaler(old_upscaler);
+
+		CUpscaler* upscaler = GetUpscaler(o.upscaler);
+		Msg("* Upscaler: %s", upscaler ? upscaler->Name() : "off");
+	}
+
 	Target = xr_new<CRenderTarget>();
+	TargetMain = Target;
 
 	//AVO: let's reload details while changed details options on vid_restart
 	if (b_loaded && ((dm_current_size != dm_size) || (ps_r__Detail_density != ps_current_detail_density) || (
@@ -624,19 +755,412 @@ void CRender::reset_end()
 	}
 	//-AVO
 
-	FluidManager.SetScreenSize(RayLinkFsr::SceneWidth(), RayLinkFsr::SceneHeight());
-#ifdef RAYLINK_DX12
-	RayLinkFsr::FinishAllocation();
-#endif
+	FluidManager.SetScreenSize(Target->upscale_render_width(), Target->upscale_render_height()); // scene resolution
 
 	// Set this flag true to skip the first render frame,
 	// that some data is not ready in the first frame (for example device camera position)
 	m_bFirstFrameAfterReset = true;
 }
 
+// Shader warm-up (r4_shader_warmup): at the first frame of the game (the main menu), a background thread creates every
+// shader of the engine's shader cache that matches the current settings. Under DXVK a shader's translation and its
+// pipeline libraries are compiled when it is created and kept for the device's lifetime, so the level's own creation
+// later is a lookup instead of a compile in the frame that first draws with it; native drivers fill their own caches.
+// The cache files carry one variant per settings combination, named by the settings (the same for every shader of
+// a session): the name of the last compiled shader picks them. Level loads are not touched.
+int ps_r4_shader_warmup = 1;
+// r4_shader_patches: bits of the neXt-Ray patch mod's shader changes in use, the shaders get it as NEXTRAY_PATCHES
+// (each change is kept next to the original code and picked by its bit; vid_restart recompiles). In the variant name
+int ps_r4_shader_patches = 0xDFF; // 0x010 (IL) unused: its SampleLevel change measured slower and was dropped; 0x200 unused (the 3DSS lens jitter correction, replaced by r4_upscaler_scope_late); 0x400 SSR sky taken in the SSR pass where it shows; 0x800 SSR gloss sky taps only where used
+namespace shader_warmup
+{
+	static std::thread s_thread;
+	static std::atomic<bool> s_stop{ false };
+	static bool s_started = false;
+	static string_path s_variant = "";
+
+	void note_variant(LPCSTR name) { xr_strcpy(s_variant, name); }
+
+	static void run(xr_string root, xr_string variant)
+	{
+		SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+		CTimer timer;
+		timer.Start();
+		u32 created = 0, missing = 0, failed = 0;
+		WIN32_FIND_DATAA fd;
+		HANDLE find = FindFirstFileA((root + "*").c_str(), &fd);
+		if (find == INVALID_HANDLE_VALUE)
+			return;
+
+		// The shaders first (a folder each, named by the source file), so the progress shows their number
+		struct Item
+		{
+			xr_string path;
+			char type;
+		};
+		xr_vector<Item> items;
+		do
+		{
+			if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || fd.cFileName[0] == '.')
+				continue;
+			const char* dot = strrchr(fd.cFileName, '.');
+			if (!dot || xr_strlen(dot) != 3)
+				continue;
+			items.push_back({ root + fd.cFileName + "\\" + variant, dot[1] });
+		} while (FindNextFileA(find, &fd));
+		FindClose(find);
+
+		shader_progress::begin("Compiling shaders", u32(items.size()));
+		xr_vector<u8> buf;
+		for (const Item& item : items)
+		{
+			if (s_stop)
+				break;
+			struct Step { ~Step() { shader_progress::step(); } } counted; // also on continue
+			const xr_string& path = item.path;
+			HANDLE file = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+			if (file == INVALID_HANDLE_VALUE)
+			{
+				missing++;
+				continue;
+			}
+			const DWORD size = GetFileSize(file, nullptr);
+			DWORD read = 0;
+			buf.resize(size > 4 ? size : 4);
+			const BOOL ok = size > 8 && size < 16 * 1024 * 1024 && ReadFile(file, buf.data(), size, &read, nullptr);
+			CloseHandle(file);
+			if (!ok || read != size || *(const u32*)buf.data() != crc32(buf.data() + 4, size - 4))
+			{
+				failed++;
+				continue;
+			}
+			const void* code = buf.data() + 4;
+			const SIZE_T len = size - 4;
+			HRESULT hr = E_FAIL;
+			switch (item.type)
+			{
+			case 'p': { ID3DPixelShader* sh = nullptr; hr = HW.pDevice->CreatePixelShader(code, len, nullptr, &sh); _RELEASE(sh); } break;
+			case 'v': { ID3DVertexShader* sh = nullptr; hr = HW.pDevice->CreateVertexShader(code, len, nullptr, &sh); _RELEASE(sh); } break;
+			case 'g': { ID3DGeometryShader* sh = nullptr; hr = HW.pDevice->CreateGeometryShader(code, len, nullptr, &sh); _RELEASE(sh); } break;
+			case 'h': { ID3DHullShader* sh = nullptr; hr = HW.pDevice->CreateHullShader(code, len, nullptr, &sh); _RELEASE(sh); } break;
+			case 'd': { ID3DDomainShader* sh = nullptr; hr = HW.pDevice->CreateDomainShader(code, len, nullptr, &sh); _RELEASE(sh); } break;
+			case 'c': { ID3DComputeShader* sh = nullptr; hr = HW.pDevice->CreateComputeShader(code, len, nullptr, &sh); _RELEASE(sh); } break;
+			default: continue;
+			}
+			SUCCEEDED(hr) ? created++ : failed++;
+		}
+		shader_progress::end(!s_stop);
+		Msg("* Shader warm-up: %u shaders created in %.2f s (%u without a cached variant for these settings, %u failed), variant %s",
+			created, timer.GetElapsed_sec(), missing, failed, variant.c_str());
+	}
+
+	// From the first frame: once per process, when a shader was compiled this session
+	void start_once()
+	{
+#ifdef USE_DX12
+		return; // shader objects are only CPU data under D3D12: what is worth warming there are pipeline states
+#endif
+		if (s_started || !ps_r4_shader_warmup || !s_variant[0])
+			return;
+		s_started = true;
+		string_path root;
+		FS.update_path(root, "$app_data_root$", "shaders_cache\\r4\\");
+		s_stop = false;
+		s_thread = std::thread(run, xr_string(root), xr_string(s_variant));
+	}
+
+	void stop()
+	{
+		s_stop = true;
+		if (s_thread.joinable())
+			s_thread.join();
+	}
+}
+
+// Shader pre-compilation (r4_shader_precompile): the compiled shader cache holds one variant per settings and shader
+// sources; after a settings change or a shader mod update every shader the game draws is compiled again on the main
+// thread, at the level's load and in the frame that first draws it (hitches of 0.1-1 s each, DX11 and DX12 alike).
+// From the first frame with new settings (the main menu, or after a vid_restart), background threads compile ahead
+// every shader earlier runs compiled (the cache's folders, each skinning mode they had) for the current settings, so
+// those find compiled code. The main thread, needing one a thread is compiling, waits for it instead of compiling it
+// again. Shaders patched in memory or with per-material options (tessellation) are left to the main thread
+int ps_r4_shader_precompile = 1;
+namespace shader_precompile
+{
+	thread_local int t_skinning = INT_MIN; // a skinning mode to compile for, INT_MIN the engine's
+	thread_local bool t_ahead = false; // shader_compile writes the cache file only, no shader object
+	thread_local bool t_variant_only = false; // shader_compile only names the variant (t_variant)
+	thread_local string_path t_variant = "";
+
+	static std::mutex s_lock;
+	static std::condition_variable s_done;
+	static xr_set<xr_string> s_busy; // cache files a thread is compiling
+	static std::vector<std::thread> s_threads;
+	static std::atomic<bool> s_stop{ false };
+	static std::atomic<u32> s_next{ 0 }, s_compiled{ 0 }, s_failed{ 0 };
+	static string_path s_started_variant = "";
+	static CTimer s_timer;
+
+	struct Job
+	{
+		xr_string name; // as shader_compile gets it ("deffer_model_bump_2" for skinning mode 2)
+		xr_string source; // the file under the shaders' folder
+		char type; // v p g h d c
+		int skinning;
+	};
+	static xr_vector<Job> s_jobs;
+
+	// The thread compiling file waits until it's written (a main-thread compile waits rather than compiling twice)
+	bool begin(LPCSTR file)
+	{
+		std::lock_guard<std::mutex> lock(s_lock);
+		return s_busy.insert(file).second;
+	}
+
+	void finish(LPCSTR file)
+	{
+		{
+			std::lock_guard<std::mutex> lock(s_lock);
+			s_busy.erase(file);
+		}
+		s_done.notify_all();
+	}
+
+	// Main thread: true when a thread was compiling it (then it's in the cache, unless it failed)
+	bool wait_for(LPCSTR file)
+	{
+		std::unique_lock<std::mutex> lock(s_lock);
+		if (!s_busy.count(file))
+			return false;
+		const u64 start = GetTickCount64();
+		s_done.wait_for(lock, std::chrono::seconds(30), [file] { return !s_busy.count(file); });
+		Msg("* Shader pre-compilation: waited %u ms for %s", u32(GetTickCount64() - start), file);
+		return true;
+	}
+
+	static void worker()
+	{
+		SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+		t_ahead = true;
+		for (u32 i; !s_stop && (i = s_next++) < s_jobs.size();)
+		{
+			struct Step { ~Step() { shader_progress::step(); } } counted;
+			const Job& job = s_jobs[i];
+			string_path cname;
+			strconcat(sizeof(cname), cname, ::Render->getShaderPath(), job.source.c_str());
+			IReader* file = shader_patches::open(cname);
+			if (!file)
+				continue;
+			const u32 size = file->length();
+			xr_vector<char> data(size + 1);
+			CopyMemory(data.data(), file->pointer(), size);
+			data[size] = 0;
+			FS.r_close(file);
+			// The target and entry the renderer's _Create* would use
+			LPCSTR target = "vs_2_0", entry = "main";
+			switch (job.type)
+			{
+			case 'v':
+				if (strstr(data.data(), "main_vs_1_1")) target = "vs_1_1", entry = "main_vs_1_1";
+				if (strstr(data.data(), "main_vs_2_0")) target = "vs_2_0", entry = "main_vs_2_0";
+				break;
+			case 'p':
+				target = "ps_2_0";
+				for (LPCSTR v : { "ps_1_1", "ps_1_2", "ps_1_3", "ps_1_4", "ps_2_0" })
+				{
+					static const struct { LPCSTR target, entry; } entries[] = { { "ps_1_1", "main_ps_1_1" },
+						{ "ps_1_2", "main_ps_1_2" }, { "ps_1_3", "main_ps_1_3" }, { "ps_1_4", "main_ps_1_4" },
+						{ "ps_2_0", "main_ps_2_0" } };
+					for (const auto& e : entries)
+						if (!xr_strcmp(e.target, v) && strstr(data.data(), e.entry))
+							target = e.target, entry = e.entry;
+				}
+				break;
+			case 'g': target = "gs_4_0"; break;
+			case 'h': target = "hs_5_0"; break;
+			case 'd': target = "ds_5_0"; break;
+			case 'c': target = "cs_5_0"; break;
+			}
+			t_skinning = job.skinning;
+			void* unused = nullptr;
+			const HRESULT hr = RImplementation.shader_compile(job.name.c_str(), (DWORD const*)data.data(), size, entry,
+				target, D3D10_SHADER_PACK_MATRIX_ROW_MAJOR, unused);
+			if (hr == S_FALSE)
+				s_compiled++;
+			else if (FAILED(hr))
+				s_failed++;
+		}
+	}
+
+	// The variant (settings digits and the sources' fingerprint) shader_compile names for a skinning mode
+	static xr_string variant_of(int skinning)
+	{
+		t_variant_only = true;
+		t_skinning = skinning;
+		void* unused = nullptr;
+		RImplementation.shader_compile("", nullptr, 0, "main", "vs_2_0", 0, unused);
+		t_variant_only = false;
+		t_skinning = INT_MIN;
+		return t_variant;
+	}
+
+	// The jobs: each cache folder's skinning modes without a file of the current variant
+	static void collect()
+	{
+		s_jobs.clear();
+		const int modes[] = { -1, 0, 1, 2, 3, 4 };
+		xr_string variants[6];
+		for (int m = 0; m < 6; ++m)
+			variants[m] = variant_of(modes[m]);
+		// The digits telling the skinning modes apart
+		xr_vector<size_t> skin_digits;
+		for (size_t c = 0; c < variants[0].size(); ++c)
+			for (int m = 1; m < 6; ++m)
+				if (c < variants[m].size() && variants[m][c] != variants[0][c])
+				{
+					skin_digits.push_back(c);
+					break;
+				}
+		const size_t digits = variants[0].find('_') == xr_string::npos ? variants[0].size() : variants[0].find('_');
+
+		string_path root;
+		FS.update_path(root, "$app_data_root$", "shaders_cache\\r4\\");
+		WIN32_FIND_DATAA fd;
+		HANDLE find = FindFirstFileA((xr_string(root) + "*").c_str(), &fd);
+		if (find == INVALID_HANDLE_VALUE)
+			return;
+		do
+		{
+			if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || fd.cFileName[0] == '.')
+				continue;
+			const xr_string folder = fd.cFileName;
+			const size_t dot = folder.rfind('.');
+			if (dot == xr_string::npos || folder.size() - dot != 3)
+				continue;
+			// Shaders patched in memory or with a material's options: their source isn't the file alone
+			if (folder.find('(') != xr_string::npos || folder.find("_nxjit") != xr_string::npos ||
+				folder.find("_nxlens") != xr_string::npos)
+				continue;
+			const char type = folder[dot + 1];
+			const xr_string base = folder.substr(0, dot), ext = folder.substr(dot);
+			// The skinning modes it was compiled with: its files' variants
+			bool used[6] = {};
+			WIN32_FIND_DATAA ff;
+			HANDLE files = FindFirstFileA((xr_string(root) + folder + "\\*").c_str(), &ff);
+			if (files == INVALID_HANDLE_VALUE)
+				continue;
+			do
+			{
+				if (ff.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+					continue;
+				const xr_string name = ff.cFileName;
+				if (name.size() < digits)
+					continue;
+				for (int m = 0; m < 6; ++m)
+				{
+					bool match = true;
+					for (size_t c : skin_digits)
+						match = match && name[c] == variants[m][c];
+					used[m] = used[m] || match;
+				}
+			} while (FindNextFileA(files, &ff));
+			FindClose(files);
+			for (int m = 0; m < 6; ++m)
+			{
+				if (!used[m])
+					continue;
+				Job job;
+				job.type = type;
+				job.skinning = modes[m];
+				job.name = base;
+				job.source = base + ext;
+				// The vertex shaders of skinning modes 1..4 are named name_<mode>
+				if (type == 'v' && modes[m] > 0)
+				{
+					string16 suffix;
+					xr_sprintf(suffix, "_%d", modes[m]);
+					if (base.size() > 2 && base.compare(base.size() - 2, 2, suffix) == 0)
+						job.source = base.substr(0, base.size() - 2) + ext;
+					else
+						continue; // not this mode's name
+				}
+				else if (type == 'v' && base.size() > 2 && base[base.size() - 2] == '_' && isdigit(u8(base.back())) &&
+					!FS.exist("$game_shaders$", (xr_string(::Render->getShaderPath()) + base + ext).c_str()))
+					continue;
+				string_path cached;
+				xr_sprintf(cached, "%s%s\\%s", root, folder.c_str(), variants[m].c_str());
+				if (GetFileAttributesA(cached) != INVALID_FILE_ATTRIBUTES)
+					continue;
+				s_jobs.push_back(job);
+			}
+		} while (FindNextFileA(find, &fd));
+		FindClose(find);
+	}
+
+	static void join()
+	{
+		s_stop = true;
+		for (std::thread& t : s_threads)
+			if (t.joinable())
+				t.join();
+		s_threads.clear();
+	}
+
+	// Each frame: done, or new settings to compile for (variant: the last compiled shader's, its skinning mode's)
+	void update(LPCSTR last_compiled)
+	{
+		static string_path s_last_seen = "";
+		if (!last_compiled[0] || !xr_strcmp(s_last_seen, last_compiled))
+		{
+			if (s_threads.empty() || s_next < s_jobs.size())
+				return;
+		}
+		xr_strcpy(s_last_seen, last_compiled);
+		string_path variant = "";
+		if (last_compiled[0])
+			xr_strcpy(variant, variant_of(-1).c_str());
+		if (!s_threads.empty() && s_next >= s_jobs.size())
+		{
+			join();
+			shader_progress::end(true);
+			Msg("* Shader pre-compilation: %u shaders compiled ahead in %.1f s (%u failed, %u already there)", u32(s_compiled),
+				s_timer.GetElapsed_sec(), u32(s_failed), u32(s_jobs.size()) - s_compiled - s_failed);
+		}
+		if (!ps_r4_shader_precompile || !variant[0] || !s_threads.empty() || !xr_strcmp(s_started_variant, variant))
+			return;
+		xr_strcpy(s_started_variant, variant);
+		s_timer.Start();
+		collect();
+		if (s_jobs.empty())
+			return;
+		s_stop = false;
+		s_next = 0;
+		s_compiled = s_failed = 0;
+		const u32 cores = std::thread::hardware_concurrency();
+		const u32 count = _min(u32(s_jobs.size()), cores > 3 ? cores - 2 : 1u);
+		Msg("* Shader pre-compilation: %u shaders to compile for these settings (variant %s), %u threads", u32(s_jobs.size()),
+			variant, count);
+		shader_progress::begin("Compiling shaders for these settings", u32(s_jobs.size()));
+		for (u32 i = 0; i < count; ++i)
+			s_threads.emplace_back(worker);
+	}
+
+	void stop()
+	{
+		if (s_threads.empty())
+			return;
+		join();
+		shader_progress::end(false);
+		s_started_variant[0] = 0; // again after the device's restart
+	}
+}
+
 void CRender::OnFrame()
 {
 	PROF_EVENT("CRender::OnFrame()");
+	shader_warmup::start_once();
+	shader_precompile::update(shader_warmup::s_variant);
+	tex_streaming::update();
 	
 	Models->DeleteQueue();
 
@@ -807,7 +1331,8 @@ FSlideWindowItem* CRender::getSWI(int id)
 	return &SWIs[id];
 }
 
-IRender_Target* CRender::getTarget() { return Target; }
+// pip external callers (ppe params, UI metrics) get the main target
+IRender_Target* CRender::getTarget() { return TargetMain ? (IRender_Target*)TargetMain : Target; }
 
 IRender_Light* CRender::light_create() { return Lights.Create(); }
 IRender_Glow* CRender::glow_create() { return xr_new<CGlow>(); }
@@ -891,7 +1416,8 @@ void CRender::add_Occluder(Fbox2& bb_screenspace)
 
 void CRender::rmNear()
 {
-	IRender_Target* T = getTarget();
+	// the viewport matches the ACTIVE target
+	IRender_Target* T = Target;
 	D3D_VIEWPORT VP = {0, 0, (float)T->get_width(), (float)T->get_height(), 0, 0.02f};
 
 	HW.pContext->RSSetViewports(1, &VP);
@@ -900,7 +1426,7 @@ void CRender::rmNear()
 
 void CRender::rmFar()
 {
-	IRender_Target* T = getTarget();
+	IRender_Target* T = Target;
 	D3D_VIEWPORT VP = {0, 0, (float)T->get_width(), (float)T->get_height(), 0.99999f, 1.f};
 
 	HW.pContext->RSSetViewports(1, &VP);
@@ -909,7 +1435,7 @@ void CRender::rmFar()
 
 void CRender::rmNormal()
 {
-	IRender_Target* T = getTarget();
+	IRender_Target* T = Target;
 	D3D_VIEWPORT VP = {0, 0, (float)T->get_width(), (float)T->get_height(), 0, 1.f};
 
 	HW.pContext->RSSetViewports(1, &VP);
@@ -920,8 +1446,11 @@ void CRender::rmNormal()
 // Construction/Destruction
 //////////////////////////////////////////////////////////////////////
 CRender::CRender()
-	: m_bFirstFrameAfterReset(false)
+	: m_bFirstFrameAfterReset(false), upscale_jitter_on(false), upscale_scene_active(false), upscale_pda_late(false)
 {
+	upscale_jitter_ndc.set(0.f, 0.f);
+	upscale_jitter_prev_px.set(0.f, 0.f);
+	upscale_lens_res.set(0.f, 0.f, 0.f, 0.f);
 	init_cacades();
 }
 
@@ -1010,8 +1539,11 @@ static HRESULT create_shader(
 )
 {
 	result->sh = ShaderTypeTraits<T>::CreateHWShader(buffer, buffer_size);
+#ifdef USE_DX12
+	if (result->sh)
+		result->sh->m_name = file_name;
+#endif
 
-	RL_SHADER_TIME(reflectionTime, reflect);
 	ID3DShaderReflection* pReflection = 0;
 
 	HRESULT const _hr = D3DReflect(buffer, buffer_size, IID_PPV_ARGS(&pReflection));
@@ -1039,13 +1571,17 @@ static HRESULT create_shader(
 	bool const disasm
 )
 {
-	RL_SHADER_TIME(createTime, create);
+	PROF_EVENT("create_shader");
 	HRESULT _result = E_FAIL;
 	if (pTarget[0] == 'p')
 	{
 		SPS* sps_result = (SPS*)result;
 #ifdef USE_DX11
 		_result = HW.pDevice->CreatePixelShader(buffer, buffer_size, 0, &sps_result->ps);
+#ifdef USE_DX12
+		if (SUCCEEDED(_result) && sps_result->ps)
+			sps_result->ps->m_name = file_name;
+#endif
 #else // #ifdef USE_DX11
 		_result			= HW.pDevice->CreatePixelShader(buffer, buffer_size, &sps_result->ps);
 #endif // #ifdef USE_DX11
@@ -1056,7 +1592,6 @@ static HRESULT create_shader(
 			return E_FAIL;
 		}
 
-		RL_SHADER_TIME(reflectionTime, reflect);
 		ID3DShaderReflection* pReflection = 0;
 
 #ifdef USE_DX11
@@ -1085,6 +1620,10 @@ static HRESULT create_shader(
 		SVS* svs_result = (SVS*)result;
 #ifdef USE_DX11
 		_result = HW.pDevice->CreateVertexShader(buffer, buffer_size, 0, &svs_result->vs);
+#ifdef USE_DX12
+		if (SUCCEEDED(_result) && svs_result->vs)
+			svs_result->vs->m_name = file_name;
+#endif
 #else // #ifdef USE_DX11
 		_result			= HW.pDevice->CreateVertexShader(buffer, buffer_size, &svs_result->vs);
 #endif // #ifdef USE_DX11
@@ -1096,7 +1635,6 @@ static HRESULT create_shader(
 			return E_FAIL;
 		}
 
-		RL_SHADER_TIME(reflectionTime, reflect);
 		ID3DShaderReflection* pReflection = 0;
 #ifdef USE_DX11
         _result = D3DReflect(buffer, buffer_size, IID_PPV_ARGS(&pReflection));
@@ -1136,6 +1674,10 @@ static HRESULT create_shader(
 		SGS* sgs_result = (SGS*)result;
 #ifdef USE_DX11
 		_result = HW.pDevice->CreateGeometryShader(buffer, buffer_size, 0, &sgs_result->gs);
+#ifdef USE_DX12
+		if (SUCCEEDED(_result) && sgs_result->gs)
+			sgs_result->gs->m_name = file_name;
+#endif
 #else // #ifdef USE_DX11
 		_result			= HW.pDevice->CreateGeometryShader(buffer, buffer_size, &sgs_result->gs);
 #endif // #ifdef USE_DX11
@@ -1146,7 +1688,6 @@ static HRESULT create_shader(
 			return E_FAIL;
 		}
 
-		RL_SHADER_TIME(reflectionTime, reflect);
 		ID3DShaderReflection* pReflection = 0;
 
 #ifdef USE_DX11
@@ -1249,11 +1790,11 @@ public:
 	{
 		string_path pname;
 		strconcat(sizeof(pname), pname, ::Render->getShaderPath(), pFileName);
-		IReader* R = FS.r_open("$game_shaders$", pname);
+		IReader* R = shader_patches::open(pname);
 		if (0 == R)
 		{
 			// possibly in shared directory or somewhere else - open directly
-			R = FS.r_open("$game_shaders$", pFileName);
+			R = shader_patches::open(pFileName);
 			if (0 == R) return E_FAIL;
 		}
 
@@ -1279,6 +1820,31 @@ public:
 static inline bool match_shader_id(LPCSTR const debug_shader_id, LPCSTR const full_shader_id,
                                    FS_FileSet const& file_set, string_path& result);
 
+// The compiled shader cache (appdata\shaders_cache) was keyed by the shader's name and the settings only: a shader
+// mod that changed, was added or was turned off kept loading the old compiled code until the cache was deleted by hand.
+// Its file names now also carry a fingerprint of every shader source file (name, size, time), taken once per session:
+// any change to the shaders compiles them anew, once
+static LPCSTR shader_cache_suffix()
+{
+	static string16 suffix = "";
+	if (!suffix[0])
+	{
+		u32 crc = 0;
+		FS_FileSet files;
+		FS.file_list(files, "$game_shaders$", FS_ListFiles, "*");
+		for (const FS_File& f : files)
+		{
+			crc = crc32(f.name.c_str(), u32(f.name.size()), crc);
+			const s64 size = f.size, time = s64(f.time_write);
+			crc = crc32(&size, sizeof(size), crc);
+			crc = crc32(&time, sizeof(time), crc);
+		}
+		xr_sprintf(suffix, "_%08x", crc);
+		Msg("* Shader sources: %u files, cache fingerprint %s", u32(files.size()), suffix + 1);
+	}
+	return suffix;
+}
+
 HRESULT CRender::shader_compile(
 	LPCSTR name,
 	DWORD const* pSrcData,
@@ -1288,7 +1854,6 @@ HRESULT CRender::shader_compile(
 	DWORD Flags,
 	void*& result)
 {
-	RL_SHADER_TIME(variantTime, variants);
 	D3D_SHADER_MACRO defines [128];
 	int def_it = 0;
 	char c_smapsize [32];
@@ -1319,7 +1884,8 @@ HRESULT CRender::shader_compile(
 
 	u32 len = xr_strlen(sh_name);
 	// options
-	const int m_skinning = Engine.External.GetSkinningMode();
+	const int m_skinning = shader_precompile::t_skinning != INT_MIN ? shader_precompile::t_skinning :
+		Engine.External.GetSkinningMode();
 	{
 		xr_sprintf(c_smapsize, "%04d", u32(o.smapsize));
 		defines[def_it].Name = "SMAP_size";
@@ -1834,16 +2400,24 @@ HRESULT CRender::shader_compile(
 	len += xr_strlen(c_ssfx_ao);
 
 	xr_sprintf(c_ssfx_pom_refine, "%d", u8(std::min(std::max(ps_ssfx_pom_refine, 0), 1)));
-	defines[def_it].Name = "SSFX_POM_REFINE";
-	defines[def_it].Definition = c_ssfx_pom_refine;
-	def_it++;
+	// The shaders test #ifdef: defined only when on, so 0 turns the refine off as the setting says (it ran always)
+	if (c_ssfx_pom_refine[0] == '1')
+	{
+		defines[def_it].Name = "SSFX_POM_REFINE";
+		defines[def_it].Definition = c_ssfx_pom_refine;
+		def_it++;
+	}
 	xr_strcat(sh_name, c_ssfx_pom_refine);
 	len += xr_strlen(c_ssfx_pom_refine);
 
 	xr_sprintf(c_ssfx_terrain_pom_refine, "%d", u8(std::min(std::max(ps_ssfx_terrain_pom_refine, 0), 1)));
-	defines[def_it].Name = "SSFX_TERRA_POM_REFINE";
-	defines[def_it].Definition = c_ssfx_terrain_pom_refine;
-	def_it++;
+	// The shaders test #ifdef: defined only when on, so 0 turns the refine off as the setting says (it ran always)
+	if (c_ssfx_terrain_pom_refine[0] == '1')
+	{
+		defines[def_it].Name = "SSFX_TERRA_POM_REFINE";
+		defines[def_it].Definition = c_ssfx_terrain_pom_refine;
+		def_it++;
+	}
 	xr_strcat(sh_name, c_ssfx_terrain_pom_refine);
 	len += xr_strlen(c_ssfx_terrain_pom_refine);
 
@@ -1866,6 +2440,21 @@ HRESULT CRender::shader_compile(
 	def_it++;
 	sh_name[len] = '1';
 	++len;
+
+	// grass instancing rides the shader cache name so both states keep their own compiled files
+	if (ps_r__detail_instancing)
+	{
+		defines[def_it].Name = "DETAILS_INSTANCING";
+		defines[def_it].Definition = "1";
+		def_it++;
+		sh_name[len] = '1';
+		++len;
+	}
+	else
+	{
+		sh_name[len] = '0';
+		++len;
+	}
 
 	//Be carefull!!!!! this should be at the end to correctly generate
 	//compiled shader name;
@@ -1957,7 +2546,52 @@ HRESULT CRender::shader_compile(
 		++len;
 	}
 
+	// NEXTRAY_SDR: the scene's color buffers are 8 bit (0..1), not HDR10's 16 bit floats; shaders may rely on the
+	// range (the neXt-Ray patch mod's fog scattering early-out). In the variant name: compiled code differs
+	if (!o.dx11_hdr10)
+	{
+		defines[def_it].Name = "NEXTRAY_SDR";
+		defines[def_it].Definition = "1";
+		def_it++;
+	}
+	sh_name[len] = '0' + char(!o.dx11_hdr10);
+	++len;
+
+	// NEXTRAY_HDR_SCENE: HDR output's scene highlights, combine_2 writes the scene's brightness (SV_Target1)
+	if (o.nextray_hdr_scene)
+	{
+		defines[def_it].Name = "NEXTRAY_HDR_SCENE";
+		defines[def_it].Definition = "1";
+		def_it++;
+	}
+	sh_name[len] = '0' + char(o.nextray_hdr_scene);
+	++len;
+
+	// NEXTRAY_PATCHES: the bits of r4_shader_patches, three hex digits in the variant name
+	char c_nextray_patches[8];
+	xr_sprintf(c_nextray_patches, "0x%03X", u32(ps_r4_shader_patches & 0xFFF));
+	defines[def_it].Name = "NEXTRAY_PATCHES";
+	defines[def_it].Definition = c_nextray_patches;
+	def_it++;
+	for (int i = 2; i < 5; ++i)
+	{
+		sh_name[len] = c_nextray_patches[i];
+		++len;
+	}
+
 	sh_name[len] = 0;
+	{
+		string_path cached;
+		xr_strcpy(cached, sh_name);
+		xr_strcat(cached, shader_cache_suffix());
+		if (shader_precompile::t_variant_only)
+		{
+			xr_strcpy(shader_precompile::t_variant, cached);
+			return S_OK;
+		}
+		if (shader_precompile::t_skinning == INT_MIN)
+			shader_warmup::note_variant(cached);
+	}
 
 	// finish
 	defines[def_it].Name = 0;
@@ -2012,64 +2646,25 @@ HRESULT CRender::shader_compile(
 	strncpy_s(extension, pTarget, 2);
 	xr_strcat(folder, extension);
 
-#ifdef RAYLINK_DX12
-    std::string corrected;
-    const bool pixel = extension[0] == 'p' && extension[1] == 's';
-    const bool vertex = extension[0] == 'v' && extension[1] == 's';
-    if (pixel || vertex)
-    {
-        bool foundRule = false;
-        auto read = [&](const std::string& file) {
-            std::string contents;
-            const auto path = getShaderPath() + file;
-            if (IReader* input = FS.r_open("$game_shaders$", path.c_str()))
-            {
-                foundRule = true;
-                if (input->length())
-                    contents.assign(static_cast<const char*>(input->pointer()), size_t(input->length()));
-                FS.r_close(input);
-            }
-            return contents;
-        };
-        const std::string_view source(reinterpret_cast<const char*>(pSrcData), SrcDataLen);
-        const auto file = vertex ? std::string(std::string_view(name).substr(0, std::string_view(name).find('('))) + ".vs" :
-            dx12::PixelRuleName(name, m_MSAASample);
-        corrected = vertex ? dx12::AdaptVertexShader(file, source, read) : dx12::AdaptPixelShader(source, read(file));
-        if (!corrected.empty())
-        {
-            pSrcData = reinterpret_cast<const DWORD*>(corrected.data());
-            SrcDataLen = UINT(corrected.size());
-            Msg("* [DX12] Applied shader rule '%s%s'", file.c_str(), vertex ? ".dx12" : "");
-        }
-        else if (foundRule)
-            Msg("~ [DX12] Shader rule '%s%s' did not match, keeping original source", file.c_str(), vertex ? ".dx12" : "");
-    }
-    const bool adapted = !corrected.empty();
-#else
-    constexpr bool adapted = false;
-#endif
-
 	FS.update_path(folder_name, "$game_shaders$", folder);
 	xr_strcat(folder_name, "\\");
 
-	// coop: Skip package enumeration when the result cannot be selected.
-	const bool generatedOnly = adapted || psDeviceFlags2.test(rsPrecompiledShaders);
-	m_file_set.clear();
-	if (!generatedOnly)
-		FS.file_list(m_file_set, folder_name, FS_ListFiles | FS_RootOnly, "*");
+	FS_FileSet file_set; // not the member: the pre-compilation threads compile too
+	FS.file_list(file_set, folder_name, FS_ListFiles | FS_RootOnly, "*");
 
 	string_path temp_file_name, file_name;
 	bool const useGeneratedShaderCache =
-		generatedOnly || !match_shader_id(name, sh_name, m_file_set, temp_file_name);
+		psDeviceFlags2.test(rsPrecompiledShaders) || !match_shader_id(name, sh_name, file_set, temp_file_name);
 	if (useGeneratedShaderCache)
 	{
 		string_path file;
-		xr_strcpy(file, adapted ? "shaders_cache\\r4_dx12\\" : "shaders_cache\\r4\\");
+		xr_strcpy(file, "shaders_cache\\r4\\");
 		xr_strcat(file, name);
 		xr_strcat(file, ".");
 		xr_strcat(file, extension);
 		xr_strcat(file, "\\");
 		xr_strcat(file, sh_name);
+		xr_strcat(file, shader_cache_suffix());
 		FS.update_path(file_name, "$app_data_root$", file);
 	}
 	else
@@ -2082,9 +2677,41 @@ HRESULT CRender::shader_compile(
 	if (useGeneratedShaderCache)
 		source_crc = getShaderSourceCrc32(pSrcData, SrcDataLen, ::Render->getShaderPath());
 
-	if (FS.exist(file_name))
+	// Pre-compilation: the cache file only, S_FALSE when compiled
+	if (shader_precompile::t_ahead)
 	{
-		RL_SHADER_TIME(cacheTime, cache);
+		if (FS.exist(file_name) || !shader_precompile::begin(file_name))
+			return S_OK;
+		includer Includer;
+		LPD3DBLOB code = nullptr, errors = nullptr;
+		_result = D3DCompile(pSrcData, SrcDataLen, "", defines, &Includer, pFunctionName, pTarget, Flags, 0, &code, &errors);
+		if (SUCCEEDED(_result))
+		{
+			IWriter* file = FS.w_open(file_name);
+			file->w_u32(crc32(code->GetBufferPointer(), code->GetBufferSize()));
+			file->w(code->GetBufferPointer(), (u32)code->GetBufferSize());
+			FS.w_close(file);
+			_result = S_FALSE;
+		}
+		else
+			Msg("! Shader pre-compilation: %s: %s", file_name, errors ? (LPCSTR)errors->GetBufferPointer() : "failed");
+		_RELEASE(code);
+		_RELEASE(errors);
+		shader_precompile::finish(file_name);
+		return _result;
+	}
+	// A pre-compilation thread compiling this one: its result instead of a second compile
+	if (!FS.exist(file_name))
+	{
+		CTimer wait;
+		wait.Start();
+		if (shader_precompile::wait_for(file_name))
+			shader_progress::stall_wait(wait.GetElapsed_sec() * 1000.f);
+	}
+
+	if (!r__shader_debug && FS.exist(file_name))
+	{
+		PROF_EVENT("shader_compile: from the cache");
 		IReader* file = FS.r_open(file_name);
 		if (useGeneratedShaderCache)
 		{
@@ -2098,7 +2725,6 @@ HRESULT CRender::shader_compile(
 
 					if (real_crc == crc)
 					{
-						RL_SHADER_STOP(cacheTime);
 						_result = create_shader(pTarget, (DWORD*)file->pointer(), file->elapsed(), file_name, result, o.disasm);
 					}
 				}
@@ -2117,7 +2743,6 @@ HRESULT CRender::shader_compile(
 
 			if (real_crc == crc)
 			{
-				RL_SHADER_STOP(cacheTime);
 				_result = create_shader(pTarget, (DWORD*)file->pointer(), file->elapsed(), file_name, result, o.disasm);
 			}
 		}
@@ -2129,7 +2754,13 @@ HRESULT CRender::shader_compile(
 		includer Includer;
 		LPD3DBLOB pShaderBuf = NULL;
 		LPD3DBLOB pErrorBuf = NULL;
-		RL_SHADER_TIME(compileTime, compile);
+		PROF_EVENT("shader_compile: D3DCompile");
+		CTimer compile_time;
+		compile_time.Start();
+		// r__shader_debug emits debug info + skips optimization so RenderDoc can step the HLSL source
+		DWORD compileFlags = Flags;
+		if (r__shader_debug)
+			compileFlags |= D3DCOMPILE_DEBUG | D3DCOMPILE_SKIP_OPTIMIZATION;
 		_result =
 			D3DCompile(
 				pSrcData,
@@ -2137,24 +2768,29 @@ HRESULT CRender::shader_compile(
 				"", //NULL, //LPCSTR pFileName,	//	NVPerfHUD bug workaround.
 				defines, &Includer, pFunctionName,
 				pTarget,
-				Flags, 0,
+				compileFlags, 0,
 				&pShaderBuf,
 				&pErrorBuf
 			);
-		RL_SHADER_STOP(compileTime);
 
+		shader_progress::stall_compile(compile_time.GetElapsed_sec() * 1000.f);
 		if (SUCCEEDED(_result))
 		{
-			IWriter* file = FS.w_open(file_name);
+			shader_progress::compiled();
+			// don't cache the debug blob, keyed by source CRC, it would later load as if it were a normal build
+			if (!r__shader_debug)
+			{
+				IWriter* file = FS.w_open(file_name);
 
-			u32 const crc = crc32(pShaderBuf->GetBufferPointer(), pShaderBuf->GetBufferSize());
+				u32 const crc = crc32(pShaderBuf->GetBufferPointer(), pShaderBuf->GetBufferSize());
 
-			if (useGeneratedShaderCache)
-				file->w_u32(source_crc);
+				if (useGeneratedShaderCache)
+					file->w_u32(source_crc);
 
-			file->w_u32(crc);
-			file->w(pShaderBuf->GetBufferPointer(), (u32)pShaderBuf->GetBufferSize());
-			FS.w_close(file);
+				file->w_u32(crc);
+				file->w(pShaderBuf->GetBufferPointer(), (u32)pShaderBuf->GetBufferSize());
+				FS.w_close(file);
+			}
 
 			_result = create_shader(pTarget, (DWORD*)pShaderBuf->GetBufferPointer(), (u32)pShaderBuf->GetBufferSize(),
 			                        file_name, result, o.disasm);

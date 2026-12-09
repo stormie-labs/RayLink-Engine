@@ -5,6 +5,12 @@
 
 # exclude binaries and temporary files
 _build/
+# Optional vendor SDKs and generated FSR shader bytecode are build inputs/cache.
+src/3rd party/NVIDIA-DLSS/
+src/3rd party/Intel-XeSS/
+src/3rd party/FidelityFX-FSR3/generated/
+src/3rd party/FidelityFX-FSR3/generated_dx12/
+src/3rd party/FidelityFX-FSR3/generated_wrappers/
 /src/*.tss
 /**/x64/
 **/.vs/

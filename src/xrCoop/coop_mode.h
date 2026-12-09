@@ -19,7 +19,6 @@
 
 #include <atomic>
 #include <cstddef>
-#include <functional>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -225,8 +224,6 @@ public:
 	// --- P-B: delivery (net::host_broadcast, host_stream, client_send forward here; their callers do not change)
 	// A world change to everyone who sees it (reliable lanes wait in the join queue of a loading player).
 	virtual void deliver(Msg type, const Writer& payload, Lane lane, PeerId except) = 0;
-	// The mode owns its audience and local links; a producer can additionally reject a player by a content rule.
-	virtual void deliver_filtered(Msg, const Writer&, Lane, PeerId, const std::function<bool(PeerId)>&) {}
 	// An unreliable state stream, the same audience rule.
 	virtual void stream(Msg type, const Writer& payload, PeerId except) = 0;
 	// What this process asks of whoever decides for it.

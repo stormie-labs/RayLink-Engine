@@ -186,12 +186,15 @@ const char* msg_name(Msg type)
 	case Msg::StateDump: return "StateDump";
 	case Msg::OnlineSetComplete: return "OnlineSetComplete";
 
-	case Msg::VoiceFrame: return "VoiceFrame";
-	case Msg::VoiceAudio: return "VoiceAudio";
 	case Msg::VehicleReq: return "VehicleReq";
 	case Msg::VehicleSeat: return "VehicleSeat";
 	case Msg::VehicleInput: return "VehicleInput";
 	case Msg::VehicleState: return "VehicleState";
+	case Msg::VoiceFrame: return "VoiceFrame";
+	case Msg::VoiceRadioState: return "VoiceRadioState";
+	case Msg::VoiceRadioTrunk: return "VoiceRadioTrunk";
+	case Msg::VoiceRadioDelivery: return "VoiceRadioDelivery";
+	case Msg::VoiceRadioSync: return "VoiceRadioSync";
 	}
 
 	// Unknown value: format into a small rotating buffer so several calls can live in one log line.
@@ -308,7 +311,6 @@ MsgSender msg_sender(Msg type)
 	case Msg::EntityResync: // a client's digest of a bucket differs
 	case Msg::VehicleReq: // a player asks for a seat or out
 	case Msg::VehicleInput: // the driver's keys, the decider applies them
-	case Msg::VoiceFrame:
 	case Msg::StateDumpRequest: return MsgSender::ClientOnly;
 
 	// both: an owner's change the host relays, a client's request the host answers in kind; handlers check the sender
@@ -330,7 +332,11 @@ MsgSender msg_sender(Msg type)
 	case Msg::TradeOp:
 	case Msg::SyncSet: // a client's own data to the host (checked there), the host's changes to clients
 	case Msg::Tunnel: // both ways over the trunk; the host's process takes it from its bridge only
-	case Msg::ScriptEvent: return MsgSender::Either;
+	case Msg::ScriptEvent:
+	case Msg::VoiceFrame: return MsgSender::Either;
+	case Msg::VoiceRadioState: return MsgSender::ClientOnly;
+	case Msg::VoiceRadioDelivery:
+	case Msg::VoiceRadioSync: return MsgSender::HostOnly;
 
 	// What a map server's bridge sends to the host's process
 	case Msg::LevelSnapshot:
@@ -338,9 +344,9 @@ MsgSender msg_sender(Msg type)
 	case Msg::LevelXferUp:
 	case Msg::LevelHash:
 	case Msg::LevelJournal: // the map server's facts, in order
+	case Msg::VoiceRadioTrunk:
 	case Msg::MapServerState: return MsgSender::TrunkOnly;
 
-	case Msg::VoiceAudio:
 	case Msg::ContentRules: return MsgSender::HostOnly;
 	case Msg::ContentFp: return MsgSender::ClientOnly;
 	// core messages: the Session's own dispatch checks them

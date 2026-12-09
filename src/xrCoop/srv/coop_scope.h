@@ -127,6 +127,7 @@ inline bool scope_row(Msg type, Scope& out)
 	case Msg::NewCharacter:
 	// the Lua RPC of mods runs in the world server's Lua
 	case Msg::ScriptEvent:
+	case Msg::VoiceRadioDelivery:
 	// The server's debug is the world server's; every player and every map server gets it
 	case Msg::DebugState: out = Scope::World; return true;
 
@@ -136,6 +137,9 @@ inline bool scope_row(Msg type, Scope& out)
 	case Msg::PlayerEquip:
 	case Msg::PlayerAnim:
 	case Msg::PlayerShot:
+	case Msg::VoiceFrame: // local voice is handled by the authority of the sender's level
+	case Msg::VoiceRadioState:
+	case Msg::VoiceRadioSync:
 	case Msg::PlayerGrenade:
 	case Msg::PlayerHit:
 	case Msg::EntitySpawn:
@@ -188,8 +192,6 @@ inline bool scope_row(Msg type, Scope& out)
 	case Msg::OnlineSetComplete:
 	// Cars (docs/VEHICLES.md): a car and the bodies in it are objects of the sender's level; its authority seats, drives and tells
 	// the players of that level. Not every level's, not kept by the world server (reaches_every_level, kept_from_every_level)
-	case Msg::VoiceFrame:
-	case Msg::VoiceAudio:
 	case Msg::VehicleReq:
 	case Msg::VehicleSeat:
 	case Msg::VehicleInput:
@@ -205,6 +207,7 @@ inline bool scope_row(Msg type, Scope& out)
 	case Msg::LevelHash:
 	case Msg::LevelResync:
 	case Msg::Tunnel:
+	case Msg::VoiceRadioTrunk:
 	case Msg::MapServerState:
 	case Msg::MapServerOrder:
 	// The journal of a map server and the world server's answer to it

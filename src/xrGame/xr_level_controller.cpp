@@ -3,6 +3,7 @@
 #include "../xrEngine/xr_ioconsole.h"
 #include "../xrEngine/xr_input.h"
 #include "../xrEngine/xr_ioc_cmd.h"
+#include "../xrEngine/gamepad_glyphs.h"
 #include "xr_level_controller.h"
 #include "string_table.h"
 
@@ -118,7 +119,13 @@ _action actions[] = {
 	{"freelook", kFREELOOK, _both},
 	{"cam_autoaim", kCAM_AUTOAIM, _sp},
 	{"editor", kEDITOR, _both},
-	{"coop_voice_ptt", kCOOP_VOICE, _both},
+	{"use_or_reload", kUSE_OR_RELOAD, _sp},
+	{"wpn_swap", kWPN_SWAP, _sp},
+	{"wpn_holster", kWPN_HOLSTER, _sp},
+	{"radial_menu", kRADIAL_MENU, _sp},
+	{"prone", kPRONE, _sp},
+	{"wpn_laser", kWPN_LASER, _sp},
+	{"coop_radio_talk", kCOOP_RADIO_TALK, _sp},
 	{NULL, kLASTACTION, _both}
 };
 
@@ -188,6 +195,76 @@ _keyboard keyboards[] = {
 	{"mouse4", MOUSE_4}, {"mouse5", MOUSE_5},
 	{"mouse6", MOUSE_6}, {"mouse7", MOUSE_7},
 	{"mouse8", MOUSE_8}, 
+	// Gamepad keys (xr_input.h): the buttons, held (_hold), pressed while LT is held (_aim), tapped twice (_double), the
+	// left stick's directions
+	{"gpA", GP_A},
+	{"gpB", GP_B},
+	{"gpX", GP_X},
+	{"gpY", GP_Y},
+	{"gpLB", GP_LB},
+	{"gpRB", GP_RB},
+	{"gpLT", GP_LT},
+	{"gpRT", GP_RT},
+	{"gpBACK", GP_BACK},
+	{"gpSTART", GP_START},
+	{"gpLS", GP_LS},
+	{"gpRS", GP_RS},
+	{"gpDPAD_UP", GP_DPAD_UP},
+	{"gpDPAD_DOWN", GP_DPAD_DOWN},
+	{"gpDPAD_LEFT", GP_DPAD_LEFT},
+	{"gpDPAD_RIGHT", GP_DPAD_RIGHT},
+	{"gpA_hold", GP_A + GP_HOLD},
+	{"gpB_hold", GP_B + GP_HOLD},
+	{"gpX_hold", GP_X + GP_HOLD},
+	{"gpY_hold", GP_Y + GP_HOLD},
+	{"gpLB_hold", GP_LB + GP_HOLD},
+	{"gpRB_hold", GP_RB + GP_HOLD},
+	{"gpLT_hold", GP_LT + GP_HOLD},
+	{"gpRT_hold", GP_RT + GP_HOLD},
+	{"gpBACK_hold", GP_BACK + GP_HOLD},
+	{"gpSTART_hold", GP_START + GP_HOLD},
+	{"gpLS_hold", GP_LS + GP_HOLD},
+	{"gpRS_hold", GP_RS + GP_HOLD},
+	{"gpDPAD_UP_hold", GP_DPAD_UP + GP_HOLD},
+	{"gpDPAD_DOWN_hold", GP_DPAD_DOWN + GP_HOLD},
+	{"gpDPAD_LEFT_hold", GP_DPAD_LEFT + GP_HOLD},
+	{"gpDPAD_RIGHT_hold", GP_DPAD_RIGHT + GP_HOLD},
+	{"gpA_aim", GP_A + GP_AIM},
+	{"gpB_aim", GP_B + GP_AIM},
+	{"gpX_aim", GP_X + GP_AIM},
+	{"gpY_aim", GP_Y + GP_AIM},
+	{"gpLB_aim", GP_LB + GP_AIM},
+	{"gpRB_aim", GP_RB + GP_AIM},
+	{"gpRT_aim", GP_RT + GP_AIM},
+	{"gpBACK_aim", GP_BACK + GP_AIM},
+	{"gpSTART_aim", GP_START + GP_AIM},
+	{"gpLS_aim", GP_LS + GP_AIM},
+	{"gpRS_aim", GP_RS + GP_AIM},
+	{"gpDPAD_UP_aim", GP_DPAD_UP + GP_AIM},
+	{"gpDPAD_DOWN_aim", GP_DPAD_DOWN + GP_AIM},
+	{"gpDPAD_LEFT_aim", GP_DPAD_LEFT + GP_AIM},
+	{"gpDPAD_RIGHT_aim", GP_DPAD_RIGHT + GP_AIM},
+	{"gpA_double", GP_A + GP_DOUBLE},
+	{"gpB_double", GP_B + GP_DOUBLE},
+	{"gpX_double", GP_X + GP_DOUBLE},
+	{"gpY_double", GP_Y + GP_DOUBLE},
+	{"gpLB_double", GP_LB + GP_DOUBLE},
+	{"gpRB_double", GP_RB + GP_DOUBLE},
+	{"gpLT_double", GP_LT + GP_DOUBLE},
+	{"gpRT_double", GP_RT + GP_DOUBLE},
+	{"gpBACK_double", GP_BACK + GP_DOUBLE},
+	{"gpSTART_double", GP_START + GP_DOUBLE},
+	{"gpLS_double", GP_LS + GP_DOUBLE},
+	{"gpRS_double", GP_RS + GP_DOUBLE},
+	{"gpDPAD_UP_double", GP_DPAD_UP + GP_DOUBLE},
+	{"gpDPAD_DOWN_double", GP_DPAD_DOWN + GP_DOUBLE},
+	{"gpDPAD_LEFT_double", GP_DPAD_LEFT + GP_DOUBLE},
+	{"gpDPAD_RIGHT_double", GP_DPAD_RIGHT + GP_DOUBLE},
+	{"gpLS_up", GP_LS_UP},
+	{"gpLS_down", GP_LS_DOWN},
+	{"gpLS_left", GP_LS_LEFT},
+	{"gpLS_right", GP_LS_RIGHT},
+	{"gpVIRTUAL", GP_VIRTUAL},
 
 	// RavenAscendant: additional 100 entries, will let the bind console command bind actions to values that won't get triggered by keyboard input
 	// but can be triggered from the level.press_action functions
@@ -321,6 +398,50 @@ void initialize_bindings()
 		g_key_bindings[idx].m_action = &actions[idx];
 }
 
+bool g_gamepad_playstation = false;
+
+// A gamepad button's name, an Xbox controller's or a PlayStation one's
+static LPCSTR gamepad_button_name(int b)
+{
+	static LPCSTR xbox[GP_BUTTON_COUNT] = {"A", "B", "X", "Y", "LB", "RB", "LT", "RT", "View", "Menu", "L3", "R3",
+		"D-pad Up", "D-pad Down", "D-pad Left", "D-pad Right"};
+	static LPCSTR playstation[GP_BUTTON_COUNT] = {"Cross", "Circle", "Square", "Triangle", "L1", "R1", "L2", "R2",
+		"Create", "Options", "L3", "R3", "D-pad Up", "D-pad Down", "D-pad Left", "D-pad Right"};
+	return (g_gamepad_playstation ? playstation : xbox)[b];
+}
+
+extern int g_gp_glyphs;
+
+LPCSTR gamepad_button_text(int b)
+{
+	static char glyph[GP_BUTTON_COUNT][2];
+	if (!g_gp_glyphs)
+		return gamepad_button_name(b);
+	glyph[b][0] = gamepad_glyphs::to_char(b);
+	glyph[b][1] = 0;
+	return glyph[b];
+}
+
+// "Pad A", "Pad A (hold)", "Pad LT + A", "Pad left stick up"
+static bool gamepad_key_name(int dik, LPSTR dest, int dest_sz)
+{
+	static LPCSTR stick[4] = {"up", "down", "left", "right"};
+	auto names = [](int b) { return gamepad_button_name(b); };
+	if (dik >= GP_LS_UP && dik <= GP_LS_RIGHT)
+		xr_sprintf(dest, dest_sz, "Pad left stick %s", stick[dik - GP_LS_UP]);
+	else if (dik >= GP_A + GP_AIM && dik < GP_A + GP_AIM + GP_BUTTON_COUNT)
+		xr_sprintf(dest, dest_sz, "Pad %s + %s", names(GP_LT - GP_A), names(dik - GP_A - GP_AIM));
+	else if (dik >= GP_A + GP_DOUBLE && dik < GP_A + GP_DOUBLE + GP_BUTTON_COUNT)
+		xr_sprintf(dest, dest_sz, "Pad %s (double tap)", names(dik - GP_A - GP_DOUBLE));
+	else if (dik >= GP_A + GP_HOLD && dik < GP_A + GP_HOLD + GP_BUTTON_COUNT)
+		xr_sprintf(dest, dest_sz, "Pad %s (hold)", names(dik - GP_A - GP_HOLD));
+	else if (dik >= GP_A && dik < GP_A + GP_BUTTON_COUNT)
+		xr_sprintf(dest, dest_sz, "Pad %s", names(dik - GP_A));
+	else
+		return false;
+	return true;
+}
+
 void remap_keys()
 {
 	int idx = 0;
@@ -329,7 +450,8 @@ void remap_keys()
 	{
 		buff[0] = 0;
 		_keyboard& kb = keyboards[idx];
-		bool res = pInput->get_dik_name(kb.dik, buff, sizeof(buff));
+		bool res = is_gamepad_key(kb.dik) ? gamepad_key_name(kb.dik, buff, sizeof(buff)) :
+			pInput->get_dik_name(kb.dik, buff, sizeof(buff));
 		if (res)
 			kb.key_local_name = buff;
 		else
@@ -435,6 +557,9 @@ bool is_group_matching(_key_group g1, _key_group g2)
 
 bool is_binded(EGameActions _action_id, int _dik)
 {
+	if (is_gamepad_key(_dik) && gamepad_binding(_dik) != kNOTBINDED)
+		return gamepad_binding(_dik) == _action_id;
+
 	_binding* pbinding = &g_key_bindings[_action_id];
 	if (pbinding->m_keyboard[0] && pbinding->m_keyboard[0]->dik == _dik)
 		return true;
@@ -467,6 +592,9 @@ int get_action_dik(EGameActions _action_id, int idx)
 
 EGameActions get_binded_action(int _dik)
 {
+	if (is_gamepad_key(_dik) && gamepad_binding(_dik) != kNOTBINDED)
+		return gamepad_binding(_dik);
+
 	for (int idx = 0; idx < bindings_count; ++idx)
 	{
 		_binding* binding = &g_key_bindings[idx];
@@ -484,9 +612,53 @@ EGameActions get_binded_action(int _dik)
 	return kNOTBINDED;
 }
 
+bool g_gamepad_prompts = false;
+int g_gp_glyphs = 1; // prompts show the buttons' glyphs (gamepad_glyphs.h), else their names
+
+// The gamepad key that does the action, as a prompt names it: "X", "Hold Y", "LT + LB" (or their glyphs). Buttons
+// first, then while aiming, then held, then the left stick; an action decided at the press counts for the actions it
+// can be (use or reload)
+static bool gamepad_action_prompt(EGameActions action, LPSTR dest, int dest_sz)
+{
+	static char glyph[GP_BUTTON_COUNT + 1][2];
+	auto names = [](int b) -> LPCSTR
+	{
+		if (!g_gp_glyphs)
+			return gamepad_button_name(b);
+		glyph[b][0] = gamepad_glyphs::to_char(b);
+		glyph[b][1] = 0;
+		return glyph[b];
+	};
+	auto does = [action](EGameActions bound)
+	{
+		return bound == action ||
+			(bound == kUSE_OR_RELOAD && (action == kUSE || action == kWPN_RELOAD));
+	};
+	for (int b = 0; b < GP_BUTTON_COUNT; ++b)
+		if (does(gamepad_binding(GP_A + b)))
+			return xr_sprintf(dest, dest_sz, "%s", names(b)), true;
+	for (int b = 0; b < GP_BUTTON_COUNT; ++b)
+		if (does(gamepad_binding(GP_A + GP_AIM + b)))
+			return xr_sprintf(dest, dest_sz, g_gp_glyphs ? "%s+%s" : "%s + %s", names(GP_LT - GP_A), names(b)), true;
+	for (int b = 0; b < GP_BUTTON_COUNT; ++b)
+		if (does(gamepad_binding(GP_A + GP_HOLD + b)))
+			return xr_sprintf(dest, dest_sz, "Hold %s", names(b)), true;
+	for (int b = 0; b < GP_BUTTON_COUNT; ++b)
+		if (does(gamepad_binding(GP_A + GP_DOUBLE + b)))
+			return xr_sprintf(dest, dest_sz, "Double tap %s", names(b)), true;
+	for (int key = GP_LS_UP; key <= GP_LS_RIGHT; ++key)
+		if (does(gamepad_binding(key)))
+			return g_gp_glyphs ? xr_sprintf(dest, dest_sz, "%c", gamepad_glyphs::to_char(gamepad_glyphs::left_stick)) :
+				xr_sprintf(dest, dest_sz, "Left Stick"), true;
+	return false;
+}
+
 void GetActionAllBinding(LPCSTR _action, char* dst_buff, int dst_buff_sz)
 {
 	int action_id = action_name_to_id(_action);
+	if (g_gamepad_prompts && action_id != kNOTBINDED &&
+		gamepad_action_prompt(EGameActions(action_id), dst_buff, dst_buff_sz))
+		return;
 	_binding* pbinding = &g_key_bindings[action_id];
 
 	string128 prim;
@@ -509,6 +681,19 @@ void GetActionAllBinding(LPCSTR _action, char* dst_buff, int dst_buff_sz)
 	else
 		xr_sprintf(dst_buff, dst_buff_sz, "%s%s%s", prim[0] ? prim : "", (sec[0] && prim[0]) ? " , " : "",
 		           sec[0] ? sec : "");
+}
+
+LPCSTR gamepad_key_prompt(int dik)
+{
+	static string64 prompt;
+	prompt[0] = 0;
+	if (g_gamepad_prompts && !is_gamepad_key(dik))
+	{
+		const EGameActions action = get_binded_action(dik);
+		if (action == kNOTBINDED || !gamepad_action_prompt(action, prompt, sizeof(prompt)))
+			prompt[0] = 0;
+	}
+	return prompt;
 }
 
 ConsoleBindCmds bindConsoleCmds;
@@ -784,9 +969,254 @@ void ConsoleBindCmds::save(IWriter* F)
 }
 
 
+static EGameActions s_gamepad_bindings[GP_KEY_COUNT];
+static EGameActions s_gamepad_resolved[GP_KEY_COUNT];
+static int s_gamepad_keys[GP_KEY_COUNT]; // a keyboard or mouse key instead of an action, 0 none
+
+EGameActions gamepad_binding(int gp_key)
+{
+	if (!is_gamepad_key(gp_key))
+		return kNOTBINDED;
+	const int i = gp_key - GP_FIRST;
+	return s_gamepad_resolved[i] != kNOTBINDED ? s_gamepad_resolved[i] : s_gamepad_bindings[i];
+}
+
+int gamepad_key_binding(int gp_key)
+{
+	return is_gamepad_key(gp_key) ? s_gamepad_keys[gp_key - GP_FIRST] : 0;
+}
+
+int action_key_held(EGameActions action)
+{
+	for (int idx = 0; idx < 2; ++idx)
+	{
+		const int dik = get_action_dik(action, idx);
+		if (dik && pInput->iGetAsyncKeyState(dik))
+			return dik;
+	}
+	for (int key = GP_FIRST; key <= GP_LAST; ++key)
+		if (pInput->iGetAsyncKeyState(key) && gamepad_binding(key) == action)
+			return key;
+	return 0;
+}
+
+bool is_action_key_held(EGameActions action) { return action_key_held(action) != 0; }
+
+void gamepad_resolve(int gp_key, EGameActions action)
+{
+	if (is_gamepad_key(gp_key))
+		s_gamepad_resolved[gp_key - GP_FIRST] = action;
+}
+
+static void gamepad_unbind_all()
+{
+	for (int i = 0; i < GP_KEY_COUNT; ++i)
+	{
+		s_gamepad_bindings[i] = kNOTBINDED;
+		s_gamepad_keys[i] = 0;
+	}
+}
+
+// The layout's version: a layout saved by an older one gets the bindings added since, on keys left free
+// (gamepad_layout_update). 2: LT + R3 the alternative aim; 4: RB held night vision again (3 had the actions wheel there,
+// now on the radial menu's buttons: its name is unknown, the key left free); 5: B held lies down, Y tapped twice lowers the weapon (on keys left free), R3 no longer the knife; 6: R3 the quick melee, RB
+// tapped twice the weapon's laser, D-pad down tapped twice wipes the mask (on keys left free)
+static const int kLayoutVersion = 6;
+static int s_layout_version = kLayoutVersion;
+
+void gamepad_layout_update()
+{
+	// Once, after the saved settings are loaded: a gp_unbind_all typed later stays as typed
+	static bool s_checked = false;
+	if (s_checked)
+		return;
+	s_checked = true;
+	if (s_layout_version >= kLayoutVersion)
+		return;
+	if (s_layout_version < 2 && s_gamepad_bindings[GP_RS + GP_AIM - GP_FIRST] == kNOTBINDED)
+		s_gamepad_bindings[GP_RS + GP_AIM - GP_FIRST] = kWPN_FUNC;
+	const int rb_hold = GP_RB + GP_HOLD - GP_FIRST;
+	if (s_layout_version == 3 && !s_gamepad_keys[rb_hold] && s_gamepad_bindings[rb_hold] == kNOTBINDED)
+		s_gamepad_bindings[rb_hold] = kNIGHT_VISION;
+	auto add = [](int key, EGameActions action)
+	{
+		if (!s_gamepad_keys[key - GP_FIRST] && s_gamepad_bindings[key - GP_FIRST] == kNOTBINDED)
+			s_gamepad_bindings[key - GP_FIRST] = action;
+	};
+	if (s_layout_version < 5)
+	{
+		add(GP_B + GP_HOLD, kPRONE);
+		add(GP_Y + GP_DOUBLE, kSAFEMODE);
+		if (s_gamepad_bindings[GP_RS - GP_FIRST] == kWPN_1)
+			s_gamepad_bindings[GP_RS - GP_FIRST] = kNOTBINDED;
+	}
+	if (s_layout_version < 6)
+	{
+		add(GP_RS, kCUSTOM24);
+		add(GP_RB + GP_DOUBLE, kWPN_LASER);
+		add(GP_DPAD_DOWN + GP_DOUBLE, kCAM_ZOOM_IN);
+		// 5 had the free look on L3 held: the sprint only
+		if (s_gamepad_bindings[GP_LS + GP_HOLD - GP_FIRST] == kFREELOOK)
+			s_gamepad_bindings[GP_LS + GP_HOLD - GP_FIRST] = kNOTBINDED;
+	}
+	s_layout_version = kLayoutVersion;
+}
+
+// Like STALKER 2's: the left stick moves (L3 sprints), the right one looks (R3 the quick melee,
+// GAMMA's custom24; LT + R3 the alternative aim: the weapon's other sight or aiming position), LT aims, RT fires, A jumps,
+// B crouches (a toggle, gp_crouch_toggle; held: lies down), X uses what's looked at or reloads (unjams a jammed weapon;
+// held: the next ammo type), Y swaps weapons (held: hides it, tapped twice: lowers it), LB held
+// opens the radial menu (pressed: the detector; while held the other buttons do mods' actions: quick melee...),
+// RB the torch (held: night vision, tapped twice: the weapon's laser, by scripts), LT + LB / RB lean, the D-pad: up the
+// fire mode (held: the weapon's function), down the inventory (tapped twice: wipes the mask, GAMMA's cam_zoom_in),
+// left / right the quick slots (held: the other two),
+// View the PDA, Menu the main menu
+void gamepad_default_layout()
+{
+	static const struct
+	{
+		int key;
+		EGameActions action;
+	} layout[] = {
+		{GP_LS_UP, kFWD}, {GP_LS_DOWN, kBACK}, {GP_LS_LEFT, kL_STRAFE}, {GP_LS_RIGHT, kR_STRAFE},
+		{GP_LS, kSPRINT_TOGGLE},
+		{GP_RS, kCUSTOM24}, {GP_RS + GP_AIM, kWPN_FUNC},
+		{GP_LT, kWPN_ZOOM}, {GP_RT, kWPN_FIRE},
+		{GP_A, kJUMP}, {GP_B, kCROUCH}, {GP_B + GP_HOLD, kPRONE},
+		{GP_X, kUSE_OR_RELOAD}, {GP_X + GP_HOLD, kWPN_NEXT},
+		{GP_Y, kWPN_SWAP}, {GP_Y + GP_HOLD, kWPN_HOLSTER}, {GP_Y + GP_DOUBLE, kSAFEMODE},
+		{GP_LB, kDETECTOR}, {GP_LB + GP_HOLD, kRADIAL_MENU}, {GP_LB + GP_AIM, kL_LOOKOUT},
+		{GP_RB, kTORCH}, {GP_RB + GP_HOLD, kNIGHT_VISION}, {GP_RB + GP_AIM, kR_LOOKOUT},
+		{GP_RB + GP_DOUBLE, kWPN_LASER},
+		{GP_DPAD_UP, kWPN_FIREMODE_NEXT}, {GP_DPAD_UP + GP_HOLD, kWPN_FUNC},
+		{GP_DPAD_DOWN, kINVENTORY}, {GP_DPAD_DOWN + GP_DOUBLE, kCAM_ZOOM_IN},
+		{GP_DPAD_LEFT, kQUICK_USE_1}, {GP_DPAD_LEFT + GP_HOLD, kQUICK_USE_3},
+		{GP_DPAD_RIGHT, kQUICK_USE_2}, {GP_DPAD_RIGHT + GP_HOLD, kQUICK_USE_4},
+		{GP_BACK, kACTIVE_JOBS}, {GP_START, kQUIT},
+	};
+	gamepad_unbind_all();
+	for (const auto& b : layout)
+		s_gamepad_bindings[b.key - GP_FIRST] = b.action;
+}
+
+// gp_bind <gamepad key> <action or keyboard / mouse key>, e.g. gp_bind gpA jump, gp_bind gpDPAD_UP_aim kK (a mod's key,
+// pressed while the button is); saved as the whole layout after gp_unbind_all
+class CCC_GamepadBind : public IConsole_Command
+{
+public:
+	CCC_GamepadBind(LPCSTR N) : IConsole_Command(N) {}
+
+	virtual void Execute(LPCSTR args)
+	{
+		string256 key = "", action = "";
+		sscanf(args, "%255s %255s", key, action);
+		_keyboard* kb = keyname_to_ptr(key);
+		if (!kb || !is_gamepad_key(kb->dik) || kb->dik == GP_VIRTUAL)
+			return;
+		const int i = kb->dik - GP_FIRST;
+		if (_action* a = action_name_to_ptr(action))
+		{
+			s_gamepad_bindings[i] = a->id;
+			s_gamepad_keys[i] = 0;
+		}
+		else if (_keyboard* pressed = keyname_to_ptr(action))
+		{
+			if (is_gamepad_key(pressed->dik))
+				return;
+			s_gamepad_bindings[i] = kNOTBINDED;
+			s_gamepad_keys[i] = pressed->dik;
+		}
+	}
+
+	virtual void Save(IWriter* F)
+	{
+		F->w_printf("gp_unbind_all\r\n");
+		for (int i = 0; i < GP_KEY_COUNT; ++i)
+		{
+			LPCSTR key = dik_to_keyname(GP_FIRST + i, false);
+			LPCSTR action = s_gamepad_keys[i] ? dik_to_keyname(s_gamepad_keys[i], false) :
+				(s_gamepad_bindings[i] != kNOTBINDED ? id_to_action_name(s_gamepad_bindings[i]) : nullptr);
+			if (key && action)
+				F->w_printf("%s %s %s\r\n", cName, key, action);
+		}
+	}
+};
+
+class CCC_GamepadUnbind : public IConsole_Command
+{
+public:
+	CCC_GamepadUnbind(LPCSTR N) : IConsole_Command(N) {}
+
+	virtual void Execute(LPCSTR args)
+	{
+		_keyboard* kb = keyname_to_ptr(args);
+		if (kb && is_gamepad_key(kb->dik))
+		{
+			s_gamepad_bindings[kb->dik - GP_FIRST] = kNOTBINDED;
+			s_gamepad_keys[kb->dik - GP_FIRST] = 0;
+		}
+	}
+};
+
+class CCC_GamepadUnbindAll : public IConsole_Command
+{
+public:
+	CCC_GamepadUnbindAll(LPCSTR N) : IConsole_Command(N) { bEmptyArgsHandled = TRUE; }
+	virtual void Execute(LPCSTR args)
+	{
+		gamepad_unbind_all();
+		s_layout_version = 1; // a saved layout follows; gp_layout_version after it says how old (none: 1)
+	}
+};
+
+class CCC_GamepadLayoutVersion : public IConsole_Command
+{
+public:
+	CCC_GamepadLayoutVersion(LPCSTR N) : IConsole_Command(N) {}
+	virtual void Execute(LPCSTR args) { s_layout_version = atoi(args); }
+	virtual void Save(IWriter* F) { F->w_printf("%s %d\r\n", cName, kLayoutVersion); }
+};
+
+class CCC_GamepadDefaultLayout : public IConsole_Command
+{
+public:
+	CCC_GamepadDefaultLayout(LPCSTR N) : IConsole_Command(N) { bEmptyArgsHandled = TRUE; }
+	virtual void Execute(LPCSTR args) { gamepad_default_layout(); }
+};
+
+// gp_get_bind <gamepad key>: its action's name ("none"), or the keyboard key it presses, as the command's status, for
+// the options menu
+class CCC_GamepadGetBind : public IConsole_Command
+{
+	string64 m_last;
+public:
+	CCC_GamepadGetBind(LPCSTR N) : IConsole_Command(N) { m_last[0] = 0; }
+
+	virtual void Execute(LPCSTR args)
+	{
+		_keyboard* kb = keyname_to_ptr(args);
+		const bool pad = kb && is_gamepad_key(kb->dik);
+		const int dik = pad ? s_gamepad_keys[kb->dik - GP_FIRST] : 0;
+		const EGameActions a = pad ? s_gamepad_bindings[kb->dik - GP_FIRST] : kNOTBINDED;
+		LPCSTR dik_name = dik ? dik_to_keyname(dik, false) : nullptr;
+		xr_strcpy(m_last, dik_name ? dik_name : (a == kNOTBINDED ? "none" : id_to_action_name(a)));
+	}
+	virtual void Status(TStatus& S) { xr_strcpy(S, m_last); }
+	virtual void Save(IWriter*) {}
+};
+
 void CCC_RegisterInput()
 {
 	initialize_bindings();
+	for (int i = 0; i < GP_KEY_COUNT; ++i)
+		s_gamepad_resolved[i] = kNOTBINDED;
+	gamepad_default_layout(); // also clears the keyboard keys (gamepad_unbind_all)
+	CMD1(CCC_GamepadBind, "gp_bind");
+	CMD1(CCC_GamepadUnbind, "gp_unbind");
+	CMD1(CCC_GamepadUnbindAll, "gp_unbind_all");
+	CMD1(CCC_GamepadDefaultLayout, "gp_default_layout");
+	CMD1(CCC_GamepadGetBind, "gp_get_bind");
+	CMD1(CCC_GamepadLayoutVersion, "gp_layout_version");
 	CMD2(CCC_Bind, "bind", 0);
 	CMD2(CCC_Bind, "bind_sec", 1);
 	CMD2(CCC_UnBind, "unbind", 0);

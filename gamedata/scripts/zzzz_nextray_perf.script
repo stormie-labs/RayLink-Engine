@@ -1,0 +1,464 @@
+-- neXt-Ray performance patches for GAMMA's mods (in the engine's gamedata). The original mods stay untouched: this script
+-- wraps their functions at runtime, and what they compute and show stays the same; only when the work runs changes.
+-- A patch applies only to the mod's exact known version (the bytecode of the functions it relies on); after an update
+-- of that mod it stays off (one log line with the new fingerprints) and the mod runs as it is.
+--   nextray_perf_off: a file in appdata turns every patch off (for comparisons).
+--
+-- 1. Dynamic Anomalies (drx_da_main): every anomaly registers its own actor_on_update closure, which returns at once
+--    unless the anomaly's own timer (binder.on_update_time) is due. Some 200 closures are called every frame only to
+--    return. One dispatcher calls a closure only when its anomaly's timer is due; the closure checks it itself again.
+--    The due time is kept next to the closure: only the anomaly's spawn and the closure itself write it (read back
+--    after each call), and reading it from the binder every frame is what cost the time.
+-- 2. Useful Idiots (illish.lib.surge): the emission cover cache, built on the first update of every load (about 1.6 s
+--    of raycasts behind the loading screen), is built by the mod's own code spread over the first frames, ~2 ms each.
+--    Anything that needs the cache sooner gets it finished on the spot; with an emission running it builds at once.
+-- 3. 3DSS (z_3dss_shader_switcher): while a save loads, the inventory is put back slot by slot and every slot change
+--    normalizes the new weapon's scope marker shaders (about 25 ms each, 20 to 60 times per load, mostly the same few
+--    weapons, one per frame). While the load runs the requests are only noted; at the end of the load, before the
+--    first frame is shown (on_loading_screen_key_prompt), each weapon is normalized once by the mod's own function.
+--    After that every call goes straight to the mod, except for weapons other characters hold: normalizing one creates
+--    its HUD data, the HUD model loaded for nothing (7-45 ms on the Deck, a hitch each time an NPC's weapon comes
+--    through), as an NPC's weapon is only ever drawn as its world model. When the actor takes such a weapon, the slot
+--    change normalizes it as before.
+-- 4. Simulation objects (simulation_objects): get_server_entity(id) scans the whole simulation registry (smart terrains
+--    and squads, ~1000) for the id, called at every squad update for its target and smart terrain (~2 s of a 3-minute
+--    flight on the Deck). It looks the id up in an index of the registry instead, the same first entry the scan finds;
+--    the index is rebuilt after the registry changes (register, unregister, or its size or table changed).
+-- 5. Guards Spawner (guards_spawner): on_enemy_eval, called for every enemy check of every NPC, went through every
+--    guard squad's every member with level.object_by_id, both characters' communities and the factions' relations,
+--    and for each member a second pass over the guards of its smart (~10% of the NPCs' updates on the Deck). Only a
+--    member that is the checking NPC or the checked enemy can change the result: the same loops, with those lookups
+--    only for that member.
+
+local log_prefix = "* [neXt-Ray perf] "
+
+local function msg(fmt, ...)
+	log(log_prefix .. string.format(fmt, ...))
+end
+
+-- A function's bytecode without debug info, hashed (as _g_patches.script): the same for the same code
+local function fingerprint(f)
+	if type(f) ~= "function" then return "none" end
+	local ok, d = pcall(string.dump, f, true)
+	if not ok then return "?" end
+	local h = 0
+	for i = 1, #d do h = (h * 31 + d:byte(i)) % 2147483647 end
+	return #d .. ":" .. h
+end
+
+-- The known versions (GAMMA, 2026-10)
+local KNOWN = {
+	da_update = "938:774180173", -- drx_da_main: the anomaly's actor_on_update closure (returns until binder.on_update_time)
+	surge_build = "766:1699894902", surge_nearby = "445:1118901213", -- illish.lib.surge buildCovers, nearbyCovers
+	pos_snap = "74:1471059612", -- illish.lib.pos snap
+	tdss_normalize = "262:1173514111", -- z_3dss_shader_switcher.normalize_marker_shaders
+	sim_get = "102:1009438135", sim_register = "241:5271822", sim_unregister = "153:449143374", -- simulation_objects get_server_entity, register, unregister
+	guards_enemy_eval = "786:931259035", -- guards_spawner.on_enemy_eval
+}
+
+---------------------------------------------------------------------------------------------------------------------
+-- 1. Dynamic Anomalies: one dispatcher for the anomalies' timed update closures
+
+local da_sched = {} -- update key -> { binder = anomaly binder, func = the mod's closure }
+local da_count = 0
+local da_known = nil -- the closures are the known code: checked on the first one
+
+local function da_patch()
+	if not (drx_da_main and type(drx_da_main.callbacks) == "table") then return false end
+	local abf = bind_anomaly_field and bind_anomaly_field.anomaly_field_binder
+	if not (abf and abf.net_spawn and abf.net_destroy) then return false end
+
+	local spawn = abf.net_spawn
+	abf.net_spawn = function(self, se_abstract)
+		local result = spawn(self, se_abstract)
+		local key = self.update_key
+		local cb = key and drx_da_main.callbacks[key]
+		if da_known == nil and cb and type(cb.func) == "function" then
+			local fp = fingerprint(cb.func)
+			da_known = fp == KNOWN.da_update
+			if not da_known then
+				msg("Dynamic Anomalies' update closure is not the known one (%s), kept", fp)
+			end
+		end
+		if da_known and cb and cb.callback == "actor_on_update" and type(cb.func) == "function" and type(self.on_update_time) == "number" then
+			UnregisterScriptCallback("actor_on_update", cb.func)
+			if not da_sched[key] then da_count = da_count + 1 end
+			da_sched[key] = { binder = self, func = cb.func, due = self.on_update_time }
+		end
+		return result
+	end
+
+	local destroy = abf.net_destroy
+	abf.net_destroy = function(self)
+		local key = self.update_key
+		if key and da_sched[key] then
+			da_sched[key] = nil
+			da_count = da_count - 1
+		end
+		return destroy(self)
+	end
+	return true
+end
+
+local function da_update()
+	local tg = time_global()
+	local callbacks = drx_da_main.callbacks
+	for key, e in pairs(da_sched) do
+		if tg >= e.due then
+			local cb = callbacks[key]
+			if not cb or cb.func ~= e.func then
+				-- The mod removed or registered the closure again: from now on it is the mod's own registration
+				da_sched[key] = nil
+				da_count = da_count - 1
+			else
+				e.func()
+				e.due = e.binder.on_update_time or tg
+			end
+		end
+	end
+end
+
+---------------------------------------------------------------------------------------------------------------------
+-- 2. Useful Idiots: the emission cover cache built over the first frames
+
+local surge_co = nil          -- the mod's buildCovers running as a coroutine
+local surge_timer = nil       -- time spent in it this frame
+local surge_budget_us = 2000
+local surge_load_window = true -- until the first actor_on_update: the call from the first update
+local surge_frames = 0
+local surge_snaps, surge_yields, surge_us = 0, 0, 0
+
+local function surge_finish()
+	local co = surge_co
+	surge_timer = nil -- no yields from here on
+	while co and coroutine.status(co) ~= "dead" do
+		local okc, err = coroutine.resume(co)
+		if not okc then
+			msg("cover cache build failed: %s", tostring(err))
+			break
+		end
+	end
+	surge_co = nil
+end
+
+local function surge_active()
+	local s = surge_manager and surge_manager.is_started and surge_manager.is_started()
+	local p = psi_storm_manager and psi_storm_manager.is_started and psi_storm_manager.is_started()
+	return s or p
+end
+
+local function surge_patch()
+	local ok, SURGE = pcall(require, "illish.lib.surge")
+	if not (ok and type(SURGE) == "table" and type(SURGE.buildCovers) == "function") then return false end
+	local okp, POS = pcall(require, "illish.lib.pos")
+	if not (okp and type(POS) == "table" and type(POS.snap) == "function") then return false end
+	local fb, fn, fs = fingerprint(SURGE.buildCovers), fingerprint(SURGE.nearbyCovers), fingerprint(POS.snap)
+	if fb ~= KNOWN.surge_build or fn ~= KNOWN.surge_nearby or fs ~= KNOWN.pos_snap then
+		msg("Useful Idiots' cover cache functions are not the known ones (%s %s %s), kept", fb, fn, fs)
+		return false
+	end
+
+	local build = SURGE.buildCovers
+	local snap = POS.snap
+
+	-- nearbyCovers snaps each sample point to the AI grid, then tests it for cover: the step to yield between
+	POS.snap = function(...)
+		if surge_co and surge_timer and coroutine.running() == surge_co then
+			surge_snaps = surge_snaps + 1
+			surge_timer:stop()
+			if surge_timer:time() >= surge_budget_us then
+				surge_yields = surge_yields + 1
+				coroutine.yield()
+				-- resumed in a later frame: surge_update started that frame's timer already
+			else
+				surge_timer:start()
+			end
+		end
+		return snap(...)
+	end
+
+	SURGE.buildCovers = function(force)
+		if surge_co then
+			if force then
+				surge_co = nil -- abandoned: the forced build starts over below
+			else
+				surge_finish()
+			end
+		elseif surge_load_window and not force and not surge_active() then
+			surge_load_window = false
+			surge_frames = 0
+			surge_co = coroutine.create(function() build() end)
+			return {}, {} -- the first update ignores the result
+		end
+		return build(force)
+	end
+	return true
+end
+
+local function surge_update()
+	surge_load_window = false
+	if not surge_co then return end
+	if surge_active() then
+		-- An emission started while the cache was still building: finish it now, as the mod would have had it
+		surge_finish()
+		msg("emission started: cover cache finished at once")
+		return
+	end
+	surge_timer = profile_timer()
+	surge_timer:start()
+	local frame_timer = profile_timer()
+	frame_timer:start()
+	local okc, err = coroutine.resume(surge_co)
+	frame_timer:stop()
+	surge_us = surge_us + frame_timer:time()
+	surge_frames = surge_frames + 1
+	if not okc then
+		msg("cover cache build failed: %s", tostring(err))
+		surge_co = nil
+	elseif coroutine.status(surge_co) == "dead" then
+		msg("emission cover cache built over %d frames, %.0f ms in all, %d grid snaps, %d yields", surge_frames, surge_us / 1000, surge_snaps, surge_yields)
+		surge_co = nil
+	end
+	surge_timer = nil
+end
+
+---------------------------------------------------------------------------------------------------------------------
+-- 3. 3DSS: marker shader normalization once per weapon after a load
+
+local tdss_loading = true -- from the script load (the start of a load) to the end of the load
+local tdss_pending = {} -- weapon id -> true
+local tdss_calls, tdss_done, tdss_others = 0, 0, 0
+local tdss_deadline = nil -- fallback when the end of the load isn't signalled: 10 s after the first update
+
+-- In someone's hands or inventory other than the actor's
+local function tdss_held_by_other(weapon)
+	local parent = weapon and weapon.parent and weapon:parent()
+	return parent ~= nil and parent:id() ~= 0
+end
+
+local function tdss_patch()
+	local m = z_3dss_shader_switcher
+	if not (m and type(m.normalize_marker_shaders) == "function") then return false end
+	local fp = fingerprint(m.normalize_marker_shaders)
+	if fp ~= KNOWN.tdss_normalize then
+		msg("3DSS's normalize_marker_shaders is not the known one (%s), kept", fp)
+		return false
+	end
+	local normalize = m.normalize_marker_shaders
+	m.normalize_marker_shaders = function(weapon)
+		if tdss_held_by_other(weapon) then
+			tdss_others = tdss_others + 1
+			return
+		end
+		if tdss_loading and weapon and weapon.id then
+			tdss_pending[weapon:id()] = true
+			tdss_calls = tdss_calls + 1
+			return
+		end
+		return normalize(weapon)
+	end
+	m.nextray_normalize = normalize
+	return true
+end
+
+local function tdss_flush()
+	if not tdss_loading then return end
+	tdss_loading = false
+	local pending = tdss_pending
+	tdss_pending = {}
+	local normalize = tdss_on and z_3dss_shader_switcher.nextray_normalize
+	if not normalize then return end
+	for id in pairs(pending) do
+		local obj = level.object_by_id(id)
+		if obj and not tdss_held_by_other(obj) then
+			normalize(obj)
+			tdss_done = tdss_done + 1
+		end
+	end
+end
+
+---------------------------------------------------------------------------------------------------------------------
+-- 4. Simulation objects: get_server_entity by an index of the registry
+
+local sim_index = nil -- id -> server entity; nil after the registry changed
+local sim_index_of, sim_index_size = nil, -1 -- the registry table and size it was built from
+
+local function sim_patch()
+	local m = simulation_objects
+	if not (m and type(m.get_server_entity) == "function" and type(m.register) == "function"
+		and type(m.unregister) == "function") then return false end
+	local fg, fr, fu = fingerprint(m.get_server_entity), fingerprint(m.register), fingerprint(m.unregister)
+	if fg ~= KNOWN.sim_get or fr ~= KNOWN.sim_register or fu ~= KNOWN.sim_unregister then
+		msg("simulation_objects is not the known one (%s %s %s), kept", fg, fr, fu)
+		return false
+	end
+	local register, unregister = m.register, m.unregister
+	m.register = function(se_obj, ...)
+		sim_index = nil
+		return register(se_obj, ...)
+	end
+	m.unregister = function(se_obj, ...)
+		sim_index = nil
+		return unregister(se_obj, ...)
+	end
+	m.get_server_entity = function(id)
+		local registry, size = m.object_registry, m.object_registry_size
+		if not sim_index or registry ~= sim_index_of or size ~= sim_index_size then
+			local index = {}
+			for i = 1, size do
+				local se_obj = registry[i]
+				local key = se_obj.id
+				if index[key] == nil then index[key] = se_obj end
+			end
+			sim_index, sim_index_of, sim_index_size = index, registry, size
+		end
+		return sim_index[id]
+	end
+	return true
+end
+
+---------------------------------------------------------------------------------------------------------------------
+-- 5. Guards Spawner: on_enemy_eval's lookups only for the member that is one of the two characters
+
+local function guards_patch()
+	local m = guards_spawner
+	if not (m and type(m.on_enemy_eval) == "function" and debug and debug.getupvalue) then return false end
+	local fp = fingerprint(m.on_enemy_eval)
+	if fp ~= KNOWN.guards_enemy_eval then
+		msg("guards_spawner's on_enemy_eval is not the known one (%s), kept", fp)
+		return false
+	end
+	local guards_t -- the mod's smart -> settings table, a local of the script
+	for i = 1, 64 do
+		local name, value = debug.getupvalue(m.on_enemy_eval, i)
+		if not name then break end
+		if name == "guards_t" then guards_t = value end
+	end
+	if type(guards_t) ~= "table" then return false end
+
+	local original = m.on_enemy_eval
+	local function on_enemy_eval(obj, enemy, flags)
+		local obj_id, enemy_id = obj:id(), enemy:id()
+		for smart_name, t in pairs(m.guarded_smarts) do
+			for i = 1, #t do
+				local squad = alife_object(t[i])
+				if squad and squad.commander_id then
+					for se_npc in squad:squad_members() do
+						local id = se_npc.id
+						-- Another member's checks compared its id with both and changed nothing
+						if id == obj_id or id == enemy_id then
+							local npc = level.object_by_id(id)
+							local smarts_faction = guards_t[smart_name] and guards_t[smart_name].smart_faction
+							if npc and smarts_faction then
+								local is_enemy
+								if id == obj_id then
+									is_enemy = game_relations.is_factions_enemies(smarts_faction, character_community(enemy))
+								else
+									is_enemy = game_relations.is_factions_enemies(smarts_faction, character_community(obj))
+								end
+								if is_enemy ~= nil and is_enemy == false then
+									flags.override = true
+									flags.result = false
+								end
+								-- guard vs guard: the other one among this smart's guards
+								local other = id == obj_id and enemy_id or obj_id
+								local t2 = m.guarded_smarts[smart_name]
+								for ii = 1, #t2 do
+									local squad_2 = alife_object(t2[ii])
+									if squad_2 and squad_2.commander_id then
+										for se_npc_2 in squad_2:squad_members() do
+											local id_2 = se_npc_2.id
+											if (id_2 == other or (id == obj_id and id == enemy_id and id_2 == id))
+												and level.object_by_id(id_2) then
+												flags.override = true
+												flags.result = false
+											end
+										end
+									end
+								end
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+	m.on_enemy_eval = on_enemy_eval
+	UnregisterScriptCallback("on_enemy_eval", original)
+	RegisterScriptCallback("on_enemy_eval", on_enemy_eval)
+	return true
+end
+
+---------------------------------------------------------------------------------------------------------------------
+
+local da_on, surge_on, tdss_on, sim_on, guards_on = false, false, false, false, false
+local reported = false
+local reported_after = 0
+
+local function actor_on_update()
+	if tdss_on and tdss_loading and tdss_deadline and time_global() > tdss_deadline then tdss_flush() end
+	if da_on then da_update() end
+	if surge_on then surge_update() end
+	if not reported and time_global() > reported_after then
+		reported = true
+		if tdss_calls > 0 then
+			msg("3DSS: %d marker normalization requests done as %d", tdss_calls, tdss_done)
+		end
+		if tdss_others > 0 then
+			msg("3DSS: %d normalizations of other characters' weapons left out", tdss_others)
+		end
+		msg("Dynamic Anomalies dispatcher %s (%d anomalies), emission cover cache %s, 3DSS normalization after loads %s, simulation index %s, guards' enemy checks %s",
+			da_on and da_known and "on" or "off", da_count, surge_on and "spread over frames" or "off", tdss_on and "on" or "off",
+			sim_on and "on" or "off", guards_on and "on" or "off")
+	end
+end
+
+function on_game_start()
+	local f = getFS()
+	local off = io.open(f:update_path("$app_data_root$", "nextray_perf_off"), "r")
+	if off then
+		off:close()
+		msg("off (appdata\\nextray_perf_off)")
+		return
+	end
+	da_on = da_patch()
+	surge_on = surge_patch()
+	tdss_on = tdss_patch()
+	sim_on = sim_patch()
+	guards_on = guards_patch()
+	RegisterScriptCallback("actor_on_update", actor_on_update)
+	RegisterScriptCallback("actor_on_first_update", function()
+		reported_after = time_global() + 5000
+		tdss_deadline = time_global() + 10000
+	end)
+	if tdss_on then
+		RegisterScriptCallback("on_loading_screen_key_prompt", tdss_flush)
+	end
+end
+
+---------------------------------------------------------------------------------------------------------------------
+-- Measuring aid (the console lowercases its commands): run_string zzzz_nextray_perf.bench()
+function bench()
+	local function B(n, f, k)
+		k = k or 100
+		if type(f) ~= "function" then
+			log(string.format("~bench %-28s n/a", n))
+			return
+		end
+		local t = profile_timer()
+		t:start()
+		for i = 1, k do f() end
+		t:stop()
+		log(string.format("~bench %-28s %9.1f us", n, t:time() / k))
+	end
+	local lg = demonized_ledge_grabbing
+	B("ledge.checkLedgeGrabbing", lg and lg.checkLedgeGrabbing)
+	B("ledge.checkClimbPrecondition", lg and lg.checkClimbPrecondition)
+	B("ledge.getActorWeights", lg and lg.getActorWeights)
+	B("ledge.getActorMaxWalkWeight", lg and lg.getActorMaxWalkWeight)
+	B("IsMoveState(mcClimb)", function() return IsMoveState("mcClimb") end)
+	B("actor:get_total_weight", function() return db.actor:get_total_weight() end)
+	B("actor:iterate_belt", function() db.actor:iterate_belt(function() end) end)
+	local okS, S = pcall(require, "illish.lib.surge")
+	B("surge.buildCovers(true)", okS and S and function() S.buildCovers(true) end, 1)
+end

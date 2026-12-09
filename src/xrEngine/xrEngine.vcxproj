@@ -930,6 +930,7 @@
     <ClInclude Include="dedicated_server_only.h" />
     <ClInclude Include="defines.h" />
     <ClInclude Include="device.h" />
+    <ClInclude Include="svp_state.h" />
     <ClInclude Include="GIFResource.h" />
     <ClInclude Include="MonitorList.h" />
     <ClInclude Include="edit_actions.h" />
@@ -1010,8 +1011,13 @@
     <ClInclude Include="xr_efflensflare.h" />
     <ClInclude Include="xr_input.h" />
     <ClInclude Include="xr_input_xinput.h" />
+    <ClInclude Include="xr_input_hid.h" />
+    <ClInclude Include="mod_cost.h" />
     <ClInclude Include="XR_IOConsole.h" />
     <ClInclude Include="xr_ioc_cmd.h" />
+    <ClInclude Include="svp_console_policy.h" />
+    <ClInclude Include="svp_gameplay_cvars.h" />
+    <ClInclude Include="svp_crash_context.h" />
     <ClInclude Include="xr_object.h" />
     <ClInclude Include="xr_object_list.h" />
     <ClInclude Include="x_ray.h" />
@@ -1044,7 +1050,7 @@
     <ClCompile Include="CustomHUD.cpp" />
     <ClCompile Include="defines.cpp" />
     <ClCompile Include="device.cpp" />
-    <ClCompile Include="GIFResource.cpp" />
+    <ClCompile Include="remote_console.cpp" />
     <ClCompile Include="MonitorList.cpp" />
     <ClCompile Include="Device_create.cpp" />
     <ClCompile Include="Device_destroy.cpp" />
@@ -1069,6 +1075,7 @@
     <ClCompile Include="Feel_Vision.cpp" />
     <ClCompile Include="fmesh.cpp" />
     <ClCompile Include="GameFont.cpp" />
+    <ClCompile Include="GIFResource.cpp" />
     <ClCompile Include="GameMtlLib.cpp" />
     <ClCompile Include="GameMtlLib_Engine.cpp" />
     <ClCompile Include="ICollidable.cpp" />
@@ -1134,11 +1141,18 @@
     <ClCompile Include="xr_efflensflare.cpp" />
     <ClCompile Include="Xr_input.cpp" />
     <ClCompile Include="xr_input_xinput.cpp" />
+    <ClCompile Include="xr_input_hid.cpp" />
+    <ClCompile Include="mod_cost.cpp" />
     <ClCompile Include="XR_IOConsole.cpp" />
     <ClCompile Include="XR_IOConsole_callback.cpp" />
     <ClCompile Include="XR_IOConsole_control.cpp" />
     <ClCompile Include="XR_IOConsole_get.cpp" />
     <ClCompile Include="xr_ioc_cmd.cpp" />
+    <ClCompile Include="svp_gameplay_cvars.cpp" />
+    <ClCompile Include="svp_crash_context.cpp" />
+    <ClCompile Include="svp_state.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
     <ClCompile Include="xr_object.cpp" />
     <ClCompile Include="xr_object_list.cpp" />
     <ClCompile Include="x_ray.cpp" />
@@ -1148,7 +1162,7 @@
     <ResourceCompile Include="resource.rc" />
   </ItemGroup>
   <ItemGroup>
-    <Image Include="splash_xrcs_en.bmp" />
+    <Image Include="splash_xrcs_dx11.bmp" />
     <Image Include="stalker_cs.ico" />
   </ItemGroup>
   <ItemGroup>
@@ -1225,8 +1239,15 @@
     <ProjectReference Include="..\3rd party\OpenAL-new\OpenAL-new.vcxproj">
       <Project>{10d13331-3282-43f9-bea0-150d80388b52}</Project>
     </ProjectReference>
+    <ProjectReference Include="$(SolutionDir)3rd party\giflib\giflib.vcxproj">
+      <Project>{db4ecfcd-1f1f-4436-8a44-95fcc20c91e9}</Project>
+      <LinkLibraryDependencies>false</LinkLibraryDependencies>
+    </ProjectReference>
     <ProjectReference Include="..\3rd party\optick\optick.vcxproj" Condition="'$(Platform)' == 'x64' And ('$(Configuration)' == 'ProfiledDX11' Or '$(Configuration)' == 'VerifiedDX11' Or '$(Configuration)' == 'VerifiedDX11ASAN' Or '$(Configuration)' == 'VerifiedDX8' Or '$(Configuration)' == 'VerifiedDX9')">
       <Project>{4ddc8f7a-3b57-4250-9404-d2ee1991be78}</Project>
+    </ProjectReference>
+    <ProjectReference Include="..\3rd party\moc\moc.vcxproj">
+      <Project>{44d6edb9-1ee8-4622-a874-0ac965958c2c}</Project>
     </ProjectReference>
   </ItemGroup>
   <ItemGroup Condition="'$(Configuration)|$(Platform)'=='Verified|x64'">
@@ -1299,24 +1320,6 @@
       <Project>{57A498C9-A741-4DDF-8EFC-BFB9EB6B00E2}</Project>
     </ProjectReference>
   </ItemGroup>
-  <PropertyGroup Condition="'$(RayLinkDX12)'=='true' and '$(Configuration)|$(Platform)'=='ReleaseR4-AVX|x64'">
-    <TargetName>AnomalyDX12AVX</TargetName>
-    <IntDir>$(xrIntDir)$(ProjectName)\DX12\</IntDir>
-  </PropertyGroup>
-  <ItemDefinitionGroup Condition="'$(RayLinkDX12)'=='true' and '$(Configuration)|$(Platform)'=='ReleaseR4-AVX|x64'">
-    <ClCompile>
-      <PreprocessorDefinitions>RAYLINK_DX12;%(PreprocessorDefinitions)</PreprocessorDefinitions>
-    </ClCompile>
-  </ItemDefinitionGroup>
-  <PropertyGroup Condition="'$(RayLinkDX12)'=='true' and '$(RayLinkNvidia)'=='true' and '$(Configuration)|$(Platform)'=='ReleaseR4-AVX|x64'">
-    <TargetName>AnomalyDX12NVAVX</TargetName>
-    <IntDir>$(xrIntDir)$(ProjectName)\DX12_NV\</IntDir>
-  </PropertyGroup>
-  <ItemDefinitionGroup Condition="'$(RayLinkDX12)'=='true' and '$(RayLinkNvidia)'=='true' and '$(Configuration)|$(Platform)'=='ReleaseR4-AVX|x64'">
-    <ClCompile>
-      <PreprocessorDefinitions>RAYLINK_NVIDIA;%(PreprocessorDefinitions)</PreprocessorDefinitions>
-    </ClCompile>
-  </ItemDefinitionGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">
   </ImportGroup>
@@ -1325,4 +1328,13 @@
       <UserProperties DevPartner_IsInstrumented="1" />
     </VisualStudio>
   </ProjectExtensions>
+  <ItemGroup>
+    <ClInclude Include="remote_console.h" />
+  </ItemGroup>
+  <ItemGroup>
+
+  </ItemGroup>
+  <ItemGroup>
+
+  </ItemGroup>
 </Project>

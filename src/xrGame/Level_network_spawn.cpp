@@ -25,14 +25,17 @@ void CLevel::cl_Process_Spawn(NET_Packet& P)
 	//Msg("cl_Process_Spawn spawning %s", s_name.c_str());
 
 	// Create DC (xrSE)
-	CSE_Abstract* E = F_entity_Create(*s_name);
-	if (receipt.no_factory(E)) return; // coop: no local body can be made for this attempt
-	R_ASSERT2(E, *s_name);
+	CSE_Abstract* E;
+	{
+		PROF_EVENT("spawn: server entity");
+		E = F_entity_Create(*s_name);
+		if (receipt.no_factory(E)) return; // coop: no local body can be made for this attempt
+		R_ASSERT2(E, *s_name);
 
-
-	if (receipt.bad_read(E->Spawn_Read(P), E)) return; // coop: refuse a bad packet for the tagged attempt
-	if (E->s_flags.is(M_SPAWN_UPDATE))
-		E->UPDATE_Read(P);
+		if (receipt.bad_read(E->Spawn_Read(P), E)) return; // coop: refuse a bad packet for the tagged attempt
+		if (E->s_flags.is(M_SPAWN_UPDATE))
+			E->UPDATE_Read(P);
+	}
 
 	if (!E->match_configuration())
 	{
@@ -139,7 +142,11 @@ void CLevel::g_sv_Spawn(CSE_Abstract* E, coop::spawn_commit::Receipt* receipt) /
 
 	// Client spawn
 	//	T.Start		();
-	CObject* O = Objects.Create(*E->s_name);
+	CObject* O;
+	{
+		PROF_EVENT("spawn: create object");
+		O = Objects.Create(*E->s_name);
+	}
 	// Msg				("--spawn--CREATE: %f ms",1000.f*T.GetAsync());
 
 	//	T.Start		();
@@ -153,7 +160,24 @@ void CLevel::g_sv_Spawn(CSE_Abstract* E, coop::spawn_commit::Receipt* receipt) /
         return;
     }
 
-	if (!O->net_Spawn(E))
+	bool spawned;
+	{
+		PROF_EVENT("spawn: net_Spawn");
+		// And by class (profiler rows "net_Spawn <class>"): where spawning online spends its time
+		static xr_unordered_flat_map<CLASS_ID, xr_prof::desc*> by_class;
+		xr_prof::desc*& d = by_class[E->m_tClassID];
+		if (!d)
+		{
+			string16 cls;
+			CLSID2TEXT(E->m_tClassID, cls);
+			string64 name;
+			xr_sprintf(name, "net_Spawn %s", _Trim(cls));
+			d = xr_new<xr_prof::desc>("", xr_strdup(name));
+		}
+		xr_prof::scope class_scope(*d);
+		spawned = !!O->net_Spawn(E);
+	}
+	if (!spawned)
 	{
         Msg("! Failed to spawn entity '%s', net_Spawn failed", *E->s_name);
 		O->net_Destroy();
@@ -217,6 +241,7 @@ void CLevel::g_sv_Spawn(CSE_Abstract* E, coop::spawn_commit::Receipt* receipt) /
 			GEN.write_start();
 			GEN.read_start();
 			GEN.w_u16(u16(O->ID()));
+			PROF_EVENT("spawn: take ownership");
 			cl_Process_Event(E->ID_Parent, GE_OWNERSHIP_TAKE, GEN);
 			//*/
 		}

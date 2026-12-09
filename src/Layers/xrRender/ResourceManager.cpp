@@ -144,6 +144,7 @@ void CResourceManager::_ParseList(sh_list& dest, LPCSTR names)
 
 ShaderElement* CResourceManager::_CreateElement(ShaderElement& S)
 {
+	PROF_EVENT("_CreateElement");
 	if (S.passes.empty()) return 0;
 
 	xrCriticalSectionGuard guard(creationGuard);
@@ -171,6 +172,7 @@ void CResourceManager::_DeleteElement(const ShaderElement* S)
 Shader* CResourceManager::_cpp_Create(IBlender* B, LPCSTR s_shader, LPCSTR s_textures, LPCSTR s_constants,
                                       LPCSTR s_matrices)
 {
+	PROF_EVENT("_cpp_Create");
 	xrCriticalSectionGuard guard(creationGuard);
 
 	CBlender_Compile C;
@@ -268,8 +270,13 @@ Shader* CResourceManager::_cpp_Create(IBlender* B, LPCSTR s_shader, LPCSTR s_tex
 			S.E[0]->passes[0]->ps->hud_disabled = TRUE;
 	}
 
-	// coop: _CreateShader already searches the same registry under creationGuard.
-	return _CreateShader(&S);
+	// Search equal in shaders array
+	for (u32 it = 0; it < v_shaders.size(); it++)
+		if (S.equal(v_shaders[it])) return v_shaders[it];
+
+	// Create _new_ entry
+	Shader* ResultShader = _CreateShader(&S);
+	return ResultShader;
 }
 
 Shader* CResourceManager::_cpp_Create(LPCSTR s_shader, LPCSTR s_textures, LPCSTR s_constants, LPCSTR s_matrices)
@@ -376,48 +383,47 @@ void CResourceManager::Delete(const Shader* S)
 	Msg("! ERROR: Failed to find complete shader");
 }
 
-#ifdef RAYLINK_DX12
-xr_vector<ref_texture> CResourceManager::TextureSnapshot()
+// The registry is non-owning. A destructor waiting for creationGuard cannot
+// remove its entry yet, so acquire a reference only while the count is nonzero.
+ref_texture CResourceManager::reference_texture_locked(CTexture* texture)
 {
-    xr_vector<ref_texture> result;
-    xrCriticalSectionGuard guard(creationGuard);
-    result.reserve(m_textures.size());
-    for (const auto& entry : m_textures)
-        result.emplace_back(entry.second);
-    return result;
+	auto& count = texture->dwReference;
+	u32 refs = count.load(std::memory_order_relaxed);
+	while (refs)
+	{
+		if (count.compare_exchange_weak(refs, refs + 1, std::memory_order_acquire, std::memory_order_relaxed))
+			return ref_texture(texture, false);
+	}
+	return {};
 }
-#endif
 
 void CResourceManager::DeferredUpload()
 {
 	if (!RDEVICE.b_is_Ready) return;
 
-#ifdef RAYLINK_DX12
-    auto textures = TextureSnapshot();
-    Msg("CResourceManager::DeferredUpload -> START, size = %d", u32(textures.size()));
-#else
-	Msg("CResourceManager::DeferredUpload -> START, size = %d", m_textures.size());
-#endif
-
 	CTimer timer;
 	timer.Start();
 
-#ifdef RAYLINK_DX12
-    const DWORD this_thread_id = GetCurrentThreadId();
-    xr_parallel_foreach(textures.begin(), textures.end(), [this_thread_id](const ref_texture& texture)
-    {
-        if (this_thread_id != GetCurrentThreadId()) { PROF_THREAD("X-Ray PPL Thread") }
-        texture->Load();
-    });
-#else
-	static DWORD this_thread_id = 0;
-	this_thread_id = GetCurrentThreadId();
-	xr_parallel_foreach(m_textures.begin(), m_textures.end(), [](auto& pair)
+	// Hold references across worker execution. Load() may need creationGuard.
+	xr_vector<ref_texture> textures;
 	{
-		if (this_thread_id != GetCurrentThreadId()) { PROF_THREAD("X-Ray PPL Thread") }
-		pair.second->Load();
+		xrCriticalSectionGuard guard(creationGuard);
+		textures.reserve(m_textures.size());
+		for (const auto& pair : m_textures)
+		{
+			if (ref_texture texture = reference_texture_locked(pair.second))
+				textures.push_back(texture);
+		}
+	}
+
+	Msg("CResourceManager::DeferredUpload -> START, size = %zu", textures.size());
+	const DWORD caller_thread = GetCurrentThreadId();
+	xr_parallel_foreach(textures.begin(), textures.end(), [caller_thread](const ref_texture& texture)
+	{
+		if (caller_thread != GetCurrentThreadId()) { PROF_THREAD("X-Ray PPL Thread") }
+		if (!texture->m_on_demand)
+			texture->Load();
 	});
-#endif
 
 	Msg("texture loading time: %d", timer.GetElapsed_ms());
 }
@@ -427,18 +433,21 @@ void CResourceManager::DeferredUnload()
 	if (!RDEVICE.b_is_Ready)
 		return;
 
-#ifdef RAYLINK_DX12
-    auto textures = TextureSnapshot();
-    xr_parallel_foreach(textures.begin(), textures.end(), [](const ref_texture& texture)
-    {
-        texture->Unload();
-    });
-#else
-	xr_parallel_foreach(m_textures.begin(), m_textures.end(), [](auto& pair)
+	xr_vector<ref_texture> textures;
 	{
-		pair.second->Unload();
+		xrCriticalSectionGuard guard(creationGuard);
+		textures.reserve(m_textures.size());
+		for (const auto& pair : m_textures)
+		{
+			if (ref_texture texture = reference_texture_locked(pair.second))
+				textures.push_back(texture);
+		}
+	}
+
+	xr_parallel_foreach(textures.begin(), textures.end(), [](const ref_texture& texture)
+	{
+		texture->Unload();
 	});
-#endif
 }
 
 void CResourceManager::UnloadAllTexturesOnLevelUnload()
@@ -446,20 +455,9 @@ void CResourceManager::UnloadAllTexturesOnLevelUnload()
 	if (!RDEVICE.b_is_Ready)
 		return;
 
-#ifdef RAYLINK_DX12
-    auto owners = TextureSnapshot();
-#else
     xrCriticalSectionGuard guard(creationGuard);
-#endif
 
     xr_vector<CTexture*> textures_to_unload;
-#ifdef RAYLINK_DX12
-    textures_to_unload.reserve(owners.size());
-    for (const auto& owner : owners)
-    {
-        CTexture* texture = owner._get();
-        texture->wait_for_loading();
-#else
     textures_to_unload.reserve(m_textures.size());
 
     for (const auto& pair : m_textures)
@@ -467,7 +465,6 @@ void CResourceManager::UnloadAllTexturesOnLevelUnload()
         CTexture* texture = pair.second;
         if (!texture)
             continue;
-#endif
 
         if (texture->flags.bUser)
             continue;
@@ -477,7 +474,7 @@ void CResourceManager::UnloadAllTexturesOnLevelUnload()
             continue;
 
         // Keep UI textures
-        LPCSTR name = *texture->cName;
+        LPCSTR name = pair.first;
         if (strncmp(name, "ui\\", 3) == 0 || strncmp(name, "ui/", 3) == 0)
             continue;
 
@@ -532,18 +529,11 @@ void CResourceManager::_GetMemoryUsage(u32& m_base, u32& c_base, u32& m_lmaps, u
 {
 	m_base = c_base = m_lmaps = c_lmaps = 0;
 
-#ifdef RAYLINK_DX12
-    xrCriticalSectionGuard guard(creationGuard);
-#endif
 	map_Texture::iterator I = m_textures.begin();
 	map_Texture::iterator E = m_textures.end();
 	for (; I != E; I++)
 	{
-#ifdef RAYLINK_DX12
-        const u32 m = I->second->load.Ready() ? I->second->flags.MemoryUsage : 0;
-#else
 		u32 m = I->second->flags.MemoryUsage;
-#endif
 		if (strstr(I->first, "lmap"))
 		{
 			c_lmaps ++;
@@ -563,18 +553,11 @@ void CResourceManager::_DumpMemoryUsage()
 
 	// sort
 	{
-#ifdef RAYLINK_DX12
-        xrCriticalSectionGuard guard(creationGuard);
-#endif
 		map_Texture::iterator I = m_textures.begin();
 		map_Texture::iterator E = m_textures.end();
 		for (; I != E; I++)
 		{
-#ifdef RAYLINK_DX12
-            const u32 m = I->second->load.Ready() ? I->second->flags.MemoryUsage : 0;
-#else
 			u32 m = I->second->flags.MemoryUsage;
-#endif
 			shared_str n = I->second->cName;
 			mtex.insert(mk_pair(m, mk_pair(I->second->dwReference.load(std::memory_order_relaxed), n)));
 		}
@@ -598,13 +581,6 @@ void CResourceManager::Evict()
 }
 
 void CResourceManager::EvictStalledTextures() {
-#ifdef RAYLINK_DX12
-  {
-    decltype(textureLoads.Collect()) completed;
-    xrCriticalSectionGuard guard(creationGuard);
-    completed = textureLoads.Collect();
-  }
-#endif
 #if defined(USE_DX11)
   if (!ps_r__tex_evict_enabled)
     return;
@@ -643,9 +619,6 @@ void CResourceManager::EvictStalledTextures() {
   u32 scanned = 0;
   for (; I != m_textures.end() && scanned < batch_size; ++I, ++scanned) {
     CTexture *tex = I->second;
-#ifdef RAYLINK_DX12
-    if (!tex->load.Ready()) continue;
-#endif
     if (tex->flags.bUser) {
 #ifdef DEBUG
       skip_user++;
@@ -664,14 +637,12 @@ void CResourceManager::EvictStalledTextures() {
 #endif // DEBUG
       continue;
     }
-#ifndef RAYLINK_DX12
     if (!tex->flags.bLoaded) {
 #ifdef DEBUG
       skip_unloaded++;
 #endif // DEBUG
       continue;
     }
-#endif
     // UI textures — PDA, inventory icons, etc. — must never be evicted
     LPCSTR name = I->first;
     if (strncmp(name, "ui\\", 3) == 0 || strncmp(name, "ui/", 3) == 0) {
@@ -707,15 +678,12 @@ void CResourceManager::EvictStalledTextures() {
 
   s_evict_cursor = (I != m_textures.end()) ? xr_string(I->first) : xr_string();
 
-#ifdef DEBUG
-  const u32 total = (u32)m_textures.size();
-#endif
   creationGuard.Leave();
 
 #ifdef DEBUG
   Msg("* [TexEvict] frame=%u total=%u scanned=%u evicted=%u skip_user=%u "
       "skip_name=%u skip_unloaded=%u skip_refs=%u skip_recent=%u freed_kb=%u",
-      cur_frame, total, scanned, evicted, skip_user, skip_name,
+      cur_frame, (u32)m_textures.size(), scanned, evicted, skip_user, skip_name,
       skip_unloaded, skip_refs, skip_recent, evicted_kb);
 #endif // DEBUG
 #endif

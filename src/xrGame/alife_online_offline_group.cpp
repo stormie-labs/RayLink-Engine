@@ -10,6 +10,8 @@
 #include "coop/coop_alife.h"
 #include "coop/coop_squad_members.h"
 #include "coop/coop_spawn_commit.h" // coop: a squad switches as one unit
+#include "coop/coop_sync.h"
+#include "xrCoop/coop_mode.h"
 #include "xrServer_Objects_ALife_Monsters.h"
 #include "ai_space.h"
 #include "alife_simulator.h"
@@ -220,7 +222,7 @@ bool CSE_ALifeOnlineOfflineGroup::synchronize_location()
 
 void CSE_ALifeOnlineOfflineGroup::try_switch_online()
 {
-	if (m_members.empty() || !coop::squad::bound(*this)) // coop: only bound members switch together
+	if (m_members.empty())
 		return;
 
 	// coop: on a client the host decides what is online
@@ -246,6 +248,8 @@ void CSE_ALifeOnlineOfflineGroup::try_switch_online()
 	MEMBERS::iterator E = m_members.end();
 	for (; I != E; ++I)
 	{
+		if (!(*I).second)
+			return; // coop: coop_bind_members, its packet is on the way
 		VERIFY3((*I).second->g_Alive(), "Incorrect situation : some of the OnlineOffline group members is dead",
 		        (*I).second->name_replace());
 		VERIFY3((*I).second->can_switch_online(),
@@ -266,7 +270,7 @@ void CSE_ALifeOnlineOfflineGroup::try_switch_online()
 
 void CSE_ALifeOnlineOfflineGroup::try_switch_offline()
 {
-	if (m_members.empty() || !coop::squad::bound(*this)) // coop: only bound members switch together
+	if (m_members.empty())
 		return;
 
 	// coop: on a client the host decides what is online
@@ -291,6 +295,8 @@ void CSE_ALifeOnlineOfflineGroup::try_switch_offline()
 	MEMBERS::iterator E = m_members.end();
 	for (; I != E; ++I)
 	{
+		if (!(*I).second)
+			return; // coop: coop_bind_members, its packet is on the way
 		VERIFY3((*I).second->g_Alive(), "Incorrect situation : some of the OnlineOffline group members is dead",
 		        (*I).second->name_replace());
 		VERIFY3((*I).second->can_switch_offline(),
@@ -309,6 +315,9 @@ void CSE_ALifeOnlineOfflineGroup::try_switch_offline()
 
 void CSE_ALifeOnlineOfflineGroup::switch_online()
 {
+	// A mirrored squad can already be online when a queued switch reaches the Lua wrapper.
+	if (m_bOnline && coop::sync::alife_frozen() && !coop::mode().decides_here())
+		return;
 	R_ASSERT(!m_bOnline);
 	coop::spawn_commit::SwitchScope spawn_commit(this); // coop: seal the squad only after all members were submitted
 	m_bOnline = true;
@@ -435,7 +444,7 @@ void CSE_ALifeOnlineOfflineGroup::add_location_type(LPCSTR mask)
 	MEMBERS::iterator E = m_members.end();
 	for (; I != E; ++I)
 	{
-		if ((*I).second) // coop: packet members may have only an id, as in clear_location_types
+		if ((*I).second) // coop: coop_bind_members, its packet is on the way
 			setup_location_types_line((*I).second->m_tpaTerrain, mask);
 	}
 }

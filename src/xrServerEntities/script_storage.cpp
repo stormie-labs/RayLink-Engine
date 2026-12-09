@@ -10,6 +10,7 @@
 #include "script_storage.h"
 #include "script_thread.h"
 #include "../xrCore/mezz_stringbuffer.h"
+#include "../xrEngine/mod_cost.h"
 #include <stdarg.h>
 #include <unordered_map>
 #include <set>
@@ -317,6 +318,110 @@ CScriptStorage::~CScriptStorage()
 }
 
 extern int luaopen_lua_extensions(lua_State* L, bool IsDebug = false);
+
+// Native versions of _g.script's trim and str_explode for literal separators, used by _g_patches.script.
+// Same results as the Lua code: Lua's %s whitespace, every piece trimmed, empty pieces kept, the string itself
+// (untrimmed) when the separator is empty or not in it. Loading GAMMA's scripts spends most of its time in these.
+namespace native_strings
+{
+	inline bool lua_space(char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\v' || c == '\f' || c == '\r'; }
+
+	inline void push_trimmed(lua_State* L, const char* s, size_t n)
+	{
+		size_t b = 0, e = n;
+		while (b < e && lua_space(s[b])) b++;
+		while (e > b && lua_space(s[e - 1])) e--;
+		lua_pushlstring(L, s + b, e - b);
+	}
+
+	inline const char* find(const char* s, size_t n, size_t from, const char* sep, size_t m)
+	{
+		if (m == 0 || from > n || n - from < m)
+			return nullptr;
+		const char* end = s + n - m;
+		for (const char* p = s + from; p <= end; p++)
+		{
+			if (*p == *sep && !memcmp(p, sep, m))
+				return p;
+		}
+		return nullptr;
+	}
+
+	int trim_native(lua_State* L)
+	{
+		size_t n;
+		const char* s = luaL_checklstring(L, 1, &n);
+		push_trimmed(L, s, n);
+		return 1;
+	}
+
+	int str_explode_native(lua_State* L)
+	{
+		size_t n, m;
+		const char* s = luaL_checklstring(L, 1, &n);
+		const char* sep = luaL_checklstring(L, 2, &m);
+		const char* hit = find(s, n, 0, sep, m);
+		if (!hit)
+		{
+			lua_createtable(L, 1, 0);
+			lua_pushlstring(L, s, n);
+			lua_rawseti(L, -2, 1);
+			return 1;
+		}
+		lua_createtable(L, 8, 0);
+		int i = 1;
+		size_t start = 0;
+		while (hit)
+		{
+			push_trimmed(L, s + start, size_t(hit - s) - start);
+			lua_rawseti(L, -2, i++);
+			start = size_t(hit - s) + m;
+			hit = find(s, n, start, sep, m);
+		}
+		push_trimmed(L, s + start, n - start);
+		lua_rawseti(L, -2, i);
+		return 1;
+	}
+
+	// str_explode_lim of _g_patches.script: the first n pieces trimmed, then the rest of the string as one piece as
+	// it is (the Lua code joins the remaining pieces with the separator again); the string itself when the separator
+	// isn't in it or n isn't above 0
+	int str_explode_lim_native(lua_State* L)
+	{
+		size_t n, m;
+		const char* s = luaL_checklstring(L, 1, &n);
+		const char* sep = luaL_checklstring(L, 2, &m);
+		const lua_Number lim = luaL_checknumber(L, 3);
+		const char* hit = find(s, n, 0, sep, m);
+		if (!hit || !(lim > 0))
+		{
+			lua_createtable(L, 1, 0);
+			lua_pushlstring(L, s, n);
+			lua_rawseti(L, -2, 1);
+			return 1;
+		}
+		lua_createtable(L, 8, 0);
+		int i = 1;
+		size_t start = 0;
+		for (;;)
+		{
+			if (lua_Number(i) > lim)
+			{
+				lua_pushlstring(L, s + start, n - start);
+				lua_rawseti(L, -2, i);
+				break;
+			}
+			const size_t end = hit ? size_t(hit - s) : n;
+			push_trimmed(L, s + start, end - start);
+			lua_rawseti(L, -2, i++);
+			if (!hit)
+				break;
+			start = end + m;
+			hit = find(s, n, start, sep, m);
+		}
+		return 1;
+	}
+}
 extern lua_CFunction luaopen_socket_core_init();
 extern void pdebug_init_init(lua_State* L);
 
@@ -392,8 +497,19 @@ BOOL lua_debug = FALSE;
 BOOL lua_use_functor_cache = FALSE;
 #endif
 
+// The mod cost overlay's clock (axr_main): microseconds, as a plain C function (a luabind call costs several times
+// more, and the overlay reads it twice per callback function)
+static int profile_clock_us(lua_State* L)
+{
+	lua_pushnumber(L, double(CPU::QPC()) * 1e6 / double(CPU::qpc_freq));
+	return 1;
+}
+
 void CScriptStorage::reinit()
 {
+#ifdef XRGAME_EXPORTS
+	mod_cost::load_reset();
+#endif
 	if (m_virtual_machine)
 		lua_close(m_virtual_machine);
 	
@@ -452,6 +568,10 @@ void CScriptStorage::reinit()
 #endif //!USE_LUAJIT_ONE
 	bool isDebugEnabled = lua_debug;
 	luaopen_lua_extensions(lua(), isDebugEnabled);
+	lua_register(lua(), "profile_clock_us", profile_clock_us);
+	lua_register(lua(), "trim_native", native_strings::trim_native);
+	lua_register(lua(), "str_explode_native", native_strings::str_explode_native);
+	lua_register(lua(), "str_explode_lim_native", native_strings::str_explode_lim_native);
 	disable_os_funcs(lua());
 
 	if (isDebugEnabled)
@@ -718,8 +838,167 @@ bool CScriptStorage::parse_namespace(LPCSTR caNamespaceName, LPSTR b, u32 const 
 	return (true);
 }
 
+// script_chunk_cache: the compiled main chunks of the script files, by file, for this run of the game. A level load
+// runs every script file again from its source: the same text each time, compiled again (~0.3 s of every level load on
+// the Steam Deck). A chunk whose source text is the same (length and two hashes of the whole text, after unlocalizing
+// and the namespace header) loads from its bytecode, dumped with its debug info: the same function, source name and
+// line numbers. Only what compiled without an error is kept
+int g_script_chunk_cache = 1;
+namespace script_chunk_cache
+{
+	// A script file as it is now: in an archive, its place there; a loose file, its size and modification time on
+	// disk (asked each time, not taken from the file list, which can be a load old)
+	struct file_stamp
+	{
+		bool valid = false;
+		u32 vfs = 0, ptr = 0;
+		u64 size = 0, time = 0;
+
+		bool operator==(const file_stamp& o) const
+		{
+			return valid && o.valid && vfs == o.vfs && ptr == o.ptr && size == o.size && time == o.time;
+		}
+	};
+
+	static file_stamp current(const char* path, const CLocatorAPI::file* f)
+	{
+		file_stamp st;
+		if (!f)
+			return st;
+		st.vfs = f->vfs;
+		st.ptr = f->ptr;
+		if (f->vfs != 0xffffffff)
+		{
+			st.size = f->size_real;
+			st.time = f->modif;
+			st.valid = true;
+			return st;
+		}
+		WIN32_FILE_ATTRIBUTE_DATA data;
+		if (!GetFileAttributesEx(path, GetFileExInfoStandard, &data))
+			return st;
+		st.size = (u64(data.nFileSizeHigh) << 32) | data.nFileSizeLow;
+		st.time = (u64(data.ftLastWriteTime.dwHighDateTime) << 32) | data.ftLastWriteTime.dwLowDateTime;
+		st.valid = true;
+		return st;
+	}
+
+	struct entry
+	{
+		size_t size = 0;
+		u64 h1 = 0, h2 = 0;
+		xr_vector<char> bytecode;
+		file_stamp stamp; // of the file it was compiled from
+	};
+	static xr_unordered_map<xr_string, entry> s_chunks;
+	static u32 s_hits = 0, s_misses = 0;
+	static size_t s_bytes = 0; // bytecode kept
+
+	static size_t total_bytes() { return s_bytes; }
+
+	static void hash(const char* p, size_t n, u64& h1, u64& h2)
+	{
+		u64 a = 14695981039346656037ull; // FNV-1a
+		u64 b = 0x9E3779B97F4A7C15ull ^ n;
+		for (size_t i = 0; i < n; i++)
+		{
+			const u8 c = u8(p[i]);
+			a = (a ^ c) * 1099511628211ull;
+			b = (b + c) * 0xC2B2AE3D27D4EB4Full;
+			b ^= b >> 29;
+		}
+		h1 = a;
+		h2 = b;
+	}
+
+	static xr_string key_of(const char* name, const char* name_space)
+	{
+		xr_string key = name;
+		key += '|';
+		key += name_space ? name_space : "";
+		return key;
+	}
+
+	// The file's stamp when its chunk was compiled (taken before reading it): the same stamp later loads the chunk
+	// without reading the file (~500 loose script files per level load: ~0.35 s on the Steam Deck through Proton and
+	// MO2's virtual file system, ~0.15 s on macOS)
+	static void stamp(const char* name, const char* name_space, const file_stamp& st)
+	{
+		auto it = s_chunks.find(key_of(name, name_space));
+		if (it != s_chunks.end())
+			it->second.stamp = st;
+	}
+
+	static bool load_unchanged(lua_State* L, const char* name, const char* name_space, const file_stamp& st)
+	{
+		if (!g_script_chunk_cache || !st.valid)
+			return false;
+		auto it = s_chunks.find(key_of(name, name_space));
+		if (it == s_chunks.end())
+			return false;
+		const entry& e = it->second;
+		if (!(e.stamp == st))
+			return false;
+		if (luaL_loadbuffer(L, e.bytecode.data(), e.bytecode.size(), name) != 0)
+		{
+			lua_pop(L, 1);
+			return false;
+		}
+		s_hits++;
+		return true;
+	}
+
+	static int writer(lua_State*, const void* p, size_t sz, void* ud)
+	{
+		auto* v = static_cast<xr_vector<char>*>(ud);
+		v->insert(v->end(), static_cast<const char*>(p), static_cast<const char*>(p) + sz);
+		return 0;
+	}
+
+	static int load(lua_State* L, const char* buf, size_t size, const char* name, const char* name_space)
+	{
+		if (!g_script_chunk_cache)
+			return luaL_loadbuffer(L, buf, size, name);
+		u64 h1, h2;
+		hash(buf, size, h1, h2);
+		// One entry per file and namespace (_g.script runs as _G and again as the namespace _g, with its header): a
+		// file changed during the run replaces its entry
+		xr_string key = key_of(name, name_space);
+		auto it = s_chunks.find(key);
+		if (it != s_chunks.end() && it->second.size == size && it->second.h1 == h1 && it->second.h2 == h2)
+		{
+			const int r = luaL_loadbuffer(L, it->second.bytecode.data(), it->second.bytecode.size(), name);
+			if (r == 0)
+			{
+				s_hits++;
+				return 0;
+			}
+			lua_pop(L, 1); // the error message: compile the source
+		}
+		s_misses++;
+		const int r = luaL_loadbuffer(L, buf, size, name);
+		if (r == 0)
+		{
+			entry& e = s_chunks[key];
+			s_bytes -= e.bytecode.capacity();
+			e.size = size;
+			e.h1 = h1;
+			e.h2 = h2;
+			e.bytecode.clear();
+			if (lua_dump(L, writer, &e.bytecode) != 0 || e.bytecode.empty())
+				s_chunks.erase(key);
+			else
+			{
+				e.bytecode.shrink_to_fit();
+				s_bytes += e.bytecode.capacity();
+			}
+		}
+		return r;
+	}
+}
+
 bool CScriptStorage::load_buffer(lua_State* L, LPCSTR caBuffer, size_t tSize, LPCSTR caScriptName,
-                                 LPCSTR caNameSpaceName)
+                                 LPCSTR caNameSpaceName, bool cache_chunk)
 {
 	int l_iErrorCode;
 	if (caNameSpaceName && xr_strcmp("_G", caNameSpaceName))
@@ -768,7 +1047,8 @@ bool CScriptStorage::load_buffer(lua_State* L, LPCSTR caBuffer, size_t tSize, LP
 		xr_strcpy(script, total_size, insert);
 		CopyMemory(script + str_len, caBuffer, u32(tSize));
 
-		l_iErrorCode = luaL_loadbuffer(L, script, tSize + str_len, caScriptName);
+		l_iErrorCode = cache_chunk ? script_chunk_cache::load(L, script, tSize + str_len, caScriptName, caNameSpaceName)
+			: luaL_loadbuffer(L, script, tSize + str_len, caScriptName);
 
 		if (dynamic_allocation)
 			xr_free(script);
@@ -777,7 +1057,8 @@ bool CScriptStorage::load_buffer(lua_State* L, LPCSTR caBuffer, size_t tSize, LP
 	{
 		//		try
 		{
-			l_iErrorCode = luaL_loadbuffer(L, caBuffer, tSize, caScriptName);
+			l_iErrorCode = cache_chunk ? script_chunk_cache::load(L, caBuffer, tSize, caScriptName, caNameSpaceName)
+				: luaL_loadbuffer(L, caBuffer, tSize, caScriptName);
 		}
 		//		catch(...) {
 		//			l_iErrorCode= LUA_ERRSYNTAX;
@@ -826,8 +1107,73 @@ static bool unlocalRegex(xr_set<xr_string>& unlocals, xr_string& s, const std::r
 	return false;
 };
 
+#ifdef XRGAME_EXPORTS
+extern u32 g_file_list_ex_calls; // fs_registrator_script.cpp
+extern u64 g_file_list_ex_rescan, g_file_list_ex_list;
+#endif
+XRCORE_API extern u64 g_fs_rescan_enum, g_fs_rescan_check, g_fs_rescan_register; // LocatorAPI.cpp
+XRCORE_API extern u32 g_fs_rescan_files, g_fs_rescan_checked;
+XRCORE_API extern u64 g_fs_prefetch_wait; // LocatorAPI.cpp
+XRCORE_API extern u32 g_fs_prefetch_used;
+
+// stat_script_load: where the time of loading scripts goes (a level load runs every script again)
+namespace script_load_stats
+{
+	u64 t_read = 0, t_unlocal = 0, t_compile = 0, t_run = 0, t_unlocalizers = 0;
+	u32 files = 0, unlocal_files = 0;
+	// Times are the script's own: scripts it loads while it runs (first use of their names) count for them
+	struct file_time { xr_string name; u64 total, unlocal, run; };
+	xr_vector<file_time> per_file;
+	xr_vector<u64> nested; // per do_file on the stack: time of the do_files it ran
+
+	inline u64 now() { return CPU::QPC(); }
+	inline double ms(u64 t) { return double(t) * 1000.0 / double(CPU::qpc_freq); }
+
+	void dump()
+	{
+		Msg("* [Script load] %u files since the last report: read %.0f ms, unlocalize %.0f ms (%u files, reading their lists %.0f ms),"
+			" compile %.0f ms, run %.0f ms", files, ms(t_read), ms(t_unlocal), unlocal_files, ms(t_unlocalizers), ms(t_compile), ms(t_run));
+#ifdef XRGAME_EXPORTS
+		Msg("* [Script load] file_list_open_ex: %u calls, rescanning their folders %.0f ms, listing %.0f ms", g_file_list_ex_calls,
+			ms(g_file_list_ex_rescan), ms(g_file_list_ex_list));
+		g_file_list_ex_calls = 0;
+		g_file_list_ex_rescan = g_file_list_ex_list = 0;
+#endif
+		Msg("* [Script load] forced rescans: %u entries, enumerating %.0f ms, existence checks %.0f ms (%u), registering %.0f ms",
+			g_fs_rescan_files, ms(g_fs_rescan_enum), ms(g_fs_rescan_check), g_fs_rescan_checked, ms(g_fs_rescan_register));
+		Msg("* [Script load] folder listings prefetched at a level change: %u used, waited for them %.0f ms",
+			g_fs_prefetch_used, ms(g_fs_prefetch_wait));
+		g_fs_prefetch_used = 0;
+		g_fs_prefetch_wait = 0;
+		g_fs_rescan_enum = g_fs_rescan_check = g_fs_rescan_register = 0;
+		g_fs_rescan_files = g_fs_rescan_checked = 0;
+		Msg("* [Script load] compiled chunks: %u loaded from their bytecode, %u compiled; %u files kept, %.1f MB of bytecode",
+			script_chunk_cache::s_hits, script_chunk_cache::s_misses, u32(script_chunk_cache::s_chunks.size()),
+			double(script_chunk_cache::total_bytes()) / (1024.0 * 1024.0));
+		script_chunk_cache::s_hits = script_chunk_cache::s_misses = 0;
+		std::sort(per_file.begin(), per_file.end(), [](const file_time& a, const file_time& b) { return a.total > b.total; });
+		for (size_t i = 0; i < per_file.size() && i < 25; i++)
+			Msg("*   %-48s %7.1f ms (unlocalize %.1f, run %.1f)", per_file[i].name.c_str(), ms(per_file[i].total),
+				ms(per_file[i].unlocal), ms(per_file[i].run));
+		xrLogger::FlushLog();
+		t_read = t_unlocal = t_compile = t_run = t_unlocalizers = 0;
+		files = unlocal_files = 0;
+		per_file.clear();
+	}
+}
+
+XRCORE_API void ini_load_stats_dump();
+void script_load_stats_dump()
+{
+	script_load_stats::dump();
+	ini_load_stats_dump();
+}
+
 bool CScriptStorage::do_file(LPCSTR caScriptName, LPCSTR caNameSpaceName)
 {
+	using namespace script_load_stats;
+	const u64 t_begin = now();
+	nested.push_back(0);
 	if (!unlocalizerPassed) {
 		auto file_list = FS.file_list_open("$game_config$", "unlocalizers\\", FS_RootOnly | FS_ListFiles);
 		if (!file_list) {
@@ -882,34 +1228,44 @@ bool CScriptStorage::do_file(LPCSTR caScriptName, LPCSTR caNameSpaceName)
 			unlocalizerPassed = true;
 		}
 	}
+	const u64 t_opened0 = now();
+	t_unlocalizers += t_opened0 - t_begin;
 	int start = lua_gettop(lua());
 	string_path l_caLuaFileName;
-	IReader* l_tpFileReader = FS.r_open(caScriptName);
+	strconcat(sizeof(l_caLuaFileName), l_caLuaFileName, "@", caScriptName);
+	// The file list has lower case names (r_open lowers the name before its lookup, exist doesn't)
+	string_path lower_name;
+	xr_strcpy(lower_name, caScriptName);
+	xr_strlwr(lower_name);
+	const script_chunk_cache::file_stamp file_stamp = g_script_chunk_cache
+		? script_chunk_cache::current(lower_name, FS.exist(lower_name)) : script_chunk_cache::file_stamp();
+	const bool unchanged = script_chunk_cache::load_unchanged(lua(), l_caLuaFileName, caNameSpaceName, file_stamp);
+	IReader* l_tpFileReader = unchanged ? nullptr : FS.r_open(caScriptName);
+	const u64 t_opened = now();
+	t_read += t_opened - t_opened0;
 
-	if (!l_tpFileReader)
+	if (!unchanged && !l_tpFileReader)
 	{
 		script_log(eLuaMessageTypeError, "Cannot open file \"%s\"", caScriptName);
+		nested.pop_back();
 		return (false);
 	}
 
 	// Unlocalize variables in the script defined by unlocalizers map
-	auto scriptContents = static_cast<LPCSTR>(l_tpFileReader->pointer());
-	auto scriptLength = (size_t)l_tpFileReader->length();
+	auto scriptContents = unchanged ? "" : static_cast<LPCSTR>(l_tpFileReader->pointer());
+	auto scriptLength = unchanged ? 0 : (size_t)l_tpFileReader->length();
 	bool unlocalPerformed = false;
 	xr_string unlocalizerResult;
 	xr_string loweredNameSpaceName = caNameSpaceName;
 	loweredNameSpaceName = loweredNameSpaceName.ToLowerCase();
-	if (unlocalizers.find(loweredNameSpaceName) != unlocalizers.end()) {
+	if (!unchanged && unlocalizers.find(loweredNameSpaceName) != unlocalizers.end()) {
 		Msg("found script %s in unlocalizers data", caNameSpaceName);
 
 		// Get contents of the script file and split by lines
 		xr_vector<xr_string> tokens;
-		xr_string temp;
-		while (!l_tpFileReader->eof())
-		{
-			char c = l_tpFileReader->r_u8();
-			temp += c;
-		}
+		// The whole file at once (it was read a byte at a time)
+		xr_string temp(scriptContents, scriptLength);
+		l_tpFileReader->seek(l_tpFileReader->length());
 
 		std::stringstream stringStream(std::string(temp.c_str()));
 		xr_string line;
@@ -925,6 +1281,12 @@ bool CScriptStorage::do_file(LPCSTR caScriptName, LPCSTR caNameSpaceName)
 			Msg("%s", u);
 		}*/
 
+		// Built once: constructing them for every line of every script was most of the time
+		static const std::regex local_function(R"((^local)([\t ]+)(function)([\t ]+)([_a-zA-Z].*)([\t ]*)(\(.*$))");
+		static const std::regex local_variable(R"((^local)([\t ]+)(.*))");
+		static const std::regex comment_after(R"((.*)--.*)");
+		static const std::regex comment_split(R"((.*)(--.*))");
+
 		for (auto& s : tokens) {
 
 			//Msg("%s", s.c_str());
@@ -934,11 +1296,14 @@ bool CScriptStorage::do_file(LPCSTR caScriptName, LPCSTR caNameSpaceName)
 				continue;
 			}
 
-			std::regex pattern;
+			// Both patterns need the line to start with "local" and a space or tab
+			if (s.size() < 6 || s.compare(0, 5, "local") != 0 || (s[5] != ' ' && s[5] != '\t')) {
+				continue;
+			}
 
 			//local function x(a,b,c)
-			pattern = std::regex(R"((^local)([\t ]+)(function)([\t ]+)([_a-zA-Z].*)([\t ]*)(\(.*$))");
-			if (unlocalRegex(unlocals, s, pattern, 5, "$3$4$5$6$7")) {
+			const std::regex& pattern_function = local_function;
+			if (unlocalRegex(unlocals, s, pattern_function, 5, "$3$4$5$6$7")) {
 				unlocalPerformed = true;
 				continue;
 			}
@@ -947,14 +1312,14 @@ bool CScriptStorage::do_file(LPCSTR caScriptName, LPCSTR caNameSpaceName)
 			//local a
 			//local a,b,c = ... (if one of a,b,c is in unlocalizers list - all of them will be unlocalized)
 			//local x; local y; - unsupported yet
-			pattern = std::regex(R"((^local)([\t ]+)(.*))");
+			const std::regex& pattern = local_variable;
 			if (std::regex_match(s, pattern)) {
 				std::smatch match;
 				std::regex_search(s, match, pattern);
 				xr_string m = std::string(match[3]).c_str();
 
 				// strip comments
-				std::regex r = std::regex(R"((.*)--.*)");
+				const std::regex& r = comment_after;
 				if (std::regex_match(m, r)) {
 					//Msg("found comments\n");
 					std::smatch noncomments;
@@ -975,7 +1340,7 @@ bool CScriptStorage::do_file(LPCSTR caScriptName, LPCSTR caNameSpaceName)
 						if (!hasValue) {
 
 							// strip comments
-							std::regex r = std::regex(R"((.*)(--.*))");
+							const std::regex& r = comment_split;
 							if (std::regex_match(s, r)) {
 								//Msg("found comments\n");
 								std::smatch noncomments;
@@ -999,18 +1364,25 @@ bool CScriptStorage::do_file(LPCSTR caScriptName, LPCSTR caNameSpaceName)
 		unlocalizerResult = join_list(tokens);
 		scriptContents = unlocalizerResult.c_str();
 		scriptLength = strlen(scriptContents);
+		unlocal_files++;
 	}
-
-	strconcat(sizeof(l_caLuaFileName), l_caLuaFileName, "@", caScriptName);
+	const u64 t_unlocalized = now();
+	t_unlocal += t_unlocalized - t_opened;
 
 	bool bufferLoaded = false;
-	if (unlocalPerformed) {
-		bufferLoaded = load_buffer(lua(), scriptContents, scriptLength, l_caLuaFileName, caNameSpaceName);
+	if (unchanged)
+		bufferLoaded = true;
+	else if (unlocalPerformed) {
+		bufferLoaded = load_buffer(lua(), scriptContents, scriptLength, l_caLuaFileName, caNameSpaceName, true);
 	} else {
 		l_tpFileReader->rewind();
-		bufferLoaded = load_buffer(lua(), static_cast<LPCSTR>(l_tpFileReader->pointer()), (size_t)l_tpFileReader->length(), l_caLuaFileName, caNameSpaceName);
+		bufferLoaded = load_buffer(lua(), static_cast<LPCSTR>(l_tpFileReader->pointer()), (size_t)l_tpFileReader->length(), l_caLuaFileName, caNameSpaceName, true);
 	}
+	if (bufferLoaded && !unchanged)
+		script_chunk_cache::stamp(l_caLuaFileName, caNameSpaceName, file_stamp);
 
+	const u64 t_compiled = now();
+	t_compile += t_compiled - t_unlocalized;
 	if (!bufferLoaded)
 	{
 		//		VERIFY		(lua_gettop(lua()) >= 4);
@@ -1018,6 +1390,7 @@ bool CScriptStorage::do_file(LPCSTR caScriptName, LPCSTR caNameSpaceName)
 		//		VERIFY		(lua_gettop(lua()) == start - 3);
 		lua_settop(lua(), start);
 		FS.r_close(l_tpFileReader);
+		nested.pop_back();
 		return (false);
 	}
 	FS.r_close(l_tpFileReader);
@@ -1038,6 +1411,20 @@ bool CScriptStorage::do_file(LPCSTR caScriptName, LPCSTR caNameSpaceName)
 	// because that's the first and the only call of the main chunk - there is no point to compile it
 	//	luaJIT_setmode	(lua(),0,LUAJIT_MODE_ENGINE|LUAJIT_MODE_OFF);						// Oles
 	int l_iErrorCode = lua_pcall(lua(), 0, 0, (-1 == errFuncId) ? 0 : errFuncId); // new_Andy
+	{
+		const u64 t_end = now();
+		const u64 inner = nested.back();
+		nested.pop_back();
+		if (!nested.empty())
+			nested.back() += t_end - t_begin;
+		const u64 run = t_end - t_compiled > inner ? t_end - t_compiled - inner : 0;
+		t_run += run;
+		files++;
+		per_file.push_back({ xr_string(caNameSpaceName ? caNameSpaceName : caScriptName), t_end - t_begin - inner, t_unlocalized - t_opened, run });
+#ifdef XRGAME_EXPORTS
+		mod_cost::load_add(caNameSpaceName ? caNameSpaceName : caScriptName, float(ms(t_end - t_begin - inner)));
+#endif
+	}
 	//	luaJIT_setmode	(lua(),0,LUAJIT_MODE_ENGINE|LUAJIT_MODE_ON);						// Oles
 
 #ifdef USE_DEBUGGER
@@ -1132,23 +1519,17 @@ bool CScriptStorage::namespace_loaded(LPCSTR N, bool remove_from_stack)
 
 bool CScriptStorage::object(LPCSTR identifier, int type)
 {
+	// The key directly (raw, as lua_next was): walking the whole table and comparing every key was ~10 us per
+	// lookup with GAMMA's thousands of globals, and every engine call of a Lua function by name looks it up here
+	// (27k on_register calls in each A-Life load)
 	int start = lua_gettop(lua());
-	lua_pushnil(lua());
-	while (lua_next(lua(), -2))
-	{
-		if ((lua_type(lua(), -1) == type) && !xr_strcmp(identifier, lua_tostring(lua(), -2)))
-		{
-			VERIFY(lua_gettop(lua()) >= 3);
-			lua_pop(lua(), 3);
-			VERIFY(lua_gettop(lua()) == start - 1);
-			return (true);
-		}
-		lua_pop(lua(), 1);
-	}
-	VERIFY(lua_gettop(lua()) >= 1);
-	lua_pop(lua(), 1);
+	lua_pushstring(lua(), identifier);
+	lua_rawget(lua(), -2);
+	const bool result = lua_type(lua(), -1) == type;
+	VERIFY(lua_gettop(lua()) >= 2);
+	lua_pop(lua(), 2);
 	VERIFY(lua_gettop(lua()) == start - 1);
-	return (false);
+	return (result);
 }
 
 bool CScriptStorage::object(LPCSTR namespace_name, LPCSTR identifier, int type)

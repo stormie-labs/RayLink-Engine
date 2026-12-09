@@ -31,22 +31,14 @@ IC HRESULT GetData( ID3DQuery *pQuery, void *pData, UINT DataSize, UINT Flags = 
 
 IC HRESULT BeginQuery( ID3DQuery *pQuery)
 {
-#ifdef RAYLINK_DX12
-	return HW.pContext->Begin(pQuery);
-#else
 	HW.pContext->Begin(pQuery);
 	return S_OK;
-#endif
 }
 
 IC HRESULT EndQuery( ID3DQuery *pQuery)
 {
-#ifdef RAYLINK_DX12
-	return HW.pContext->End(pQuery);
-#else
 	HW.pContext->End(pQuery);
 	return S_OK;
-#endif
 }
 
 #elif defined(USE_DX10)

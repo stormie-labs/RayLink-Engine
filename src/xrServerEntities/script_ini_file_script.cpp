@@ -10,6 +10,7 @@
 #include "script_ini_file.h"
 
 #include "string_table.h"
+#include "../xrCore/nextray_version.h"
 #include "script_engine.h"
 #include "ai_space.h"
 #include "../xrCore/raylink_version.h"
@@ -75,6 +76,46 @@ bool r_line(CScriptIniFile* self, LPCSTR S, int L, ::luabind::internal_string&N,
 	if (v)
 		V = v;
 	return (true);
+}
+
+// _g.script's r_string_ex / r_bool_ex / r_float_ex as one call (used by _g_patches.script): 0 when the section or
+// the line doesn't exist, 1 when the value is empty (r_string gives nil), 2 and the value. The same checks as the
+// script's section_exist, line_exist and r_string calls, which loading GAMMA's scripts makes ~10^5 times. The value
+// comes back like r_line's (an out value), called as ini:r_value_ex(section, line, "")
+int r_value_ex(CScriptIniFile* self, LPCSTR S, LPCSTR L, ::luabind::internal_string& V)
+{
+	V = "";
+	// The section once, and the line in it: section_exist, line_exist and r_string looked the section up seven times.
+	// The same answer for names r_section finds as they are (lower case) and a non-empty line name
+	if (S && L && L[0])
+	{
+		bool lower = true;
+		size_t n = 0;
+		for (; S[n]; n++)
+			if (S[n] >= 'A' && S[n] <= 'Z')
+				lower = false;
+		if (lower && n > 0 && n < 256)
+		{
+			const CInifile::Sect* sect = self->find_section(S);
+			if (!sect)
+				return 0;
+			auto A = std::lower_bound(sect->Data.begin(), sect->Data.end(), L, CInifile::item_comparator());
+			if (!(A != sect->Data.end() && xr_strcmp(*A->first, L) == 0))
+				return 0;
+			LPCSTR value = *A->second;
+			if (!value)
+				return 1;
+			V = value;
+			return 2;
+		}
+	}
+	if (!self->section_exist(S) || !self->line_exist(S, L))
+		return 0;
+	LPCSTR value = self->r_string(S, L);
+	if (!value)
+		return 1;
+	V = value;
+	return 2;
 }
 
 #pragma warning(push)
@@ -144,6 +185,8 @@ LPCSTR raylink_engine_version() {
 LPCSTR raylink_engine_build() {
 	return RAYLINK_BUILD > 0 ? RAYLINK_STRINGIZE(RAYLINK_BUILD) : "dev";
 }
+
+LPCSTR get_nextray_version() { return NEXTRAY_VERSION; }
 
 // demonized: get modded exes version
 xr_string get_modded_exes_version_string() {
@@ -216,6 +259,7 @@ void CScriptIniFile::script_register(lua_State* L)
 		.def("r_vector", &CScriptIniFile::r_fvector3)
 		.def("close", &CScriptIniFile::close)
 		.def("r_line", &::r_line, out_value<4>() + out_value<5>())
+		.def("r_value_ex", &::r_value_ex, out_value<4>())
 
 		// demonized: new exports
 		.def("get_filename", &CScriptIniFile::fname)
@@ -238,6 +282,7 @@ void CScriptIniFile::script_register(lua_State* L)
 		// demonized: get modded exes version
 		def("get_modded_exes_version", &get_modded_exes_version),
 		def("get_modded_exes_name", &get_modded_exes_name),
+		def("get_nextray_version", &get_nextray_version),
 
 		// coop: which engine runs the game
 		def("raylink_engine_version", &raylink_engine_version),

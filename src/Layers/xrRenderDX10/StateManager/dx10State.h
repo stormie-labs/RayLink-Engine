@@ -17,9 +17,6 @@ public:
 
 	//	DX9 unified interface
 	HRESULT Apply();
-#ifdef RAYLINK_DX12
-	bool WritesOnlyDepth() const;
-#endif
 	void Release();
 
 	//	DX10 specific

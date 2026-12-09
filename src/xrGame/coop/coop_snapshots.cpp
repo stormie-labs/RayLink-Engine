@@ -1,6 +1,5 @@
 #include "stdafx.h"
 #include "coop_entities.h"
-#include "coop_spawn_commit.h"
 #include "coop_entities_impl.h"
 #include "attachable_item.h"
 #include "coop_manager.h"
@@ -781,14 +780,11 @@ void client_on_snapshot(PeerId, Reader& r)
 		s.local_time = u64(s64(remote_time) + t.clock_offset);
 		if (!t.first_sample_at)
 			t.first_sample_at = now;
-		const bool alive = s.health > 0.f;
 		t.samples.push_back(std::move(s));
 		while (t.samples.size() > 24)
 			t.samples.pop_front();
 		g_snapshot_in_at = now; // P101 review: the stream reaches this process (a taken sample, not a packet that broke)
 		g_pose_gap_said = false;
-		if (alive && !world::object_here(id))
-			spawn_commit::repair_mirror(smart_cast<CSE_ALifeDynamicObject*>(world::alife_entity(id)));
 	}
 }
 

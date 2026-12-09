@@ -7,6 +7,9 @@
 //class ENGINE_API CResourceManager;
 //class ENGINE_API CGammaControl;
 
+#include <functional>
+#include <atomic>
+
 #include "pure.h"
 #include "../xrCore/xrSyncronize.h"
 //#include "hw.h"
@@ -51,6 +54,11 @@ class ENGINE_API CRenderDeviceData
 public:
 	u32 dwWidth;
 	u32 dwHeight;
+	// Size the renderer draws at. Equals dwWidth/dwHeight, except while an upscaler (DLSS/FSR) renders
+	// the 3D scene below output resolution. Only the renderer reads it: game logic runs in parallel
+	// with rendering and must keep seeing the real screen size in dwWidth/dwHeight.
+	u32 dwRenderWidth;
+	u32 dwRenderHeight;
 	u32 clientWidth;
 	u32 clientHeight;
 
@@ -62,6 +70,11 @@ public:
 
 	// Engine flow-control
 	u32 dwFrame;
+
+	// cache-clear key, bumped per viewport in SVP mode
+	u32 dwViewport = 0;
+	// sampled once per frame from r__svpscope, gates the hybrid IsSVPFrame
+	bool true_pip_on = false;
 
 	float fTimeDelta;
 	float fTimeGlobal;
@@ -105,9 +118,24 @@ public:
 	Fmatrix mProject_saved;
 	Fmatrix mFullTransform_saved;
 
+	// the bones thread's own camera snapshot, written once per frame before it's dispatched
+	// so a same-frame SVP/main SetActive flip can't rewrite it out from under that thread
+	Fvector vCameraPosition_bones;
+	Fmatrix mFullTransform_bones;
+
 	float fFOV;
 	float fASPECT;
 	float ViewportNear = 0.2f;
+
+	// per-viewport camera data, [0] = main, [1] = SVP
+	struct MatrixData
+	{
+		Fmatrix mView;
+		Fmatrix mProject;
+		Fmatrix mProjectHud;
+	};
+	MatrixData matrices[2];
+	MatrixData matrices_previous[2];
 protected:
 
 	u32 Timer_MM_Delta;
@@ -141,29 +169,12 @@ public:
 };
 
 // refs
+#include "svp_state.h" // pip the SVP cross-thread data bus
 class ENGINE_API CRenderDevice : public CRenderDeviceBase
 {
 public:
-	class ENGINE_API CSecondVPParams //--#SM+#-- +SecondVP+
-	{
-		bool isActive; // Oeaa aeoeaaoee ?aiaa?a ai aoi?ie au?ii?o
-		u8 frameDelay;  // Ia eaeii eaa?a n iiiaioa i?ioeiai ?aiaa?a ai aoi?ie au?ii?o iu ia?i?i iiaue
-						  //(ia ii?ao auou iaiuoa 2 - ea?aue aoi?ie eaa?, ?ai aieuoa oai aieaa ieceee FPS ai aoi?ii au?ii?oa)
-
-	public:
-		bool isCamReady; // Oeaa aioiaiinoe eaia?u (FOV, iiceoey, e o.i) e ?aiaa?o aoi?iai au?ii?oa
-
-		IC bool IsSVPActive() { return isActive; }
-		void SetSVPActive(bool bState);
-		bool    IsSVPFrame();
-
-		IC u8 GetSVPFrameDelay() { return frameDelay; }
-		void  SetSVPFrameDelay(u8 iDelay)
-		{
-			frameDelay = iDelay;
-			clamp<u8>(frameDelay, 2, u8(-1));
-		}
-	};	
+	// pip the SVP cross-thread data bus lives in svp_state.h, the alias keeps qualified names resolving
+	using CSecondVPParams = ::CSecondVPParams;
 	
 private:
 	// Main objects used for creating and rendering the 3D scene
@@ -233,6 +244,7 @@ public:
 	}
 
 	void DumpResourcesMemoryUsage() { m_pRender->ResourcesDumpMemoryUsage(); }
+	void prepare_matrices();
 public:
 	// Registrators
 	//CRegistrator <pureRender > seqRender;
@@ -311,6 +323,10 @@ public:
 
 	CSecondVPParams m_SecondViewport;	//--#SM+#-- +SecondVP+
 
+	// SVP target is square, half the main height per side
+	u32 svp_width() { return svp_height(); }
+	u32 svp_height() { return dwHeight >> 1; }
+
 	//float fFOV;
 	//float fASPECT;
 
@@ -349,7 +365,6 @@ public:
 	void Clear();
 	void End();
 	void FrameMove();
-	u32 RenderedFrame() const;
 
 	void overdrawBegin();
 	void overdrawEnd();
@@ -434,6 +449,36 @@ public:
 	Fmatrix& hud_to_world(Fmatrix& m)
 	{
 		return hud_to_world(m, mProjectHud);
+	}
+
+	// pip explicit-camera variants, the defaults read the live device camera which demo_record
+	// replaces with the fly camera, callers can remap through the actor's real eye instead
+	Fvector& hud_to_world(Fvector& v, const Fmatrix& p, const Fmatrix& view, const Fmatrix& inv_view, const Fmatrix& inv_proj)
+	{
+		view.transform_tiny(v);
+		p.transform_tiny(v);
+		v.z -= ViewportNear;
+		inv_proj.transform_tiny(v);
+		inv_view.transform_tiny(v);
+		return v;
+	}
+
+	Fvector& hud_to_world_dir(Fvector& v, const Fmatrix& p, const Fmatrix& view, const Fmatrix& inv_view, const Fmatrix& inv_proj)
+	{
+		view.transform_dir(v);
+		p.transform_dir(v);
+		inv_proj.transform_dir(v);
+		inv_view.transform_dir(v);
+		return v;
+	}
+
+	Fmatrix& hud_to_world(Fmatrix& m, const Fmatrix& p, const Fmatrix& view, const Fmatrix& inv_view, const Fmatrix& inv_proj)
+	{
+		hud_to_world(m.c, p, view, inv_view, inv_proj);
+		hud_to_world_dir(m.i, p, view, inv_view, inv_proj).normalize();
+		hud_to_world_dir(m.j, p, view, inv_view, inv_proj).normalize();
+		hud_to_world_dir(m.k, p, view, inv_view, inv_proj).normalize();
+		return m;
 	}
 
 	Fvector& world_to_hud(Fvector& v, const Fmatrix& p)
@@ -561,6 +606,14 @@ private:
 extern ENGINE_API CRenderDevice Device;
 extern ENGINE_API CRenderDevice* DevicePtr;
 
+// pip clear a draw-list shared across the main + SVP passes only on the last pass to drain it
+// svp_first = SVP pass drains before main (combine order), false = main first (gbuffer/wmark order)
+inline bool svp_clear_shared_list(bool svp_first)
+{
+	if (!(Device.true_pip_on && Device.m_SecondViewport.IsSVPActive())) return true;
+	return svp_first ? !Device.m_SecondViewport.m_render_pass_is_svp : Device.m_SecondViewport.m_render_pass_is_svp;
+}
+
 #ifndef _EDITOR
 #define RDEVICE Device
 #else
@@ -572,9 +625,47 @@ extern ENGINE_API float refresh_rate;
 #endif // ECO_RENDER
 
 extern ENGINE_API bool g_bBenchmark;
+// Set by the renderer while an upscaler (DLSS / FSR) is active: second viewport (3D scope) frames don't overwrite
+// the previous-frame camera, so motion vectors of the next main frame stay valid
+extern ENGINE_API bool g_svp_keep_main_prev;
+// Set by the renderer while the performance overlay needs the engine frame timers (rs_stats collects them too)
+extern ENGINE_API bool g_stats_gather_timers;
+extern ENGINE_API float g_msg_loop_ms;
+extern ENGINE_API u32 g_msg_loop_count;
+extern ENGINE_API u32 g_mouse_events;
+extern ENGINE_API float g_input_kb_ms;
+extern ENGINE_API float g_input_mouse_ms;
+extern ENGINE_API float g_input_mouse_read_ms;
+// The frame's secondary tasks, ms each (stat_frame_pacing's CSV): the main thread's wait for them after Present, then
+// each task. Set while the frame runs, final once the next frame starts
+enum EMtTimer
+{
+	mt_t_wait, mt_t_rain_particles, mt_t_parallel_render, mt_t_bones, mt_t_hud, mt_t_sound, mt_t_scheduler, mt_t_parallel,
+	mt_t_lua_gc, mt_t_frame_mt,
+	// seqParallel's jobs (xrGame), summed over the frame
+	mt_t_alife, mt_t_level_scripts, mt_t_map, mt_t_level_sounds, mt_t_stalker_items, mt_t_paths, mt_t_count
+};
+extern ENGINE_API float g_mt_ms[mt_t_count];
+#define MT_TIMER_NAMES "mt_wait_ms,mt_rain_particles_ms,mt_parallel_render_ms,mt_bones_ms,mt_hud_ms,mt_sound_ms,mt_scheduler_ms,mt_parallel_ms,mt_lua_gc_ms,mt_frame_mt_ms,mt_alife_ms,mt_level_scripts_ms,mt_map_ms,mt_level_sounds_ms,mt_stalker_items_ms,mt_paths_ms"
+struct mt_timed
+{
+	EMtTimer which;
+	u64 from;
+	explicit mt_timed(EMtTimer w) : which(w), from(CPU::QPC()) {}
+	~mt_timed() { g_mt_ms[which] = float(double(CPU::QPC() - from) * 1000.0 / double(CPU::qpc_freq)); }
+};
+// The same, added up: a job that runs several times a frame (from one thread at a time: seqParallel's run in turn)
+struct mt_timed_sum
+{
+	EMtTimer which;
+	u64 from;
+	explicit mt_timed_sum(EMtTimer w) : which(w), from(CPU::QPC()) {}
+	~mt_timed_sum() { g_mt_ms[which] += float(double(CPU::QPC() - from) * 1000.0 / double(CPU::qpc_freq)); }
+};
 
 typedef xr_delegate<bool()> LOADING_EVENT;
 extern ENGINE_API xr_list<LOADING_EVENT> g_loading_events;
+extern ENGINE_API int g_dbg_freeze; // time stands still while rendering goes on (screenshot comparisons)
 
 class ENGINE_API CLoadScreenRenderer : public pureRender
 {

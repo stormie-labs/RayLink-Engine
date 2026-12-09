@@ -18,10 +18,32 @@ XRXMLPARSER_API CXml::~CXml()
 
 void CXml::ClearInternal()
 {
-	m_canReuseParse = false;
-	m_root = nullptr;
-	m_pLocalRoot = nullptr;
+	{
+		xrCriticalSectionGuard guard(&m_child_index_lock);
+		m_child_index.clear();
+	}
 	m_Doc.Clear();
+}
+
+XML_NODE* CXml::IndexedChild(XML_NODE* parent, LPCSTR tag, int index)
+{
+	xrCriticalSectionGuard guard(&m_child_index_lock);
+	child_index* found = nullptr;
+	for (child_index& c : m_child_index)
+		if (c.parent == parent && c.tag == tag)
+		{
+			found = &c;
+			break;
+		}
+	if (!found)
+	{
+		m_child_index.push_back({ parent, tag, {} });
+		found = &m_child_index.back();
+		// The same walk as NavigateToNode's
+		for (XML_NODE* node = parent->FirstChild(tag); node; node = parent->IterateChildren(tag, node))
+			found->nodes.push_back(node);
+	}
+	return index < int(found->nodes.size()) ? found->nodes[index] : nullptr;
 }
 
 void ParseFile(LPCSTR path, CMemoryWriter& W, IReader* F, CXml* xml)
@@ -134,8 +156,10 @@ void CXml::Load(LPCSTR path, LPCSTR xml_filename)
 	W.w_stringZ("");
 	FS.r_close(F);
 
-	// Parse appends to existing children. Only a fresh document represents these bytes alone.
-	m_canReuseParse = !m_Doc.FirstChild();
+	{
+		xrCriticalSectionGuard guard(&m_child_index_lock);
+		m_child_index.clear();
+	}
 	m_Doc.Parse(&m_Doc, (LPCSTR)W.pointer());
 	if (m_Doc.Error())
 	{
@@ -146,15 +170,10 @@ void CXml::Load(LPCSTR path, LPCSTR xml_filename)
 
 	m_root = m_Doc.FirstChildElement();
 	XMLLuaCallback(*this, (LPCSTR)W.pointer());
-	// A nested load on this object also disables reuse for the outer callback.
-	m_canReuseParse = false;
 }
 
-void CXml::LoadFromString(LPCSTR xml_string, LPCSTR parsed_source)
+void CXml::LoadFromString(LPCSTR xml_string)
 {
-	if (m_canReuseParse && parsed_source && xml_string && xr_strcmp(parsed_source, xml_string) == 0)
-		return;
-
 	ClearInternal();
 	m_Doc.Parse(&m_Doc, xml_string);
 	if (m_Doc.Error())
@@ -186,11 +205,16 @@ XML_NODE* CXml::NavigateToNode(XML_NODE* start_node, LPCSTR path, int node_index
 
 	if (token != NULL)
 	{
-		node = start_node->FirstChild(token);
-
-		while (tmp++ < node_index && node)
+		if (node_index >= 16)
+			node = IndexedChild(start_node, token, node_index);
+		else
 		{
-			node = start_node->IterateChildren(token, node);
+			node = start_node->FirstChild(token);
+
+			while (tmp++ < node_index && node)
+			{
+				node = start_node->IterateChildren(token, node);
+			}
 		}
 	}
 

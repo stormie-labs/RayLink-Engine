@@ -562,6 +562,7 @@
     <ClCompile Include="FS.cpp" />
     <ClCompile Include="FTimer.cpp" />
     <ClCompile Include="LocatorAPI.cpp" />
+    <ClCompile Include="profiler_lite.cpp" />
     <ClCompile Include="LocatorAPI_auth.cpp" />
     <ClCompile Include="LocatorAPI_defs.cpp" />
     <ClCompile Include="LocatorAPI_Notifications.cpp">
@@ -574,6 +575,7 @@
     </ClCompile>
     <ClCompile Include="Lock.cpp" />
     <ClCompile Include="log.cpp" />
+    <ClCompile Include="svp_log.cpp" />
     <ClCompile Include="LzHuf.cpp" />
     <ClCompile Include="lzo_compressor.cpp" />
     <ClCompile Include="memory_allocation_stats.cpp" />
@@ -632,6 +634,9 @@
       <ExcludedFromBuild Condition="'$(Configuration)|$(Platform)'=='Release-AVX|x64'">true</ExcludedFromBuild>
     </ClCompile>
     <ClCompile Include="xrDebugNew.cpp" />
+    <ClCompile Include="mod_origin.cpp" />
+    <ClCompile Include="crash_report.cpp" />
+    <ClCompile Include="level_preload.cpp" />
     <ClCompile Include="xrMemory.cpp" />
     <ClCompile Include="xrMemory_align.cpp" />
     <ClCompile Include="xrMemory_debug.cpp" />
@@ -646,7 +651,6 @@
     <ClCompile Include="xrstring.cpp" />
     <ClCompile Include="xrSyncronize.cpp" />
     <ClCompile Include="Xr_ini.cpp" />
-    <ClCompile Include="xr_ini_file.cpp" />
     <ClCompile Include="xr_shared.cpp" />
     <ClCompile Include="xr_trims.cpp" />
     <ClCompile Include="_compressed_normal.cpp" />
@@ -700,6 +704,7 @@
     </CustomBuild>
     <ClInclude Include="Lock.hpp" />
     <ClInclude Include="log.h" />
+    <ClInclude Include="svp_log.h" />
     <ClInclude Include="lzhuf.h" />
     <ClInclude Include="lzo_compressor.h" />
     <ClInclude Include="memory_monitor.h" />
@@ -710,6 +715,7 @@
     <ClInclude Include="PPMdType.h" />
     <ClInclude Include="ppmd_compressor.h" />
     <ClInclude Include="profiler.h" />
+    <ClInclude Include="profiler_lite.h" />
     <ClInclude Include="resource.h" />
     <ClInclude Include="rt_compressor.h" />
     <ClInclude Include="rt_config1x.h" />
@@ -734,6 +740,9 @@
     <ClInclude Include="xrCore.h" />
     <ClInclude Include="xrCore_platform.h" />
     <ClInclude Include="xrDebug.h" />
+    <ClInclude Include="mod_origin.h" />
+    <ClInclude Include="crash_report.h" />
+    <ClInclude Include="level_preload.h" />
     <ClInclude Include="xrDebug_macros.h" />
     <ClInclude Include="xrMemory.h" />
     <ClInclude Include="xrMemory_align.h" />

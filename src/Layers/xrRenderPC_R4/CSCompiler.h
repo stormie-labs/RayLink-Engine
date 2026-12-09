@@ -29,11 +29,11 @@ private:
 
 private:
 	ComputeShader& m_Target;
-	r4gpu::ComputeShader* m_cs;
+	ID3DComputeShader* m_cs;
 	R_constant_table m_constants;
-	xr_vector<r4gpu::SamplerState*> m_Samplers;
-	xr_vector<r4gpu::ShaderResourceView*> m_Textures;
-	xr_vector<r4gpu::UnorderedAccessView*> m_Outputs;
+	xr_vector<ID3DSamplerState*> m_Samplers;
+	xr_vector<ID3DShaderResourceView*> m_Textures;
+	xr_vector<ID3DUnorderedAccessView*> m_Outputs;
 }; // class CSCompiler
 
 #endif // #ifndef CSCOMPILER_H_INCLUDED

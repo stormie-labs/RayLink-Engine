@@ -132,6 +132,9 @@
     <ClCompile Include="LocatorAPI.cpp">
       <Filter>FS</Filter>
     </ClCompile>
+    <ClCompile Include="profiler_lite.cpp">
+      <Filter>Profiling</Filter>
+    </ClCompile>
     <ClCompile Include="LocatorAPI_auth.cpp">
       <Filter>FS</Filter>
     </ClCompile>
@@ -144,13 +147,13 @@
     <ClCompile Include="log.cpp">
       <Filter>FS</Filter>
     </ClCompile>
+    <ClCompile Include="svp_log.cpp">
+      <Filter>FS</Filter>
+    </ClCompile>
     <ClCompile Include="NET_utils.cpp">
       <Filter>FS</Filter>
     </ClCompile>
     <ClCompile Include="Xr_ini.cpp">
-      <Filter>FS</Filter>
-    </ClCompile>
-    <ClCompile Include="xr_ini_file.cpp">
       <Filter>FS</Filter>
     </ClCompile>
     <ClCompile Include="stream_reader.cpp">
@@ -196,6 +199,15 @@
       <Filter>Debug core</Filter>
     </ClCompile>
     <ClCompile Include="xrDebugNew.cpp">
+      <Filter>Debug core</Filter>
+    </ClCompile>
+    <ClCompile Include="mod_origin.cpp">
+      <Filter>Debug core</Filter>
+    </ClCompile>
+    <ClCompile Include="crash_report.cpp">
+      <Filter>Debug core</Filter>
+    </ClCompile>
+    <ClCompile Include="level_preload.cpp">
       <Filter>Debug core</Filter>
     </ClCompile>
     <ClCompile Include="blackbox\BlackBoxUI.cpp">
@@ -447,6 +459,9 @@
     <ClInclude Include="log.h">
       <Filter>FS</Filter>
     </ClInclude>
+    <ClInclude Include="svp_log.h">
+      <Filter>FS</Filter>
+    </ClInclude>
     <ClInclude Include="net_utils.h">
       <Filter>FS</Filter>
     </ClInclude>
@@ -484,6 +499,15 @@
       <Filter>Memory manager</Filter>
     </ClInclude>
     <ClInclude Include="xrDebug.h">
+      <Filter>Debug core</Filter>
+    </ClInclude>
+    <ClInclude Include="mod_origin.h">
+      <Filter>Debug core</Filter>
+    </ClInclude>
+    <ClInclude Include="crash_report.h">
+      <Filter>Debug core</Filter>
+    </ClInclude>
+    <ClInclude Include="level_preload.h">
       <Filter>Debug core</Filter>
     </ClInclude>
     <ClInclude Include="xrDebug_macros.h">
@@ -613,6 +637,9 @@
       <Filter>shared memory/string library</Filter>
     </ClInclude>
     <ClInclude Include="profiler.h">
+      <Filter>Profiling</Filter>
+    </ClInclude>
+    <ClInclude Include="profiler_lite.h">
       <Filter>Profiling</Filter>
     </ClInclude>
     <ClInclude Include="_thread_types.h">

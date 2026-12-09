@@ -1,5 +1,4 @@
 #include "stdafx.h"
-#include "../RayLinkFsr/Scene.h"
 #pragma hdrstop
 
 #pragma warning(push)
@@ -16,6 +15,8 @@
 #include "../../xrEngine/shader_bus.h"
 
 #include "dxRenderDeviceRender.h"
+
+#include "svp_constants.h"
 
 // matrices
 #define	BIND_DECLARE(xf)	\
@@ -84,8 +85,8 @@ class cl_texgen : public R_constant_setup
 			0.5f, 0.5f, 0.0f, 1.0f
 		};
 #else	//	USE_DX10
-		float _w = float(RayLinkFsr::SceneWidth());
-		float _h = float(RayLinkFsr::SceneHeight());
+		float _w = float(RDEVICE.dwRenderWidth);
+		float _h = float(RDEVICE.dwRenderHeight);
 		float o_w = (.5f / _w);
 		float o_h = (.5f / _h);
 		Fmatrix mTexelAdjust =
@@ -120,8 +121,8 @@ class cl_VPtexgen : public R_constant_setup
 			0.5f, 0.5f, 0.0f, 1.0f
 		};
 #else	//	USE_DX10
-		float _w = float(RayLinkFsr::SceneWidth());
-		float _h = float(RayLinkFsr::SceneHeight());
+		float _w = float(RDEVICE.dwRenderWidth);
+		float _h = float(RDEVICE.dwRenderHeight);
 		float o_w = (.5f / _w);
 		float o_h = (.5f / _h);
 		Fmatrix mTexelAdjust =
@@ -398,12 +399,44 @@ extern Fvector4 ps_s3ds_param_1;
 extern Fvector4 ps_s3ds_param_2;
 extern Fvector4 ps_s3ds_param_3;
 extern Fvector4 ps_s3ds_param_4;
+extern float g_pip_scope_magnification;
+extern float g_pip_scope_min_mag;
+extern float g_pip_scope_max_mag;
+extern int g_svp_crescent;
 
 static class s3ds_param_1 : public R_constant_setup
 {
 	virtual void setup(R_constant* C)
 	{
-		RCache.set_c(C, ps_s3ds_param_1.x, ps_s3ds_param_1.y, ps_s3ds_param_1.z, ps_s3ds_param_1.w);
+		// the crescent swing envelope runs only when g_svp_crescent is on, off (default) the 3DSS
+		// exit-pupil value passes through raw so a non-crescent pip scope stays stock 3DSS faithful
+		float z = ps_s3ds_param_1.z;
+		const bool scoped = Device.true_pip_on && Device.m_SecondViewport.IsSVPActive();
+		if (g_svp_crescent && scoped && z > 0.001f)
+		{
+			// aggressiveness tracks absolute magnification, loose at 1x and snug at high power
+			float t = (g_pip_scope_magnification > 0.01f) ? (g_pip_scope_magnification - 1.f) / 7.f : 0.f;
+			clamp(t, 0.f, 1.f);
+			const float snug = 1.3f + (0.55f - 1.3f) * t;
+			// geometry snaps snug early and holds through the drain, the alpha fade in the
+			// shader finishes before the pupil reopens so the crescent never pops out
+			float gp = Device.m_SecondViewport.svp_shadow_gain * 4.f;
+			clamp(gp, 0.f, 1.f);
+			z *= 3.0f + (snug - 3.0f) * gp;
+			if (z < 0.08f) z = 0.08f;
+		}
+		// pip execution proof, at crescent 0 final tracks raw so the ledger sees the passthrough
+		if (ps_r__svp_cop_diag && scoped)
+		{
+			static u32 s_pupil_ms = 0;
+			if (Device.dwTimeGlobal - s_pupil_ms > 1000)
+			{
+				s_pupil_ms = Device.dwTimeGlobal;
+				PipMsg("[SVP-PUPIL] crescent=%d raw=%.3f final=%.3f gain=%.2f",
+					g_svp_crescent, ps_s3ds_param_1.z, z, Device.m_SecondViewport.svp_shadow_gain);
+			}
+		}
+		RCache.set_c(C, ps_s3ds_param_1.x, ps_s3ds_param_1.y, z, ps_s3ds_param_1.w);
 	}
 }    s3ds_param_1;
 
@@ -411,7 +444,8 @@ static class s3ds_param_2 : public R_constant_setup
 {
 	virtual void setup(R_constant* C)
 	{
-		RCache.set_c(C, ps_s3ds_param_2.x, ps_s3ds_param_2.y, ps_s3ds_param_2.z, ps_s3ds_param_2.w);
+		RCache.set_c(C, ps_s3ds_param_2.x, ps_s3ds_param_2.y,
+			ps_s3ds_param_2.z, ps_s3ds_param_2.w);
 	}
 }    s3ds_param_2;
 
@@ -613,8 +647,8 @@ static class cl_screen_res : public R_constant_setup
 {
 	virtual void setup(R_constant* C)
 	{
-		RCache.set_c(C, (float)RayLinkFsr::SceneWidth(), (float)RayLinkFsr::SceneHeight(), 1.0f / (float)RayLinkFsr::SceneWidth(),
-		             1.0f / (float)RayLinkFsr::SceneHeight());
+		RCache.set_c(C, (float)RDEVICE.dwRenderWidth, (float)RDEVICE.dwRenderHeight, 1.0f / (float)RDEVICE.dwRenderWidth,
+		             1.0f / (float)RDEVICE.dwRenderHeight);
 	}
 } binder_screen_res;
 
@@ -866,14 +900,31 @@ static class dev_param_8 : public R_constant_setup
 {
 	virtual void setup(R_constant* C)
 	{
-		RCache.set_c(C, ps_dev_param_8.x, ps_dev_param_8.y, ps_dev_param_8.z, ps_dev_param_8.w);
+		float x = ps_dev_param_8.x;
+		// svp render keeps the gen digit but draws the centered tube class so
+		// the wearer mask never bakes into the scope image
+		if (ps_r__svp_nvg_objective && Device.true_pip_on && x >= 1.f
+			&& Device.m_SecondViewport.m_render_pass_is_svp)
+			x = floorf(x) + 0.10f;
+		RCache.set_c(C, x, ps_dev_param_8.y, ps_dev_param_8.z, ps_dev_param_8.w);
 	}
 }    dev_param_8;
+
+// pip sss weapon dof while scoped rides r__svp_wpn_dof, 0 zeroes the constants
+static bool svp_wpn_dof_off()
+{
+	return !ps_r__svp_wpn_dof && Device.true_pip_on && Device.m_SecondViewport.IsSVPActive();
+}
 
 static class ssfx_wpn_dof_1 : public R_constant_setup
 {
 	virtual void setup(R_constant* C)
 	{
+		if (svp_wpn_dof_off())
+		{
+			RCache.set_c(C, 0.f, 0.f, 0.f, 0.f);
+			return;
+		}
 		RCache.set_c(C, ps_ssfx_wpn_dof_1.x, ps_ssfx_wpn_dof_1.y, ps_ssfx_wpn_dof_1.z, ps_ssfx_wpn_dof_1.w);
 	}
 }    ssfx_wpn_dof_1;
@@ -882,6 +933,11 @@ static class ssfx_wpn_dof_2 : public R_constant_setup
 {
 	virtual void setup(R_constant* C)
 	{
+		if (svp_wpn_dof_off())
+		{
+			RCache.set_c(C, 0.f, 0, 0, 0);
+			return;
+		}
 		RCache.set_c(C, ps_ssfx_wpn_dof_2, 0, 0, 0);
 	}
 }    ssfx_wpn_dof_2;
@@ -1102,14 +1158,6 @@ static class ssfx_hud_hemi : public R_constant_setup
 	}
 }    ssfx_hud_hemi;
 
-static class ssfx_issvp : public R_constant_setup
-{
-	virtual void setup(R_constant* C)
-	{
-		RCache.set_c(C, Device.m_SecondViewport.IsSVPFrame(), 0, 0, 0);
-	}
-}    ssfx_issvp;
-
 static class ssfx_bloom_1 : public R_constant_setup
 {
 	virtual void setup(R_constant* C)
@@ -1164,9 +1212,24 @@ static class ssfx_jitter : public R_constant_setup
 		float JitterY = 0;
 
 #if defined(USE_DX11)
-		if (!RayLinkFsr::Temporal() && ps_ssfx_taa.x > 0 && RImplementation.o.ssfx_taa)
+		if (Device.true_pip_on && Device.m_SecondViewport.m_render_pass_is_svp)
+		{ RCache.set_c(C, 0.f, 0.f, ps_ssfx_taa.x, ps_ssfx_taa.w); return; }
+		// Upscaler (DLSS / FSR): Halton jitter in clip space, replaces the SSS TAA pattern
+		if (RImplementation.upscale_jitter_on)
 		{
-			static Fvector2 TAA_Offset[4] = 
+			RCache.set_c(C, RImplementation.upscale_jitter_ndc.x, RImplementation.upscale_jitter_ndc.y, ps_ssfx_taa.x, ps_ssfx_taa.w);
+			return;
+		}
+		// 3D scope frames while upscaling: neither upscaler nor SSS TAA resolves them, so no jitter
+		if (RImplementation.upscale_scene_active)
+		{
+			RCache.set_c(C, 0.f, 0.f, ps_ssfx_taa.x, ps_ssfx_taa.w);
+			return;
+		}
+
+		if (ps_ssfx_taa.x > 0 && RImplementation.o.ssfx_taa)
+		{
+			static Fvector2 TAA_Offset[4] =
 			{
 				{  0.0f, -1.0f },
 				{ -1.0f,  0.0f },
@@ -1174,8 +1237,8 @@ static class ssfx_jitter : public R_constant_setup
 				{  0.0f,  1.0f }
 			};
 
-			JitterX = TAA_Offset[ Device.dwFrame % 4 ].x / RayLinkFsr::SceneWidth();
-			JitterY = TAA_Offset[ Device.dwFrame % 4 ].y / RayLinkFsr::SceneHeight();
+			JitterX = TAA_Offset[ Device.dwFrame % 4 ].x / Device.dwRenderWidth;
+			JitterY = TAA_Offset[ Device.dwFrame % 4 ].y / Device.dwRenderHeight;
 		}
 #endif
 
@@ -1183,6 +1246,59 @@ static class ssfx_jitter : public R_constant_setup
 
 	}
 }    ssfx_jitter;
+
+// nextray_upscale_jitter: the upscaler's jitter only, zero without an upscaler (and on 3D scope frames). xy: clip space
+// offset as in ssfx_jitter, zw: the same in render pixels (+x right, +y down). For the patch mod's shaders that draw
+// without SSS's jitter (3D scope lenses, reticles, particles): with it they match the frame the upscaler resolves,
+// without an upscaler they stay as they were
+static class nextray_upscale_jitter : public R_constant_setup
+{
+	virtual void setup(R_constant* C)
+	{
+#if defined(USE_DX11)
+		if (RImplementation.upscale_jitter_on)
+		{
+			const Fvector2& j = RImplementation.upscale_jitter_ndc;
+			RCache.set_c(C, j.x, j.y, 0.5f * j.x * float(Device.dwRenderWidth), -0.5f * j.y * float(Device.dwRenderHeight));
+			return;
+		}
+#endif
+		RCache.set_c(C, 0.f, 0.f, 0.f, 0.f);
+	}
+}    nextray_upscale_jitter;
+
+// nextray_upscale_jitter_prev: xy the jitter of the frame before in render pixels (0 when it wasn't upscaled), for
+// shaders that read the previous frame's scene; zero without an upscaler
+static class nextray_upscale_jitter_prev : public R_constant_setup
+{
+	virtual void setup(R_constant* C)
+	{
+#if defined(USE_DX11)
+		if (RImplementation.upscale_jitter_on)
+		{
+			const Fvector2& j = RImplementation.upscale_jitter_prev_px;
+			RCache.set_c(C, j.x, j.y, 0.f, 0.f);
+			return;
+		}
+#endif
+		RCache.set_c(C, 0.f, 0.f, 0.f, 0.f);
+	}
+}    nextray_upscale_jitter_prev;
+
+// nextray_lens_res: while the 3DSS lenses draw after the upscaler, their pixel grid (output w, h, 1/w, 1/h); 0 otherwise.
+// screen_res stays at render resolution there (the lenses' reads of render resolution buffers), so the lens shader
+// takes its screen position from this. Set at every bind, it changes within a render
+static class nextray_lens_res : public R_constant_setup
+{
+	virtual void setup(R_constant* C)
+	{
+#if defined(USE_DX11)
+		RCache.set_c(C, RImplementation.upscale_lens_res);
+#else
+		RCache.set_c(C, 0.f, 0.f, 0.f, 0.f);
+#endif
+	}
+}    nextray_lens_res;
 
 static class ssfx_fTimeDelta : public R_constant_setup
 {
@@ -1381,6 +1497,10 @@ static xr_vector<bus_binder*> bus_binders;
 void CBlender_Compile::SetMapping()
 {
 	// matrices
+	// Values that hold for a whole render: written once per render, not at every shader change (R_constant_setup::per_frame).
+	// Not among them: anything a render phase sets by name as well (fog_color, L_ambient, vignette_control), the
+	// script-driven HUD and blender parameters, and the handlers that only register the constant for later writes
+	auto r_Constant_per_frame = [this](LPCSTR name, R_constant_setup* binder) { binder->per_frame = true; r_Constant(name, binder); };
 	r_Constant("m_W", &binder_w);
 	r_Constant("m_invW", &binder_invw);
 	r_Constant("m_V", &binder_v);
@@ -1388,7 +1508,7 @@ void CBlender_Compile::SetMapping()
 	r_Constant("m_WV", &binder_wv);
 	r_Constant("m_VP", &binder_vp);
 	r_Constant("m_WVP", &binder_wvp);
-	r_Constant("m_inv_V", &binder_inv_v);
+	r_Constant_per_frame("m_inv_V", &binder_inv_v);
 
 	r_Constant("m_v_prev", &binder_v_prev);
 	r_Constant("m_p_prev", &binder_p_prev);
@@ -1416,33 +1536,35 @@ void CBlender_Compile::SetMapping()
 
 #ifndef _EDITOR
 	// fog-params
-	r_Constant("fog_plane", &binder_fog_plane);
-	r_Constant("fog_params", &binder_fog_params);
+	r_Constant_per_frame("fog_plane", &binder_fog_plane);
+	r_Constant_per_frame("fog_params", &binder_fog_params);
 	r_Constant("fog_color", &binder_fog_color);
-	r_Constant("wind_params", &binder_wind_params);
+	r_Constant_per_frame("wind_params", &binder_wind_params);
 #endif
 	// time
-	r_Constant("timers", &binder_times);
-	r_Constant("timers_game", &binder_game_times);
+	r_Constant_per_frame("timers", &binder_times);
+	r_Constant_per_frame("timers_game", &binder_game_times);
 
 	// eye-params
-	r_Constant("eye_position", &binder_eye_P);
-	r_Constant("eye_position_lerp", &binder_eye_PL); // crookr
-	r_Constant("eye_direction", &binder_eye_D);
-	r_Constant("eye_direction_lerp", &binder_eye_DL); // crookr
-	r_Constant("eye_normal", &binder_eye_N);
+	r_Constant_per_frame("eye_position", &binder_eye_P);
+	r_Constant_per_frame("eye_position_lerp", &binder_eye_PL); // crookr
+	r_Constant_per_frame("eye_direction", &binder_eye_D);
+	r_Constant_per_frame("eye_direction_lerp", &binder_eye_DL); // crookr
+	r_Constant_per_frame("eye_normal", &binder_eye_N);
 
 #ifndef _EDITOR
 	// global-lighting (env params)
-	r_Constant("L_sun_color", &binder_sun0_color);
-	r_Constant("L_sun_dir_w", &binder_sun0_dir_w);
-	r_Constant("L_sun_dir_e", &binder_sun0_dir_e);
+	r_Constant_per_frame("L_sun_color", &binder_sun0_color);
+	r_Constant_per_frame("L_sun_dir_w", &binder_sun0_dir_w);
+	r_Constant_per_frame("L_sun_dir_e", &binder_sun0_dir_e);
 	//	r_Constant				("L_lmap_color",	&binder_lm_color);
-	r_Constant("L_hemi_color", &binder_hemi_color);
+	r_Constant_per_frame("L_hemi_color", &binder_hemi_color);
 	r_Constant("L_ambient", &binder_amb_color);
 #endif
 
 	r_Constant("screen_res", &binder_screen_res);
+	// beef nvg rework declares this alias, unbound it reads (0,0) and its depth taps collapse to texel 0
+	r_Constant("screen_res_real", &binder_screen_res);
 	r_Constant("ogse_c_screen", &binder_screen_params);
 	r_Constant("near_far_plane", &binder_near_far_plane);
 	// misc
@@ -1452,13 +1574,13 @@ void CBlender_Compile::SetMapping()
 	r_Constant("m_blender_mode", &binder_blend_mode);	//--#SM+#--
 	
 	// Rain
-	r_Constant("rain_params", &binder_rain_params);
+	r_Constant_per_frame("rain_params", &binder_rain_params);
 	//Actor data
-	r_Constant("actor_data", &binder_actor_data);
+	r_Constant_per_frame("actor_data", &binder_actor_data);
 	//Image corrections
-	r_Constant("pp_img_corrections", &pp_image_corrections);
+	r_Constant_per_frame("pp_img_corrections", &pp_image_corrections);
 	//Image corrections
-	r_Constant("pp_img_cg", &pp_color_grading);
+	r_Constant_per_frame("pp_img_cg", &pp_color_grading);
 	
 	// detail
 	//if (bDetail	&& detail_scaler)
@@ -1469,7 +1591,7 @@ void CBlender_Compile::SetMapping()
 		r_Constant("dt_params", detail_scaler);
 
 	// PDA
-	r_Constant("pda_params", &binder_pda_params);
+	r_Constant_per_frame("pda_params", &binder_pda_params);
 
 	// Screen Space Shaders	
 	r_Constant("ssfx_floravariation", &ssfx_floravariation);
@@ -1477,13 +1599,15 @@ void CBlender_Compile::SetMapping()
 	r_Constant("ssfx_timedelta", &ssfx_fTimeDelta);
 	r_Constant("ssfx_motionblur", &ssfx_motionblur);
 	r_Constant("ssfx_jitter", &ssfx_jitter);
+	r_Constant("nextray_upscale_jitter", &nextray_upscale_jitter);
+	r_Constant("nextray_upscale_jitter_prev", &nextray_upscale_jitter_prev);
+	r_Constant("nextray_lens_res", &nextray_lens_res);
 	r_Constant("ssfx_pom", &ssfx_pom);
 
 	r_Constant("ssfx_terrain_pom", &ssfx_terrain_pom);
 	r_Constant("ssfx_bloom_1", &ssfx_bloom_1);
 	r_Constant("ssfx_bloom_2", &ssfx_bloom_2);
 
-	r_Constant("ssfx_issvp", &ssfx_issvp);
 	r_Constant("ssfx_hud_hemi", &ssfx_hud_hemi);
 	r_Constant("ssfx_il_setup", &ssfx_il);
 	r_Constant("ssfx_il_setup2", &ssfx_il_setup1);
@@ -1517,30 +1641,31 @@ void CBlender_Compile::SetMapping()
 	r_Constant("ssfx_lut", &ssfx_lut);
 
 	// Shader stuff
-	r_Constant("shader_param_1", &dev_param_1);
-	r_Constant("shader_param_2", &dev_param_2);
-	r_Constant("shader_param_3", &dev_param_3);
-	r_Constant("shader_param_4", &dev_param_4);
-	r_Constant("shader_param_5", &dev_param_5);
-	r_Constant("shader_param_6", &dev_param_6);
-	r_Constant("shader_param_7", &dev_param_7);
-	r_Constant("shader_param_8", &dev_param_8);
+	r_Constant_per_frame("shader_param_1", &dev_param_1);
+	r_Constant_per_frame("shader_param_2", &dev_param_2);
+	r_Constant_per_frame("shader_param_3", &dev_param_3);
+	r_Constant_per_frame("shader_param_4", &dev_param_4);
+	r_Constant_per_frame("shader_param_5", &dev_param_5);
+	r_Constant_per_frame("shader_param_6", &dev_param_6);
+	r_Constant_per_frame("shader_param_7", &dev_param_7);
+	r_Constant_per_frame("shader_param_8", &dev_param_8);
 	
 	// Mark Switch
-	r_Constant("markswitch_current", &markswitch_current);
-	r_Constant("markswitch_count", &markswitch_count);
-	r_Constant("markswitch_color", &markswitch_color);
+	r_Constant_per_frame("markswitch_current", &markswitch_current);
+	r_Constant_per_frame("markswitch_count", &markswitch_count);
+	r_Constant_per_frame("markswitch_color", &markswitch_color);
 
 	// Shader 3D Scopes
 	r_Constant("s3ds_param_1", &s3ds_param_1);
 	r_Constant("s3ds_param_2", &s3ds_param_2);
 	r_Constant("s3ds_param_3", &s3ds_param_3);
 	r_Constant("s3ds_param_4", &s3ds_param_4);
+	RegisterSvpConstants(*this); // pip binders and their names live in svp_constants.cpp
 
 	// crookr
-	r_Constant("fakescope_params1", &binder_fakescope_params);
-	r_Constant("fakescope_params2", &binder_fakescope_ca);
-	r_Constant("fakescope_params3", &binder_fakescope_params3);
+	r_Constant_per_frame("fakescope_params1", &binder_fakescope_params);
+	r_Constant_per_frame("fakescope_params2", &binder_fakescope_ca);
+	r_Constant_per_frame("fakescope_params3", &binder_fakescope_params3);
 
 	// other common
 	for (u32 it = 0; it < DEV->v_constant_setup.size(); it++)
@@ -1575,23 +1700,23 @@ void CBlender_Compile::SetMapping()
 	r_Constant("L_glowing", &binder_silencer_glowing);		//--DSR-- SilencerOverheat
 	//--DSR-- HeatVision_start
 	r_Constant("L_hotness", &binder_heatvision_hotness);
-	r_Constant("heatvision_params1", &binder_heatvision_params1);
-	r_Constant("heatvision_params2", &binder_heatvision_params2);
-	r_Constant("heatvision_params3", &binder_heatvision_args1);
-	r_Constant("heatvision_params4", &binder_heatvision_args2);
+	r_Constant_per_frame("heatvision_params1", &binder_heatvision_params1);
+	r_Constant_per_frame("heatvision_params2", &binder_heatvision_params2);
+	r_Constant_per_frame("heatvision_params3", &binder_heatvision_args1);
+	r_Constant_per_frame("heatvision_params4", &binder_heatvision_args2);
 	//--DSR-- HeatVision_end
 
 	// HDR10 parameters
-    r_Constant("hdr10_parameters1",  &binder_hdr10_parameters1);
-    r_Constant("hdr10_parameters2",  &binder_hdr10_parameters2);
-    r_Constant("hdr10_parameters3",  &binder_hdr10_parameters3);
-	r_Constant("hdr10_parameters4",  &binder_hdr10_parameters4);
-	r_Constant("hdr10_parameters5",  &binder_hdr10_parameters5);
-	r_Constant("hdr10_parameters6",  &binder_hdr10_parameters6);
-	r_Constant("hdr10_parameters7",  &binder_hdr10_parameters7);
-	r_Constant("hdr10_parameters8",  &binder_hdr10_parameters8);
-	r_Constant("hdr10_parameters9",  &binder_hdr10_parameters9);
-	r_Constant("hdr10_parameters10", &binder_hdr10_parameters10);
+    r_Constant_per_frame("hdr10_parameters1", &binder_hdr10_parameters1);
+    r_Constant_per_frame("hdr10_parameters2", &binder_hdr10_parameters2);
+    r_Constant_per_frame("hdr10_parameters3", &binder_hdr10_parameters3);
+	r_Constant_per_frame("hdr10_parameters4", &binder_hdr10_parameters4);
+	r_Constant_per_frame("hdr10_parameters5", &binder_hdr10_parameters5);
+	r_Constant_per_frame("hdr10_parameters6", &binder_hdr10_parameters6);
+	r_Constant_per_frame("hdr10_parameters7", &binder_hdr10_parameters7);
+	r_Constant_per_frame("hdr10_parameters8", &binder_hdr10_parameters8);
+	r_Constant_per_frame("hdr10_parameters9", &binder_hdr10_parameters9);
+	r_Constant_per_frame("hdr10_parameters10", &binder_hdr10_parameters10);
 
 	r_Constant("vignette_control", &vignette_control);
 }

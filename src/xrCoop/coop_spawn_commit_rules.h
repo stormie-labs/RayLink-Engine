@@ -50,9 +50,9 @@ constexpr Action decide(Result result, bool advertised)
 	return Action::Ignore;
 }
 
-constexpr bool tracks(bool session, bool decides_here, bool applying_remote, bool mirror_body = false)
+constexpr bool tracks(bool session, bool decides_here, bool applying_remote)
 {
-	return session && (mirror_body || (decides_here && !applying_remote));
+	return session && decides_here && !applying_remote;
 }
 
 constexpr bool published_online(bool stock_online_here, bool entity_pending, bool squad_pending)

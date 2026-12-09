@@ -92,6 +92,7 @@ bool online_here(const CSE_ALifeDynamicObject* e);
 bool log_allowed(u32& n);
 void write_switch(Writer& w, CSE_ALifeDynamicObject* e, bool online);
 bool send_subtree(PeerId to, CSE_ALifeDynamicObject* root);
+bool group_bound(const CSE_ALifeOnlineOfflineGroup& g);
 void leave_group(CSE_ALifeDynamicObject* e);
 
 // ---------------------------------------------------------------- coop_snapshots.cpp

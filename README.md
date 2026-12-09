@@ -39,6 +39,24 @@ The executable in this repository's releases is the engine component. The launch
 RayLink-Coop files. Get `RayLinkSetup.exe` and the installation guide from the
 [RayLink Launcher page](https://github.com/stormie-labs/RayLink-Launcher).
 
+## Building the kenzu DX12 fork
+
+Keep this checkout beside `RayLink-Coop-kenzu`. From the engine repository run:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File src/build_kenzu.ps1
+```
+
+This requires Visual Studio C++ build tools (v143) and the Windows SDK. The script fetches the official AMD
+FidelityFX SDK v1.1.4 compiler into the ignored `_build/deps` cache, generates the FSR upscaler and frame-generation
+shaders, and builds `xrEngineDX12` in the solution's `DX11-AVX` configuration. Output:
+`_build/_game/bin_dbg/AnomalyDX12AVX.exe`. Use `-PrepareOnly` to prepare shaders, `-RebuildShaders` to regenerate
+them, or `-MSBuild <path>` to select MSBuild explicitly. Optional DLSS/XeSS SDKs retain their existing build switches.
+
+The executable and matching co-op scripts use protocol 38. Install the two components together; the unmodified
+protocol-37 build is a different peer version. Local packaging retains the launcher's expected executable name
+`AnomalyCoopDX11AVX.exe`; that name does not change which renderer the compiled executable contains.
+
 ## Playing together
 
 - **Hosting.** Start or load a game and host it from the Co-op window. Friends need to reach your UDP port **27960**: on a

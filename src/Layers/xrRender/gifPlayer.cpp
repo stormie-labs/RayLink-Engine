@@ -43,11 +43,9 @@ bool CGIFAnimationPlayer::Load(const char* fname)
     const u32 width = res.GetWidth();
     const u32 height = res.GetHeight();
     const u32 imageSize = res.GetImageSize();
-#ifndef RAYLINK_DX12
     const u32 pitch = width * 4;
-#endif
 
-#if (defined(USE_DX10) || defined(USE_DX11)) && !defined(RAYLINK_DX12)
+#if (defined(USE_DX10) || defined(USE_DX11))
     D3D_TEXTURE2D_DESC desc_10_11;
     desc_10_11.Width = width;
     desc_10_11.Height = height;
@@ -75,12 +73,9 @@ bool CGIFAnimationPlayer::Load(const char* fname)
         f.delay = img.delay;
 
 #if (defined(USE_DX10) || defined(USE_DX11))
-#ifdef RAYLINK_DX12
-        const HRESULT result = HW.pDevice->images.Rgba(*HW.pDevice, width, height, img.data, imageSize, &texture);
-#else
         subRes_10_11.pSysMem = img.data;
+
         const HRESULT result = HW.pDevice->CreateTexture2D(&desc_10_11, &subRes_10_11, &texture);
-#endif
         if (FAILED(result))
         {
             m_Frames.pop_back();

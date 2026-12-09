@@ -19,6 +19,158 @@
 		<text>Saves current weather conditions so they will be exactly recreated on load</text>
 	</string>
 
+	<string id="ui_mm_video_basic_upscaler">
+		<text>Upscaler</text>
+	</string>
+	<string id="ui_mm_video_basic_upscaler_desc">
+		<text>Renders the 3D scene at a lower resolution and upscales it with a temporal upscaler. NVIDIA DLSS needs an NVIDIA RTX GPU and nvngx_dlss.dll next to the exe. AMD FSR 3.1 works on any DX11 GPU. Intel XeSS (DX12 only) works on any GPU with Shader Model 6.4. All need Screen Space Shaders (for motion vectors), replace SMAA and SSS TAA, and need MSAA off. (r4_upscaler)</text>
+	</string>
+	<string id="ui_mm_video_basic_upscaler_quality">
+		<text>Upscaler Mode</text>
+	</string>
+	<string id="ui_mm_video_basic_upscaler_quality_desc">
+		<text>Internal render resolution. DLSS: Native AA (DLAA) 100%, Quality 67%, Balanced 58%, Performance 50%, Ultra Performance 33%. FSR and XeSS: Native AA 100%, Quality 67%, Balanced 59%, Performance 50%, Ultra Performance 33%. (r4_upscaler_quality)</text>
+	</string>
+	<string id="ui_mm_video_basic_fsr_sharpness">
+		<text>Sharpness (FSR only)</text>
+	</string>
+	<string id="ui_mm_video_basic_fsr_sharpness_desc">
+		<text>Sharpening applied by AMD FSR after upscaling (RCAS). 0 turns it off. Only FSR uses it: DLSS and XeSS ignore it. (r4_fsr_sharpness)</text>
+	</string>
+	<string id="ui_mm_video_basic_framegen">
+		<text>Frame Generation</text>
+	</string>
+	<string id="ui_mm_video_basic_framegen_desc">
+		<text>DX12 only. Shows a generated frame between every two rendered frames, so motion looks smoother at the cost of slightly more input lag. Works with any upscaler, which must be on. AMD FSR works on any GPU. Intel XeSS needs Shader Model 6.4 and adds Intel XeLL latency reduction. Works best at 45 rendered fps or more. (r4_framegen)</text>
+	</string>
+	<string id="ui_mm_video_basic_hdr_output">
+		<text>HDR</text>
+	</string>
+	<string id="ui_mm_video_basic_hdr_output_desc">
+		<text>DX12 only. Sends the image to an HDR display (HDR10). The game looks as it does in SDR, at the brightness set below. Needs HDR turned on in the system (Windows display settings, or Steam Deck OLED: Settings > Display > Enable HDR, with DXVK_HDR=1 in the game's launch options); without it the game stays SDR. (r4_hdr_output)</text>
+	</string>
+	<string id="ui_mm_video_basic_hdr_brightness">
+		<text>HDR Brightness</text>
+	</string>
+	<string id="ui_mm_video_basic_hdr_brightness_desc">
+		<text>With HDR on: how bright white is on the HDR display, in nits. Around 200 matches a typical SDR screen. (r4_hdr_paper_white)</text>
+	</string>
+	<string id="ui_mm_lst_hdr_output_off">
+		<text>Off</text>
+	</string>
+	<string id="ui_mm_lst_hdr_output_on">
+		<text>On</text>
+	</string>
+	<string id="ui_mm_video_basic_dlss_preset">
+		<text>DLSS Preset</text>
+	</string>
+	<string id="ui_mm_video_basic_dlss_preset_desc">
+		<text>The DLSS model. Default lets DLSS choose. J and K are the transformer models, L and M the newer ones (they need a recent nvngx_dlss.dll). (r4_dlss_preset)</text>
+	</string>
+	<string id="ui_mm_lst_dlss_preset_default">
+		<text>Default</text>
+	</string>
+	<string id="ui_mm_lst_dlss_preset_j">
+		<text>J</text>
+	</string>
+	<string id="ui_mm_lst_dlss_preset_k">
+		<text>K</text>
+	</string>
+	<string id="ui_mm_lst_dlss_preset_l">
+		<text>L</text>
+	</string>
+	<string id="ui_mm_lst_dlss_preset_m">
+		<text>M</text>
+	</string>
+	<string id="ui_mm_lst_upscaler_off">
+		<text>Off</text>
+	</string>
+	<string id="ui_mm_lst_upscaler_dlss">
+		<text>NVIDIA DLSS</text>
+	</string>
+	<string id="ui_mm_lst_upscaler_fsr">
+		<text>AMD FSR 3.1</text>
+	</string>
+	<string id="ui_mm_lst_upscaler_xess">
+		<text>Intel XeSS</text>
+	</string>
+	<string id="ui_mm_lst_framegen_off">
+		<text>Off</text>
+	</string>
+	<string id="ui_mm_lst_framegen_fsr">
+		<text>AMD FSR</text>
+	</string>
+	<string id="ui_mm_lst_framegen_xess">
+		<text>Intel XeSS</text>
+	</string>
+	<string id="ui_mm_lst_upscaler_native">
+		<text>Native AA</text>
+	</string>
+	<string id="ui_mm_lst_upscaler_quality">
+		<text>Quality</text>
+	</string>
+	<string id="ui_mm_lst_upscaler_balanced">
+		<text>Balanced</text>
+	</string>
+	<string id="ui_mm_lst_upscaler_performance">
+		<text>Performance</text>
+	</string>
+	<string id="ui_mm_lst_upscaler_ultra_performance">
+		<text>Ultra Performance</text>
+	</string>
+
+	<string id="ui_mm_video_advanced_perf_overlay">
+		<text>Performance Overlay</text>
+	</string>
+	<string id="ui_mm_video_advanced_perf_overlay_desc">
+		<text>On-screen FPS, frame time, 1% low, GPU and CPU time, RAM, VRAM and render resolution. Compact + Graph adds a frame-time graph, Detailed also the engine CPU breakdown, draw calls and GPU time per render pass. Bind a key with: bind_console perf_overlay_toggle kF10 (perf_overlay)</text>
+	</string>
+	<string id="ui_mm_video_advanced_perf_overlay_pos">
+		<text>Overlay Position</text>
+	</string>
+	<string id="ui_mm_video_advanced_perf_overlay_pos_desc">
+		<text>Screen corner of the performance overlay. (perf_overlay_pos)</text>
+	</string>
+	<string id="ui_mm_video_advanced_perf_overlay_mods">
+		<text>Mod Cost Overlay</text>
+	</string>
+	<string id="ui_mm_video_advanced_perf_overlay_mods_desc">
+		<text>Which mods' scripts cost the most time per frame: Lua time of each Mod Organizer 2 mod in the callbacks and time events, its slowest frame and calls per frame, and the mods whose scripts took the longest at the last load. Measuring costs a little itself while it is on. (perf_overlay_mods)</text>
+	</string>
+	<string id="ui_mm_lst_perf_overlay_mods_on">
+		<text>On</text>
+	</string>
+	<string id="ui_mm_video_advanced_deck_preset">
+		<text>Steam Deck Preset</text>
+	</string>
+	<string id="ui_mm_video_advanced_deck_preset_desc">
+		<text>Lowers settings whose loss is hard to see on a small 800p screen: ambient occlusion and screen space reflections at half resolution, fewer screen space shadow samples, far sun shadows to 140 m, near, middle and far sun shadow cascades at 3/4, 3/4 and 1/2 resolution, point and spot light shadows at 3/4 size, anisotropic filtering x8, half the indirect light samples, and the Lua garbage collector's last long step split up (fewer hitches). Settings already lower stay as they are. Turning it off restores your previous values (or the defaults, if they were lost), so you can compare.</text>
+	</string>
+	<string id="ui_mm_lst_perf_overlay_off">
+		<text>Off</text>
+	</string>
+	<string id="ui_mm_lst_perf_overlay_compact">
+		<text>Compact</text>
+	</string>
+	<string id="ui_mm_lst_perf_overlay_graph">
+		<text>Compact + Graph</text>
+	</string>
+	<string id="ui_mm_lst_perf_overlay_detailed">
+		<text>Detailed</text>
+	</string>
+	<string id="ui_mm_lst_perf_overlay_top_left">
+		<text>Top Left</text>
+	</string>
+	<string id="ui_mm_lst_perf_overlay_top_right">
+		<text>Top Right</text>
+	</string>
+	<string id="ui_mm_lst_perf_overlay_bottom_left">
+		<text>Bottom Left</text>
+	</string>
+	<string id="ui_mm_lst_perf_overlay_bottom_right">
+		<text>Bottom Right</text>
+	</string>
+
 	<string id="ui_mm_lst_ON">
 		<text>ON</text>
 	</string>
@@ -293,6 +445,44 @@
 	</string>
 	<string id="ui_mm_modded_exes_visual_3d_scopes_scope_fog_travel">
 		<text>Fog Max Travel Distance (scope_fog_travel)</text>
+	</string>
+
+	<!-- Picture in Picture -->
+	<string id="ui_mm_menu_pip">
+		<text>Picture in Picture</text>
+	</string>
+	<string id="ui_mm_pip_modded_exes">
+		<text>Picture in Picture</text>
+	</string>
+	<string id="ui_mm_modded_exes_visual_pip_r__svpscope">
+		<text>Picture in Picture (r__svpscope)</text>
+	</string>
+	<string id="ui_mm_modded_exes_visual_pip_r__svpscope_desc">
+		<text>Renders the scene through the scope objective with a real second viewport. Off keeps the original non-PiP path</text>
+	</string>
+	<string id="ui_mm_modded_exes_visual_pip_g_zoom_smooth">
+		<text>Zoom Smoothing Rate (g_zoom_smooth)</text>
+	</string>
+	<string id="ui_mm_modded_exes_visual_pip_g_zoom_smooth_desc">
+		<text>Lerp speed of the dynamic zoom transition, higher is faster, 0 is instant stepped</text>
+	</string>
+	<string id="ui_mm_modded_exes_visual_pip_g_zoom_analog">
+		<text>Analog Zoom Steps (g_zoom_analog)</text>
+	</string>
+	<string id="ui_mm_modded_exes_visual_pip_g_zoom_analog_desc">
+		<text>0 uses the scope's configured zoom steps, higher gives finer continuous zoom across the range</text>
+	</string>
+	<string id="ui_mm_video_advanced_svp_hip_lens">
+		<text>Scope glass at hip</text>
+	</string>
+	<string id="ui_mm_video_advanced_svp_hip_lens_desc">
+		<text>Show glass reflections and dirt on the scope while the weapon is lowered.</text>
+	</string>
+	<string id="ui_mm_lst_Eyepiece">
+		<text>Eyepiece</text>
+	</string>
+	<string id="ui_mm_lst_Objective">
+		<text>Objective</text>
 	</string>
 
 	<!-- Particles -->
@@ -652,6 +842,549 @@
 	</string>
 	<string id="ui_mm_modded_exes_control_mouse_mouse_wheel_invert_change_weapon">
 		<text>Invert mouse wheel change weapons (mouse_wheel_invert_change_weapon)</text>
+	</string>
+
+	<!-- Gamepad -->
+	<string id="ui_mm_menu_gamepad">
+		<text>Gamepad</text>
+	</string>
+	<string id="ui_mm_gamepad_modded_exes">
+		<text>Gamepad</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_gp_enabled">
+		<text>Gamepad (gp_enabled)</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_gp_look_sens_x">
+		<text>Look Sensitivity, Horizontal (gp_look_sens_x)</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_gp_look_sens_y">
+		<text>Look Sensitivity, Vertical (gp_look_sens_y)</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_gp_aim_sens">
+		<text>Look Sensitivity While Aiming (gp_aim_sens)</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_gp_invert_y">
+		<text>Invert Look Up/Down (gp_invert_y)</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_gp_look_curve">
+		<text>Look Response Curve (gp_look_curve)</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_gp_look_boost">
+		<text>Turn Boost at Full Stick (gp_look_boost)</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_gp_deadzone_left">
+		<text>Left Stick Dead Zone (gp_deadzone_left)</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_gp_deadzone_right">
+		<text>Right Stick Dead Zone (gp_deadzone_right)</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_gp_walk_threshold">
+		<text>Walk Below This Stick Push (gp_walk_threshold)</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_gp_cursor_speed">
+		<text>Menu Cursor Speed (gp_cursor_speed)</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_gp_hold_time">
+		<text>Hold Time, Seconds (gp_hold_time)</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_gp_double_time">
+		<text>Double Tap Time, Seconds (gp_double_time)</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_gp_crouch_toggle">
+		<text>Crouch Button Toggles (gp_crouch_toggle)</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_gp_vibration">
+		<text>Vibration (gp_vibration)</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_gp_gyro">
+		<text>Gyro Aiming, DualSense and DualShock 4 (gp_gyro)</text>
+	</string>
+	<string id="st_gp_gyro_off">
+		<text>Off</text>
+	</string>
+	<string id="st_gp_gyro_aim">
+		<text>While Aiming</text>
+	</string>
+	<string id="st_gp_gyro_always">
+		<text>Always</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_gp_gyro_sens">
+		<text>Gyro Sensitivity (gp_gyro_sens)</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_gp_gyro_invert_y">
+		<text>Gyro Invert Y (gp_gyro_invert_y)</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_gp_adaptive_triggers">
+		<text>DualSense Trigger Resistance (gp_adaptive_triggers)</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_gp_aim_slowdown">
+		<text>Aim Slowdown on Enemies (gp_aim_slowdown)</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_gp_sony">
+		<text>Read PlayStation Controllers Directly (gp_sony)</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_gp_overview">
+		<text>Buttons Overview</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_gp_glyphs">
+		<text>Button Icons in Prompts (gp_glyphs)</text>
+	</string>
+	<string id="st_gp_overview_title">
+		<text>Gamepad Buttons</text>
+	</string>
+	<string id="st_gp_overview_back">
+		<text>B or Esc: back</text>
+	</string>
+	<string id="st_gp_overview_hold">
+		<text>hold:</text>
+	</string>
+	<string id="st_gp_overview_double">
+		<text>double tap:</text>
+	</string>
+	<string id="st_gp_overview_move">
+		<text>Move (a light push walks)</text>
+	</string>
+	<string id="st_gp_overview_look">
+		<text>Look</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_gp_default_layout">
+		<text>Default Layout (like S.T.A.L.K.E.R. 2)</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_bind_gpA">
+		<text>A</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_bind_gpB">
+		<text>B</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_bind_gpX">
+		<text>X</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_bind_gpY">
+		<text>Y</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_bind_gpLB">
+		<text>LB</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_bind_gpRB">
+		<text>RB</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_bind_gpLT">
+		<text>LT</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_bind_gpRT">
+		<text>RT</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_bind_gpBACK">
+		<text>View</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_bind_gpSTART">
+		<text>Menu</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_bind_gpLS">
+		<text>L3 (left stick click)</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_bind_gpRS">
+		<text>R3 (right stick click)</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_bind_gpDPAD_UP">
+		<text>D-pad Up</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_bind_gpDPAD_DOWN">
+		<text>D-pad Down</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_bind_gpDPAD_LEFT">
+		<text>D-pad Left</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_bind_gpDPAD_RIGHT">
+		<text>D-pad Right</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_bind_gpA_hold">
+		<text>A, held</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_bind_gpB_hold">
+		<text>B, held</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_bind_gpX_hold">
+		<text>X, held</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_bind_gpY_hold">
+		<text>Y, held</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_bind_gpLB_hold">
+		<text>LB, held</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_bind_gpRB_hold">
+		<text>RB, held</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_bind_gpLT_hold">
+		<text>LT, held</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_bind_gpRT_hold">
+		<text>RT, held</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_bind_gpBACK_hold">
+		<text>View, held</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_bind_gpSTART_hold">
+		<text>Menu, held</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_bind_gpLS_hold">
+		<text>L3 (left stick click), held</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_bind_gpRS_hold">
+		<text>R3 (right stick click), held</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_bind_gpDPAD_UP_hold">
+		<text>D-pad Up, held</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_bind_gpDPAD_DOWN_hold">
+		<text>D-pad Down, held</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_bind_gpDPAD_LEFT_hold">
+		<text>D-pad Left, held</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_bind_gpDPAD_RIGHT_hold">
+		<text>D-pad Right, held</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_bind_gpA_double">
+		<text>A, tapped twice</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_bind_gpB_double">
+		<text>B, tapped twice</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_bind_gpX_double">
+		<text>X, tapped twice</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_bind_gpY_double">
+		<text>Y, tapped twice</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_bind_gpLB_double">
+		<text>LB, tapped twice</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_bind_gpRB_double">
+		<text>RB, tapped twice</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_bind_gpLT_double">
+		<text>LT, tapped twice</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_bind_gpRT_double">
+		<text>RT, tapped twice</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_bind_gpBACK_double">
+		<text>View, tapped twice</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_bind_gpSTART_double">
+		<text>Menu, tapped twice</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_bind_gpLS_double">
+		<text>L3 (left stick click), tapped twice</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_bind_gpRS_double">
+		<text>R3 (right stick click), tapped twice</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_bind_gpDPAD_UP_double">
+		<text>D-pad Up, tapped twice</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_bind_gpDPAD_DOWN_double">
+		<text>D-pad Down, tapped twice</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_bind_gpDPAD_LEFT_double">
+		<text>D-pad Left, tapped twice</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_bind_gpDPAD_RIGHT_double">
+		<text>D-pad Right, tapped twice</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_bind_gpA_aim">
+		<text>LT + A</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_bind_gpB_aim">
+		<text>LT + B</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_bind_gpX_aim">
+		<text>LT + X</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_bind_gpY_aim">
+		<text>LT + Y</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_bind_gpLB_aim">
+		<text>LT + LB</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_bind_gpRB_aim">
+		<text>LT + RB</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_bind_gpRT_aim">
+		<text>LT + RT</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_bind_gpBACK_aim">
+		<text>LT + View</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_bind_gpSTART_aim">
+		<text>LT + Menu</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_bind_gpLS_aim">
+		<text>LT + L3 (left stick click)</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_bind_gpRS_aim">
+		<text>LT + R3 (right stick click)</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_bind_gpDPAD_UP_aim">
+		<text>LT + D-pad Up</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_bind_gpDPAD_DOWN_aim">
+		<text>LT + D-pad Down</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_bind_gpDPAD_LEFT_aim">
+		<text>LT + D-pad Left</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_bind_gpDPAD_RIGHT_aim">
+		<text>LT + D-pad Right</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_wheel_gpA">
+		<text>Radial Wheel (LB held): A</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_wheel_gpB">
+		<text>Radial Wheel (LB held): B</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_wheel_gpX">
+		<text>Radial Wheel (LB held): X</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_wheel_gpY">
+		<text>Radial Wheel (LB held): Y</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_wheel_gpDPAD_UP">
+		<text>Radial Wheel (LB held): D-pad Up</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_wheel_gpDPAD_DOWN">
+		<text>Radial Wheel (LB held): D-pad Down</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_wheel_gpDPAD_LEFT">
+		<text>Radial Wheel (LB held): D-pad Left</text>
+	</string>
+	<string id="ui_mm_modded_exes_control_gamepad_wheel_gpDPAD_RIGHT">
+		<text>Radial Wheel (LB held): D-pad Right</text>
+	</string>
+	<string id="st_gp_act_none">
+		<text>-</text>
+	</string>
+	<string id="st_gp_act_jump">
+		<text>Jump</text>
+	</string>
+	<string id="st_gp_act_crouch">
+		<text>Crouch</text>
+	</string>
+	<string id="st_gp_act_accel">
+		<text>Walk</text>
+	</string>
+	<string id="st_gp_act_sprint_toggle">
+		<text>Sprint</text>
+	</string>
+	<string id="st_gp_act_llookout">
+		<text>Lean Left</text>
+	</string>
+	<string id="st_gp_act_rlookout">
+		<text>Lean Right</text>
+	</string>
+	<string id="st_gp_act_freelook">
+		<text>Free Look</text>
+	</string>
+	<string id="st_gp_act_wpn_fire">
+		<text>Fire</text>
+	</string>
+	<string id="st_gp_act_wpn_zoom">
+		<text>Aim</text>
+	</string>
+	<string id="st_gp_act_wpn_reload">
+		<text>Reload</text>
+	</string>
+	<string id="st_gp_act_use">
+		<text>Use</text>
+	</string>
+	<string id="st_gp_act_use_or_reload">
+		<text>Use or Reload</text>
+	</string>
+	<string id="st_gp_act_wpn_next">
+		<text>Next Ammo Type</text>
+	</string>
+	<string id="st_gp_act_wpn_func">
+		<text>Alternative Aim (the Other Sight)</text>
+	</string>
+	<string id="st_gp_act_wpn_firemode_next">
+		<text>Next Fire Mode</text>
+	</string>
+	<string id="st_gp_act_wpn_firemode_prev">
+		<text>Previous Fire Mode</text>
+	</string>
+	<string id="st_gp_act_wpn_swap">
+		<text>Swap Weapons</text>
+	</string>
+	<string id="st_gp_act_wpn_holster">
+		<text>Hide / Take Out Weapon</text>
+	</string>
+	<string id="st_gp_act_next_slot">
+		<text>Next Slot</text>
+	</string>
+	<string id="st_gp_act_prev_slot">
+		<text>Previous Slot</text>
+	</string>
+	<string id="st_gp_act_wpn_1">
+		<text>Knife</text>
+	</string>
+	<string id="st_gp_act_wpn_2">
+		<text>Pistol Slot</text>
+	</string>
+	<string id="st_gp_act_wpn_3">
+		<text>Rifle Slot</text>
+	</string>
+	<string id="st_gp_act_wpn_4">
+		<text>Grenade</text>
+	</string>
+	<string id="st_gp_act_wpn_5">
+		<text>Binoculars</text>
+	</string>
+	<string id="st_gp_act_wpn_6">
+		<text>Bolt</text>
+	</string>
+	<string id="st_gp_act_custom24">
+		<text>Quick Melee (GAMMA)</text>
+	</string>
+	<string id="st_gp_act_wpn_laser">
+		<text>Weapon Laser (GAMMA)</text>
+	</string>
+	<string id="st_gp_act_cam_zoom_in">
+		<text>Wipe Mask (GAMMA)</text>
+	</string>
+	<string id="st_gp_act_prone">
+		<text>Lie Down</text>
+	</string>
+	<string id="st_gp_act_radial_menu">
+		<text>Radial Menu</text>
+	</string>
+	<string id="st_gp_act_show_detector">
+		<text>Detector</text>
+	</string>
+	<string id="st_gp_act_torch">
+		<text>Flashlight</text>
+	</string>
+	<string id="st_gp_act_night_vision">
+		<text>Night Vision</text>
+	</string>
+	<string id="st_gp_act_drop">
+		<text>Drop Item</text>
+	</string>
+	<string id="st_gp_act_safemode">
+		<text>Lower Weapon</text>
+	</string>
+	<string id="st_gp_act_inventory">
+		<text>Inventory</text>
+	</string>
+	<string id="st_gp_act_active_jobs">
+		<text>PDA</text>
+	</string>
+	<string id="st_gp_act_quick_use_1">
+		<text>Quick Slot 1</text>
+	</string>
+	<string id="st_gp_act_quick_use_2">
+		<text>Quick Slot 2</text>
+	</string>
+	<string id="st_gp_act_quick_use_3">
+		<text>Quick Slot 3</text>
+	</string>
+	<string id="st_gp_act_quick_use_4">
+		<text>Quick Slot 4</text>
+	</string>
+	<string id="st_gp_act_quick_save">
+		<text>Quick Save</text>
+	</string>
+	<string id="st_gp_act_quick_load">
+		<text>Quick Load</text>
+	</string>
+	<string id="st_gp_act_quit">
+		<text>Main Menu</text>
+	</string>
+	<string id="st_gp_act_forward">
+		<text>Forward</text>
+	</string>
+	<string id="st_gp_act_back">
+		<text>Backward</text>
+	</string>
+	<string id="st_gp_act_lstrafe">
+		<text>Strafe Left</text>
+	</string>
+	<string id="st_gp_act_rstrafe">
+		<text>Strafe Right</text>
+	</string>
+	<string id="st_gp_radial_rifle">
+		<text>Rifle</text>
+	</string>
+	<string id="st_gp_radial_pistol">
+		<text>Pistol</text>
+	</string>
+	<string id="st_gp_radial_grenade">
+		<text>Grenade</text>
+	</string>
+	<string id="st_gp_radial_bolt">
+		<text>Bolt</text>
+	</string>
+	<string id="st_gp_radial_detector">
+		<text>Detector</text>
+	</string>
+	<string id="st_gp_radial_binoculars">
+		<text>Binoculars</text>
+	</string>
+	<string id="st_gp_radial_knife">
+		<text>Knife</text>
+	</string>
+	<string id="st_gp_radial_pda">
+		<text>PDA</text>
+	</string>
+
+	<string id="st_gp_wheel_lower_weapon">
+		<text>Lower Weapon</text>
+	</string>
+	<string id="st_gp_wheel_quick_melee">
+		<text>Quick Melee</text>
+	</string>
+	<string id="st_gp_wheel_map">
+		<text>Map</text>
+	</string>
+	<string id="st_gp_wheel_companions">
+		<text>Companions</text>
+	</string>
+	<string id="st_gp_wheel_reticle">
+		<text>Switch Reticle</text>
+	</string>
+	<string id="st_gp_wheel_suppressor">
+		<text>Suppressor</text>
+	</string>
+	<string id="st_gp_wheel_unload_all">
+		<text>Unload All Weapons</text>
+	</string>
+	<string id="st_gp_wheel_unjam">
+		<text>Unjam</text>
+	</string>
+	<string id="st_gp_wheel_hud">
+		<text>Toggle HUD</text>
+	</string>
+	<string id="st_gp_wheel_health">
+		<text>Body Health Status</text>
+	</string>
+	<string id="st_gp_wheel_laser_settings">
+		<text>Laser Settings</text>
+	</string>
+	<string id="st_gp_wheel_furniture_mode">
+		<text>Furniture Placement Mode</text>
+	</string>
+	<string id="st_gp_wheel_skills">
+		<text>Skills</text>
+	</string>
+	<string id="st_gp_wheel_patches">
+		<text>Attach Patches</text>
+	</string>
+	<string id="st_gp_wheel_exo_power">
+		<text>Exoskeleton Power</text>
+	</string>
+	<string id="st_gp_wheel_minimap">
+		<text>Toggle Minimap</text>
 	</string>
 
 	<!-- Camera -->
@@ -1393,8 +2126,7 @@
 	<string id="ui_mm_modded_exes_optimizations_keyboard_buffer_size">
 		<text>Keyboard Input Buffer Size (keyboard_buffer_size)</text>
 	</string>
-
-	<string id="ui_mm_modded_exes_optimizations_unstable_text">
-		<text>Options below are unstable and will lead to bugs and crashes, enabling them is not recommended</text>
+	<string id="ui_mm_lst_renderer_r4_dx12">
+		<text>DX12</text>
 	</string>
 </string_table>

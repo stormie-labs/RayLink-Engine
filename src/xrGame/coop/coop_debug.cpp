@@ -479,6 +479,8 @@ int l_set_flags(lua_State* L)
 		table_bit(L, "god", kFlagGod, bits, bad);
 		table_bit(L, "ammo", kFlagAmmo, bits, bad);
 		table_bit(L, "invis", kFlagInvisible, bits, bad);
+		table_bit(L, "no_needs", kFlagNeeds, bits, bad);
+		table_bit(L, "no_part_wear", kFlagNoPartWear, bits, bad);
 		if (bad)
 			return fail(L, "bad flags");
 	}

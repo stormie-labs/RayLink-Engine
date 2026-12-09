@@ -20,32 +20,6 @@ dx10State::~dx10State()
 	//	m_pBlendState is a weak link
 }
 
-#ifdef RAYLINK_DX12
-bool dx10State::WritesOnlyDepth() const
-{
-    if (!m_pDepthStencilState || !m_pBlendState)
-        return false;
-    D3D11_DEPTH_STENCIL_DESC depth{};
-    D3D11_BLEND_DESC blend{};
-    m_pDepthStencilState->GetDesc(&depth);
-    m_pBlendState->GetDesc(&blend);
-    // The default material enables stencil with KEEP on both faces. Reads
-    // are order independent here, but any possible write must preserve order.
-    const auto keepsStencil = [](const D3D11_DEPTH_STENCILOP_DESC& face) {
-        return face.StencilFailOp == D3D11_STENCIL_OP_KEEP &&
-            face.StencilDepthFailOp == D3D11_STENCIL_OP_KEEP &&
-            face.StencilPassOp == D3D11_STENCIL_OP_KEEP;
-    };
-    if (depth.StencilEnable && depth.StencilWriteMask &&
-        (!keepsStencil(depth.FrontFace) || !keepsStencil(depth.BackFace)))
-        return false;
-    return depth.DepthEnable && depth.DepthWriteMask == D3D11_DEPTH_WRITE_MASK_ALL &&
-        (depth.DepthFunc == D3D11_COMPARISON_LESS || depth.DepthFunc == D3D11_COMPARISON_LESS_EQUAL ||
-         depth.DepthFunc == D3D11_COMPARISON_GREATER || depth.DepthFunc == D3D11_COMPARISON_GREATER_EQUAL) &&
-        !blend.RenderTarget[0].RenderTargetWriteMask;
-}
-#endif
-
 dx10State* dx10State::Create(SimulatorStates& state_code)
 {
 	dx10State* pState = xr_new<dx10State>();
@@ -75,6 +49,10 @@ dx10State* dx10State::Create(SimulatorStates& state_code)
 
 HRESULT dx10State::Apply()
 {
+	extern int ps_r__svp_stats;
+	extern u32 svp_stats_state_apply;
+	if (ps_r__svp_stats) ++svp_stats_state_apply;
+
 	VERIFY(m_pRasterizerState);
 	StateManager.SetRasterizerState(m_pRasterizerState);
 	VERIFY(m_pDepthStencilState);

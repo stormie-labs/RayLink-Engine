@@ -1,5 +1,7 @@
 #include "pch_script.h"
 #include "gamepersistent.h"
+#include "../xrCore/crash_report.h"
+#include "../xrCore/level_preload.h"
 #include "coop/coop_manager.h"
 #include "coop/coop_join.h" // coop: hold_loading_screen
 #include "coop/coop_worldstate.h" // coop: a bolt is the host's
@@ -33,6 +35,9 @@
 #include "UI/UIGameTutorial.h"
 
 #include "../xrEngine/xr_input.h"
+#include "../xrEngine/x_ray.h"
+#include "gamepad.h"
+#include "camera_flight.h"
 
 #ifndef MASTER_GOLD
 #	include "custommonster.h"
@@ -56,8 +61,37 @@ extern BOOL mt_SchedulerRT;
 //	static	void	ode_free	(void *ptr, size_t size)					{ return xr_free(ptr);				}
 //#endif // DEBUG_MEMORY_MANAGER
 
+// Crash reports (crash_report.h): where the game was
+static void crash_game_context(char* out, u32 size)
+{
+	if (!g_pGameLevel)
+	{
+		xr_strcpy(out, size, "Where: the main menu or a load");
+		return;
+	}
+	CActor* actor = Actor();
+	LPCSTR level = g_pGameLevel->name().c_str();
+	if (!level)
+		level = "(being changed)";
+	if (actor)
+		xr_sprintf(out, size, "Where: level %s, the actor at %.1f %.1f %.1f, frame %u", level, actor->Position().x,
+			actor->Position().y, actor->Position().z, Device.dwFrame);
+	else
+		xr_sprintf(out, size, "Where: level %s, no actor, frame %u", level, Device.dwFrame);
+	// Where the scripts run (a hang in a script loop: the main thread's own stack ends in compiled Lua code)
+	CScriptEngine* engine = g_ai_space ? &g_ai_space->script_engine() : nullptr;
+	lua_State* L = engine ? engine->lua() : nullptr;
+	char where[512];
+	if (L && lua_xr_where(L, where, sizeof(where)) > 0)
+	{
+		const u32 len = xr_strlen(out);
+		xr_sprintf(out + len, size - len, "\r\nLua: %s", where);
+	}
+}
+
 CGamePersistent::CGamePersistent(void)
 {
+	crash_report::game_context = &crash_game_context;
 	m_bPickableDOF = false;
 	m_game_params.m_e_game_type = eGameIDNoGame;
 	ambient_effect_next_time = 0;
@@ -165,12 +199,15 @@ void CGamePersistent::OnAppStart()
 	m_pUI_core = xr_new<ui_core>();
 	m_pMainMenu = xr_new<CMainMenu>();
 	m_pWallmarksManager = xr_new<ScriptWallmarksManager>();
+	gamepad_start();
 }
 
 
 void CGamePersistent::OnAppEnd()
 {
-	coop::on_app_end(); // coop: a session ends here, the engine and the log up, not in a static destructor after the log
+	coop::on_app_end(); // coop: a session ends here, before engine/log shutdown
+	gamepad_stop();
+	level_preload::shutdown(); // its thread reads through the file system, which goes before the statics
 	if (m_pMainMenu->IsActive())
 		m_pMainMenu->Activate(false);
 
@@ -575,8 +612,8 @@ void CGamePersistent::update_logo_intro()
 }
 
 namespace crash_saving {
-    extern void (*save_impl)();
-    extern void _save_impl();
+	extern void (*save_impl)();
+	extern void _save_impl();
 }
 
 void CGamePersistent::game_loaded()
@@ -584,7 +621,19 @@ void CGamePersistent::game_loaded()
 	if (coop::hold_loading_screen()) return; // coop: a group's loading screens come off together (LoadWait Enter)
 	if (Device.dwPrecacheFrame <= 2)
 	{
-		if (g_pGameLevel &&
+		// A level change behind a black screen (fade_transitions): no "press any key", its callbacks as if a key
+		// was pressed at once, then the level fades in (CScreenFade)
+		if (g_pGameLevel && g_pGameLevel->bReady && g_screen_fade.loading_black() &&
+			m_game_params.m_e_game_type == eGameIDSingle)
+		{
+			Msg("intro_start game_loaded");
+			pInput->resetMouseState();
+			::luabind::functor<void> funct;
+			if (ai().script_engine().functor("_G.OnLoadingScreenKeyPrompt", funct))
+				funct();
+			update_game_loaded();
+		}
+		else if (g_pGameLevel &&
 			g_pGameLevel->bReady &&
 			(allow_intro() && psDeviceFlags2.test(rsKeypress)) &&
 			load_screen_renderer.b_need_user_input &&
@@ -620,21 +669,20 @@ void CGamePersistent::game_loaded()
             // demonized: Reset mouse state on loading the game
             pInput->resetMouseState();
 
+            // demonized: Reset mouse state on loading the game
+            pInput->resetMouseState();
+
 			::luabind::functor<void> funct;
 			if (ai().script_engine().functor("_G.OnLoadingScreenKeyPrompt", funct))
 			{
 				funct();
 			}
 
-            // demonized
-            // Enable crash saving here
-            crash_saving::save_impl = &crash_saving::_save_impl;
-
-            // Callback for when player dismisses loading screen after "Press Any Key to Continue" pressed
-            if (ai().script_engine().functor("_G.OnLoadingScreenDismissed", funct))
-            {
-                funct();
-            }
+			// No "press any key" (keypress_on_start 0): the loading screen is gone already, so it is dismissed too.
+			// Scripts start their work on that callback (Interaction Dot Marks scans for its marks only after it)
+			crash_saving::save_impl = &crash_saving::_save_impl;
+			if (ai().script_engine().functor("_G.OnLoadingScreenDismissed", funct))
+				funct();
 		}
 
 		m_intro_event = 0;
@@ -701,6 +749,17 @@ void CGamePersistent::OnFrame()
 {
 	PROF_EVENT("CGamePersistent OnFrame");
 	coop::on_frame(); // coop: network pump on the main thread
+	// The next level read ahead (level_changer.cpp): freed once it's loaded, or 2 minutes after the actor left
+	// (a level being changed has no name yet)
+	LPCSTR level_name = g_pGameLevel ? g_pGameLevel->name().c_str() : nullptr;
+	camera_flight::frame();
+	if (level_preload::pending()[0] && level_name && !Device.dwPrecacheFrame)
+	{
+		if (!xr_strcmp(level_preload::pending(), level_name))
+			level_preload::loaded(level_name);
+		else
+			level_preload::expire(level_preload::enabled ? 120000 : 0);
+	}
 	if (Device.dwPrecacheFrame == 5 && m_intro_event.empty())
 	{
 		m_intro_event.bind(this, &CGamePersistent::game_loaded);
@@ -874,6 +933,18 @@ void CGamePersistent::ImGui_OnRender(LPCSTR name)
 	{
 		imgui_render(name);
 	}
+}
+
+// pip hand a fatal model load to the exit prompt, false when it cannot be shown
+bool CGamePersistent::OnModelLoadFatal(LPCSTR message)
+{
+	if (!g_pGameLevel || !g_pGameLevel->bReady)
+		return false;
+
+	::luabind::functor<bool> prompt;
+	if (!ai().script_engine().functor("_G.COnModelLoadFatalError", prompt))
+		return false;
+	return prompt(message) == true;
 }
 
 #include "game_sv_single.h"

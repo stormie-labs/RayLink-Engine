@@ -95,17 +95,6 @@ public:
 		if (except != kHostPeer && s.local())
 			s.send(kHostPeer, lane, type, payload); // the link's gate decides
 	}
-	void deliver_filtered(Msg type, const Writer& payload, Lane lane, PeerId except,
-	    const std::function<bool(PeerId)>& accepts) override
-	{
-		Session& s = mgr().session();
-		s.for_each_joined([&](const PeerInfo& p) {
-			if (p.plays && host_receives(p, except) && accepts(p.id))
-				net::to_peer(p.id, type, payload, lane);
-		});
-		if (except != kHostPeer && s.local() && accepts(kHostPeer))
-			s.send(kHostPeer, lane, type, payload);
-	}
 	// The same audience, without sending (xrCoop/hostplay/coop_host_audience.h): the host player alone has nobody for a message
 	// his link does not take (EntitySnapshot).
 	bool delivers_to_anyone(Msg type, PeerId except) const override { return host_audience(mgr().session(), type, except); }

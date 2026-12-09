@@ -20,6 +20,7 @@ CUITrackBar::CUITrackBar()
 	AttachChild(m_pSlider);
 	m_pSlider->SetAutoDelete(true);
 	m_b_mouse_capturer = false;
+	m_b_draw_native_visuals = true;
 }
 
 bool CUITrackBar::OnMouseAction(float x, float y, EUIMessages mouse_action)
@@ -112,6 +113,9 @@ void CUITrackBar::InitTrackBar(Fvector2 pos, Fvector2 size)
 
 void CUITrackBar::Draw()
 {
+	if (!m_b_draw_native_visuals)
+		return;
+
 	CUI_IB_FrameLineWnd::Draw();
 	m_pSlider->Draw();
 }

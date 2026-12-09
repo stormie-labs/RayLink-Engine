@@ -16,6 +16,7 @@
 #include "coop_trade.h"
 #include "coop_survival.h"
 #include "coop_presence.h"
+#include "coop_voice.h"
 #include "coop_items.h"
 #include "coop_objects.h"
 #include "coop_remote.h"
@@ -197,6 +198,7 @@ const Step kSessionStart[] = {
 
 const PeerStep kPeerLeft[] = {
 	&players::on_peer_left,
+	&voice::on_peer_left,
 	&entities::on_peer_left,
 	&dialog::on_peer_left,
 	&trade::on_peer_left,

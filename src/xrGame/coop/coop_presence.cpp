@@ -159,6 +159,7 @@ struct Tag
 	nametag::State state = nametag::State::Alive;
 	float dist = 0.f;
 	bool behind_wall = false;
+	bool speaking = false;
 	u32 rgb = 0xffffff; // the player's colour
 };
 xr_vector<Tag> g_tags;
@@ -176,6 +177,7 @@ xr_string g_unit_m, g_unit_km;
 struct TagIcons
 {
 	CUIStaticItem item[3]; // nametag::Icon: Chevron, Down, Skull
+	CUIStaticItem microphone;
 };
 TagIcons* g_tag_icons = nullptr;
 
@@ -790,6 +792,7 @@ void build_tags()
 		tag.nick = p.nick.c_str();
 		tag.dist = dist;
 		tag.behind_wall = behind_wall;
+		tag.speaking = voice::is_speaking(p.local_id);
 		tag.rgb = player_rgb(p.peer, g_tag_players);
 		nametag::format_line(tag.line, sizeof(tag.line), tag.state, g_nametags_dist != 0, dist,
 		    tag.state == nametag::State::Wounded ? survival::bleed_left_ms(p.local_id) : 0, g_unit_m.c_str(),
@@ -964,9 +967,9 @@ void install_client(Endpoint& e)
 
 void register_console()
 {
-	voice::register_console();
 	CMD4(CCC_Integer, "coop_nametags", &g_nametags, 0, 1);
 	CMD4(CCC_Integer, "coop_nametags_dist", &g_nametags_dist, 0, 1);
+	voice::register_console();
 	sound::register_console();
 	requests::register_console(); // coop_client_hit_perks
 }
@@ -1035,8 +1038,8 @@ void print_status()
 	else
 		::Msg("[coop]   presence: npc weapon sounds in %llu, flinches %llu, helicopter events %llu", g_stat.npc_sounds_in,
 		    g_stat.flinches_in, g_stat.heli_events_in);
-	voice::print_status();
 	sound::print_status();
+	voice::print_status();
 	lamps::print_status();
 }
 
@@ -1069,9 +1072,22 @@ void tag_icon(nametag::Icon icon, float cx, float cy, float size, u32 color)
 		static const char* const ids[3] = {"coop_hud_chevron", "coop_hud_down", "coop_hud_skull"};
 		for (u32 i = 0; i < 3; ++i)
 			CUITextureMaster::InitTexture(ids[i], &g_tag_icons->item[i]);
+		CUITextureMaster::InitTexture("coop_hud_mic", &g_tag_icons->microphone);
 	}
 	CUIStaticItem& it = g_tag_icons->item[u32(icon) % 3];
 	// the static item lives in 1024x768 UI units (the UI scales them to the screen)
+	const float sx = UI_BASE_WIDTH / float(Device.dwWidth), sy = UI_BASE_HEIGHT / float(Device.dwHeight);
+	it.SetSize(Fvector2().set(size * sx, size * sy));
+	it.SetPos((cx - size * 0.5f) * sx, (cy - size * 0.5f) * sy);
+	it.SetTextureColor(color);
+	it.Render();
+}
+
+void tag_microphone(float cx, float cy, float size, u32 color)
+{
+	if ((color >> 24) == 0 || size <= 0.f || !g_tag_icons)
+		return;
+	CUIStaticItem& it = g_tag_icons->microphone;
 	const float sx = UI_BASE_WIDTH / float(Device.dwWidth), sy = UI_BASE_HEIGHT / float(Device.dwHeight);
 	it.SetSize(Fvector2().set(size * sx, size * sy));
 	it.SetPos((cx - size * 0.5f) * sx, (cy - size * 0.5f) * sy);
@@ -1115,6 +1131,8 @@ void render_hud()
 		const bool has_line = tag.line[0] != 0;
 		const nametag::Stack st = nametag::stack(y, nick_h, line_h, icon, P.gap_px * ui, has_line);
 		tag_icon(lk.icon, x, st.icon_cy, icon * lk.icon_scale, nametag::argb(lk.icon_alpha * aim, lk.icon_rgb));
+		if (tag.speaking)
+			tag_microphone(x, floorf(st.nick_y - 10.f * ui), 15.f * ui, nametag::argb(aim, 0x7dffcf));
 		if (has_line)
 			tag_text(fl, x, floorf(st.line_y), tag.line, lk.line_rgb, lk.line_alpha * aim, P);
 		tag_text(fn, x, floorf(st.nick_y), tag.nick, lk.nick_rgb, lk.alpha * aim, P);

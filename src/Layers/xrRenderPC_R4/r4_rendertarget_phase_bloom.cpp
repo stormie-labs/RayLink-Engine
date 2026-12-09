@@ -1,6 +1,4 @@
 #include "stdafx.h"
-#include "../xrRender/ScreenQuad.h"
-#include "../RayLinkFsr/Scene.h"
 
 #include "../../xrEngine/igame_persistent.h"
 #include "../../xrEngine/environment.h"
@@ -84,8 +82,8 @@ void CRenderTarget::phase_bloom()
 
 	// Transfer into Bloom1
 	{
-		float _w = float(RayLinkFsr::SceneWidth());
-		float _h = float(RayLinkFsr::SceneHeight());
+		float _w = float(Device.dwRenderWidth);
+		float _h = float(Device.dwRenderHeight);
 		float _2w = _w / 2;
 		float tw = BLOOM_size_X;
 		float _2h = _h / 2;
@@ -354,7 +352,7 @@ void CRenderTarget::phase_bloom()
 
 			// Perform filtering
 			Fvector4 w0, w1;
-			float kernel = ps_r2_ls_bloom_kernel_g * float(RayLinkFsr::SceneHeight()) / float(RayLinkFsr::SceneWidth());
+			float kernel = ps_r2_ls_bloom_kernel_g * float(Device.dwRenderHeight) / float(Device.dwRenderWidth);
 			CalcGauss_wave(w0, w1, kernel, kernel / 3.f, ps_r2_ls_bloom_kernel_scale);
 			u_setrt(rt_Bloom_1,NULL,NULL,NULL); // No need for ZBuffer at all
 			RCache.set_Element(s_bloom->E[2]);
@@ -387,8 +385,11 @@ void CRenderTarget::phase_ssfx_bloom()
 	PIX_EVENT_C(phase_ssfx_bloom, dx10_marker_post);
 
 	//Constants
-	float w = float(RayLinkFsr::SceneWidth());
-	float h = float(RayLinkFsr::SceneHeight());
+	u32 Offset = 0;
+	u32 C = color_rgba(0, 0, 0, 0);
+
+	float w = float(Device.dwRenderWidth);
+	float h = float(Device.dwRenderHeight);
 
 	// BLOOM BUILD ////////////////////////////////////////////////////
 	// Half resolution is the max size for everything
@@ -398,12 +399,18 @@ void CRenderTarget::phase_ssfx_bloom()
 	RCache.set_CullMode(CULL_NONE);
 	RCache.set_Stencil(FALSE);
 
-	ScreenQuad quad(w, h, color_rgba(0, 0, 0, 0), g_combine->vb_stride);
+	// Fill vertex buffer
+	FVF::TL* pv = (FVF::TL*)RCache.Vertex.Lock(4, g_combine->vb_stride, Offset);
+	pv->set(0, h, EPS_S, 1.0f, C, 0.0f, 1.0f); pv++;
+	pv->set(0, 0, EPS_S, 1.0f, C, 0.0f, 0.0f); pv++;
+	pv->set(w, h, EPS_S, 1.0f, C, 1.0f, 1.0f); pv++;
+	pv->set(w, 0, EPS_S, 1.0f, C, 1.0f, 0.0f); pv++;
+	RCache.Vertex.Unlock(4, g_combine->vb_stride);
 
 	// Draw COLOR
 	RCache.set_Element(s_ssfx_bloom->E[0]);
 	RCache.set_Geometry(g_combine);
-	RCache.Render(D3DPT_TRIANGLELIST, quad.Upload(), 0, 4, 0, 2);
+	RCache.Render(D3DPT_TRIANGLELIST, Offset, 0, 4, 0, 2);
 
 	// BLOOM LENS /////////////////////////////////////////////////////
 	if (ps_r2_mask_control.x > 0)
@@ -414,10 +421,18 @@ void CRenderTarget::phase_ssfx_bloom()
 		RCache.set_CullMode(CULL_NONE);
 		RCache.set_Stencil(FALSE);
 
+		// Fill vertex buffer
+		pv = (FVF::TL*)RCache.Vertex.Lock(4, g_combine->vb_stride, Offset);
+		pv->set(0, h, EPS_S, 1.0f, C, 0.0f, 1.0f); pv++;
+		pv->set(0, 0, EPS_S, 1.0f, C, 0.0f, 0.0f); pv++;
+		pv->set(w, h, EPS_S, 1.0f, C, 1.0f, 1.0f); pv++;
+		pv->set(w, 0, EPS_S, 1.0f, C, 1.0f, 0.0f); pv++;
+		RCache.Vertex.Unlock(4, g_combine->vb_stride);
+
 		// Draw COLOR
 		RCache.set_Element(s_ssfx_bloom_lens->E[0]);
 		RCache.set_Geometry(g_combine);
-		RCache.Render(D3DPT_TRIANGLELIST, quad.Upload(), 0, 4, 0, 2);
+		RCache.Render(D3DPT_TRIANGLELIST, Offset, 0, 4, 0, 2);
 
 		// Lens 2 Phase blur
 		ref_rt* rt_LensBlur[2] = { &rt_ssfx_bloom_tmp4_2, &rt_ssfx_bloom_lens };
@@ -428,11 +443,19 @@ void CRenderTarget::phase_ssfx_bloom()
 			RCache.set_CullMode(CULL_NONE);
 			RCache.set_Stencil(FALSE);
 
+			// Fill vertex buffer
+			pv = (FVF::TL*)RCache.Vertex.Lock(4, g_combine->vb_stride, Offset);
+			pv->set(0, h, EPS_S, 1.0f, C, 0.0f, 1.0f); pv++;
+			pv->set(0, 0, EPS_S, 1.0f, C, 0.0f, 0.0f); pv++;
+			pv->set(w, h, EPS_S, 1.0f, C, 1.0f, 1.0f); pv++;
+			pv->set(w, 0, EPS_S, 1.0f, C, 1.0f, 0.0f); pv++;
+			RCache.Vertex.Unlock(4, g_combine->vb_stride);
+
 			// Draw COLOR
 			RCache.set_Element(s_ssfx_bloom_lens->E[1 + lensblur]);
 			RCache.set_c("blur_setup", w / 4, h / 4, 0, 2.0f + (3.0f * lensblur));
 			RCache.set_Geometry(g_combine);
-			RCache.Render(D3DPT_TRIANGLELIST, quad.Upload(), 0, 4, 0, 2);
+			RCache.Render(D3DPT_TRIANGLELIST, Offset, 0, 4, 0, 2);
 		}
 	}
 
@@ -454,11 +477,19 @@ void CRenderTarget::phase_ssfx_bloom()
 		RCache.set_CullMode(CULL_NONE);
 		RCache.set_Stencil(FALSE);
 
+		// Fill vertex buffer
+		pv = (FVF::TL*)RCache.Vertex.Lock(4, g_combine->vb_stride, Offset);
+		pv->set(0, h, EPS_S, 1.0f, C, 0.0f, 1.0f); pv++;
+		pv->set(0, 0, EPS_S, 1.0f, C, 0.0f, 0.0f); pv++;
+		pv->set(w, h, EPS_S, 1.0f, C, 1.0f, 1.0f); pv++;
+		pv->set(w, 0, EPS_S, 1.0f, C, 1.0f, 0.0f); pv++;
+		RCache.Vertex.Unlock(4, g_combine->vb_stride);
+
 		// Draw COLOR
 		RCache.set_Element(s_ssfx_bloom_downsample->E[downsample]);
 		RCache.set_c("blur_setup", w / SampleScale, h / SampleScale, 0, ps_ssfx_bloom_2.x);
 		RCache.set_Geometry(g_combine);
-		RCache.Render(D3DPT_TRIANGLELIST, quad.Upload(), 0, 4, 0, 2);
+		RCache.Render(D3DPT_TRIANGLELIST, Offset, 0, 4, 0, 2);
 	}
 
 	// End with `rt_ssfx_bloom_tmp2`
@@ -477,11 +508,19 @@ void CRenderTarget::phase_ssfx_bloom()
 		RCache.set_CullMode(CULL_NONE);
 		RCache.set_Stencil(FALSE);
 
+		// Fill vertex buffer
+		pv = (FVF::TL*)RCache.Vertex.Lock(4, g_combine->vb_stride, Offset);
+		pv->set(0, h, EPS_S, 1.0f, C, 0.0f, 1.0f); pv++;
+		pv->set(0, 0, EPS_S, 1.0f, C, 0.0f, 0.0f); pv++;
+		pv->set(w, h, EPS_S, 1.0f, C, 1.0f, 1.0f); pv++;
+		pv->set(w, 0, EPS_S, 1.0f, C, 1.0f, 0.0f); pv++;
+		RCache.Vertex.Unlock(4, g_combine->vb_stride);
+
 		// Draw COLOR
 		RCache.set_Element(s_ssfx_bloom_upsample->E[upsample]);
 		RCache.set_c("blur_setup", w / SampleScale, h / SampleScale, 0, ps_ssfx_bloom_2.x);
 		RCache.set_Geometry(g_combine);
-		RCache.Render(D3DPT_TRIANGLELIST, quad.Upload(), 0, 4, 0, 2);
+		RCache.Render(D3DPT_TRIANGLELIST, Offset, 0, 4, 0, 2);
 	}
 
 	// The Upsample ends with `Half Res`
@@ -491,13 +530,21 @@ void CRenderTarget::phase_ssfx_bloom()
 	RCache.set_CullMode(CULL_NONE);
 	RCache.set_Stencil(FALSE);
 
+	// Fill vertex buffer
+	pv = (FVF::TL*)RCache.Vertex.Lock(4, g_combine->vb_stride, Offset);
+	pv->set(0, h, EPS_S, 1.0f, C, 0.0f, 1.0f); pv++;
+	pv->set(0, 0, EPS_S, 1.0f, C, 0.0f, 0.0f); pv++;
+	pv->set(w, h, EPS_S, 1.0f, C, 1.0f, 1.0f); pv++;
+	pv->set(w, 0, EPS_S, 1.0f, C, 1.0f, 0.0f); pv++;
+	RCache.Vertex.Unlock(4, g_combine->vb_stride);
+
 	// Draw COLOR
 	RCache.set_Element(s_ssfx_bloom->E[1]);
 	RCache.set_c("mask_control", ps_r2_mask_control.x, ps_r2_mask_control.y, ps_r2_mask_control.z, ps_r2_mask_control.w);
 	RCache.set_Geometry(g_combine);
-	RCache.Render(D3DPT_TRIANGLELIST, quad.Upload(), 0, 4, 0, 2);
+	RCache.Render(D3DPT_TRIANGLELIST, Offset, 0, 4, 0, 2);
 
 
 	// Restore Viewport
-	set_viewport_size(HW.pContext, RayLinkFsr::SceneWidth(), RayLinkFsr::SceneHeight());
+	set_viewport_size(HW.pContext, Device.dwRenderWidth, Device.dwRenderHeight);
 }

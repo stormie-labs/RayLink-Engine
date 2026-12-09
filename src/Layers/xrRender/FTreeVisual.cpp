@@ -9,11 +9,6 @@
 #include "../../build_config_defines.h"
 
 #include "ftreevisual.h"
-#ifdef RAYLINK_DX12
-#include "../xrRenderDX10/GrassConstants.h"
-#include "../xrRenderDX12/TreeShadowBatch.h"
-#include "../xrRenderDX12/Device.h"
-#endif
 
 shared_str m_xform;
 shared_str m_xform_v;
@@ -30,6 +25,8 @@ shared_str c_prev_wind;
 shared_str c_c_PrevBendersPos;
 shared_str c_c_BendersPos;
 shared_str c_c_BendersSetup;
+shared_str c_nextray_benders;
+int ps_r4_tree_bender_cull = 1; // benders out of a tree's reach moved behind the ones in reach (identical result)
 
 FTreeVisual::FTreeVisual(void)
 {
@@ -109,6 +106,7 @@ void FTreeVisual::Load(const char* N, IReader* data, u32 dwFlags)
 
 	c_c_PrevBendersPos = "benders_prevpos";
 	c_c_BendersPos = "benders_pos";
+	c_nextray_benders = "nextray_benders";
 	c_c_BendersSetup = "benders_setup";
 }
 
@@ -156,10 +154,11 @@ struct FTreeVisual_setup
 void FTreeVisual::Render(float LOD)
 {
 	PROF_EVENT("FTreeVisual::Render");
-	static FTreeVisual_setup tvs, prev_tvs;
-	if (tvs.dwFrame != Device.dwFrame)
+	const bool svp = Device.m_SecondViewport.IsSVPFrame(); // pip this viewport's prev-wind slot
+	static FTreeVisual_setup tvs, prev_tvs[2];
+	if (tvs.dwFrame != Device.dwViewport)
 	{
-		prev_tvs = tvs; // Save previous frame calculations
+		prev_tvs[svp] = tvs; // Save previous frame calculations
 		tvs.calculate();
 	}
 	// setup constants
@@ -174,15 +173,8 @@ void FTreeVisual::Render(float LOD)
 	RCache.tree.set_wave(tvs.wave); // wave
 	RCache.tree.set_wind(tvs.wind); // wind
 
-#ifdef RAYLINK_DX12
-	auto& bindings = RCache.tree.bindings;
-	bindings.resolve(RCache, c_prev_wave, c_prev_wind, c_c_BendersSetup, c_c_BendersPos, c_c_PrevBendersPos);
-	RCache.set_c(bindings.prevWave, prev_tvs.wave);
-	RCache.set_c(bindings.prevWind, prev_tvs.wind);
-#else
-	RCache.set_c(c_prev_wave, prev_tvs.wave);
-	RCache.set_c(c_prev_wind, prev_tvs.wind);
-#endif
+	RCache.set_c(c_prev_wave, prev_tvs[svp].wave);
+	RCache.set_c(c_prev_wind, prev_tvs[svp].wind);
 
 #if RENDER!=R_R1
 	s *= 1.3333f;
@@ -201,11 +193,7 @@ void FTreeVisual::Render(float LOD)
 	if (ps_ssfx_grass_interactive.y > 0)
 	{
 		// Inter grass Settings
-#ifdef RAYLINK_DX12
-		RCache.set_c(bindings.setup, ps_ssfx_int_grass_params_1);
-#else
 		RCache.set_c(c_c_BendersSetup, ps_ssfx_int_grass_params_1);
-#endif
 
 		// Grass benders data ( Player + Characters )
 		IGame_Persistent::grass_data& GData = g_pGamePersistent->grass_shader_data;
@@ -218,9 +206,6 @@ void FTreeVisual::Render(float LOD)
 			player_pos.set(Device.vCameraPosition.x, Device.vCameraPosition.y, Device.vCameraPosition.z, -1);
 		}
 
-#ifdef RAYLINK_DX12
-		dx12::SetGrassBenders(bindings.current, bindings.previous, BendersQty, player_pos, GData);
-#else
 		Fvector4* c_grass;
 		{
 			void* GrassData;
@@ -230,15 +215,57 @@ void FTreeVisual::Render(float LOD)
 		}
 		VERIFY(c_grass);
 
+		// Benders that can't reach this tree (farther in XZ than their radius from its bounding sphere, plus a margin
+		// for the displacement of the benders before them) contribute exactly 0 in the leaf shaders' loops. The ones
+		// that can come first, in their order, the rest are far benders of strength 0: the same result in any leaf
+		// shader, and the neXt-Ray patch mod's leaf shaders stop after nextray_benders.x (.y for the previous frame)
+		// Level trees keep their bounding sphere in world space (as the static graph uses it); a sphere far from the
+		// tree's origin is taken as model space and placed with the tree's matrix, which the leaf shaders use
+		const float tree_scale = _max(_max(xform.i.magnitude(), xform.j.magnitude()), xform.k.magnitude());
+		Fvector tree_c = vis.sphere.P;
+		float tree_r = vis.sphere.R;
+		if (tree_c.distance_to(xform.c) > vis.sphere.R * _max(tree_scale, 1.f) * 2.f + 5.f)
+		{
+			xform.transform_tiny(tree_c, vis.sphere.P);
+			tree_r = vis.sphere.R * tree_scale;
+		}
+		tree_r += 3.f;
+		const bool cull = ps_r4_tree_bender_cull != 0;
+		auto reaches = [&](const Fvector4& p)
+		{
+			const float r = p.w > 0.f ? p.w : ps_ssfx_int_grass_params_1.x;
+			const float dx = p.x - tree_c.x, dz = p.z - tree_c.z;
+			const float reach = r + 0.001f + tree_r;
+			return dx * dx + dz * dz <= reach * reach;
+		};
+		static const Fvector4 far_pos = { 1.e5f, -1.e5f, 1.e5f, 0.001f };
+		static const Fvector4 far_dir = { 0.f, -99.f, 0.f, 0.f };
+		int count_cur = BendersQty, count_prev = BendersQty;
+
 		if (c_grass)
 		{
-			c_grass[0].set(player_pos);
-			c_grass[16].set(0.0f, -99.0f, 0.0f, 1.0f);
-
+			Fvector4 pos[16], dir[16];
+			pos[0].set(player_pos);
+			dir[0].set(0.0f, -99.0f, 0.0f, 1.0f);
 			for (int Bend = 1; Bend < BendersQty; Bend++)
 			{
-				c_grass[Bend].set(GData.pos[Bend].x, GData.pos[Bend].y, GData.pos[Bend].z, GData.radius_curr[Bend]);
-				c_grass[Bend + 16].set(GData.dir[Bend].x, GData.dir[Bend].y, GData.dir[Bend].z, GData.str[Bend]);
+				pos[Bend].set(GData.pos[Bend].x, GData.pos[Bend].y, GData.pos[Bend].z, GData.radius_curr[Bend]);
+				dir[Bend].set(GData.dir[Bend].x, GData.dir[Bend].y, GData.dir[Bend].z, GData.str[Bend]);
+			}
+			int k = 0;
+			for (int Bend = 0; Bend < BendersQty; Bend++)
+			{
+				if (cull && !reaches(pos[Bend]))
+					continue;
+				c_grass[k].set(pos[Bend]);
+				c_grass[k + 16].set(dir[Bend]);
+				k++;
+			}
+			count_cur = k;
+			for (; k < BendersQty; k++)
+			{
+				c_grass[k].set(far_pos);
+				c_grass[k + 16].set(far_dir);
 			}
 		}
 
@@ -253,13 +280,23 @@ void FTreeVisual::Render(float LOD)
 
 		if (c_prevgrass)
 		{
+			int k = 0;
 			for (int Bend = 0; Bend < BendersQty; Bend++)
 			{
-				c_prevgrass[Bend].set(GData.prev_pos[Bend]);
-				c_prevgrass[Bend + 16].set(GData.prev_dir[Bend]);
+				if (cull && !reaches(GData.prev_pos[Bend]))
+					continue;
+				c_prevgrass[k].set(GData.prev_pos[Bend]);
+				c_prevgrass[k + 16].set(GData.prev_dir[Bend]);
+				k++;
+			}
+			count_prev = k;
+			for (; k < BendersQty; k++)
+			{
+				c_prevgrass[k].set(far_pos);
+				c_prevgrass[k + 16].set(far_dir);
 			}
 		}
-#endif
+		RCache.set_c(c_nextray_benders, float(count_cur), float(count_prev), 1.f, 0.f); // z = 1: the counts are valid
 	}
 #endif
 }
@@ -313,55 +350,148 @@ void FTreeVisual_ST::Load(const char* N, IReader* data, u32 dwFlags)
 	inherited::Load(N, data, dwFlags);
 }
 
+#ifdef USE_DX11
+// stat_tree_batches <seconds>: how many tree draws could be merged into instanced draws. Per pass kind (main view,
+// shadow maps): draws, tree parts (visual objects) drawn, distinct geometry (model and detail level) and runs of
+// draws in a row with the same geometry.
+namespace tree_batch_stats
+{
+	struct kind_stats
+	{
+		u64 draws = 0, distinct = 0, runs = 0, objects = 0;
+		xr_unordered_set<u64> seen;
+		xr_unordered_set<u64> seen_objects;
+		u64 last = 0;
+		u32 last_frame = 0;
+	};
+	static kind_stats s_kinds[2];
+	static bool s_active = false;
+	static u32 s_frame_start = 0, s_frames = 0, s_end_time = 0, s_prev_frame = 0;
+
+	void start(float seconds)
+	{
+		for (kind_stats& k : s_kinds)
+			k = kind_stats();
+		s_active = true;
+		s_frame_start = Device.dwFrame;
+		s_prev_frame = Device.dwFrame;
+		s_end_time = Device.dwTimeGlobal + iFloor(seconds * 1000.f);
+		Msg("* [Tree batches] measuring for %.0f s...", seconds);
+	}
+
+	void finish()
+	{
+		s_active = false;
+		const u32 frames = _max(1u, Device.dwFrame - s_frame_start);
+		static const char* names[] = { "main view", "shadow maps" };
+		Msg("* [Tree batches] per frame over %u frames:", frames);
+		for (int i = 0; i < 2; i++)
+		{
+			kind_stats& k = s_kinds[i];
+			k.distinct += k.seen.size();
+			k.objects += k.seen_objects.size();
+			Msg("*   %-12s draws %7.1f, tree parts drawn %7.1f, distinct geometry %6.1f, runs of the same geometry %7.1f",
+				names[i], double(k.draws) / frames, double(k.objects) / frames, double(k.distinct) / frames, double(k.runs) / frames);
+		}
+		xrLogger::FlushLog();
+	}
+
+	void record(const void* object, const void* geom, u32 vbase, u32 ibase, u32 prims)
+	{
+		if (!s_active)
+			return;
+		if (Device.dwFrame != s_prev_frame)
+		{
+			// New frame: distinct counts are per frame
+			for (kind_stats& k : s_kinds)
+			{
+				k.distinct += k.seen.size();
+				k.seen.clear();
+				k.objects += k.seen_objects.size();
+				k.seen_objects.clear();
+			}
+			s_prev_frame = Device.dwFrame;
+			if (Device.dwTimeGlobal >= s_end_time)
+			{
+				finish();
+				return;
+			}
+		}
+		kind_stats& k = s_kinds[RImplementation.phase == CRender::PHASE_SMAP ? 1 : 0];
+		const u64 key = (u64(size_t(geom)) * 0x9E3779B97F4A7C15ull) ^ (u64(vbase) << 40) ^ (u64(ibase) << 20) ^ u64(prims);
+		k.draws++;
+		k.seen.insert(key);
+		k.seen_objects.insert(u64(size_t(object)));
+		if (key != k.last || k.last_frame != Device.dwFrame)
+			k.runs++;
+		k.last = key;
+		k.last_frame = Device.dwFrame;
+	}
+}
+#endif
+
 void FTreeVisual_ST::Render(float LOD)
 {
 	inherited::Render(LOD);
+#ifdef USE_DX11
+	tree_batch_stats::record(this, &*rm_geom, vBase, iBase, dwPrimitives);
+#endif
 	RCache.set_Geometry(rm_geom);
 	RCache.Render(D3DPT_TRIANGLELIST, vBase, 0, vCount, iBase, dwPrimitives);
 	RCache.stat.r.s_flora.add(vCount);
 }
 
-#ifdef RAYLINK_DX12
-#include "../xrRenderDX12/CanopyDraw.inl"
-
-R_constant* FTreeVisual_ST::ShadowRows()
+#ifdef USE_DX11
+static void write_rows(Fvector4* rows, const Fmatrix& m)
 {
-    const auto& tree = RCache.tree;
-    if (RCache.LOD.c_LOD || tree.c_m_xform_v || tree.c_c_scale || tree.c_c_bias || tree.c_c_sun)
-        return nullptr;
-    auto vertexOnly = [](const R_constant* c) {
-        return c && (c->destination & ~RC_dest_vertex_cb_index_mask) == RC_dest_vertex;
-    };
-    if (!vertexOnly(tree.c_m_xform) || tree.c_m_xform->vs.cls != RC_3x4)
-        return nullptr;
-    static shared_str name("rl_tree_rows");
-    auto* rows = RCache.get_c(name);
-    return vertexOnly(rows) && dx12::GrassArray(rows).Count() == 3 * (dx12::TreeShadowLimit - 1) ? rows : nullptr;
+	// As R_constant sets a 3x4 matrix
+	rows[0].set(m._11, m._21, m._31, m._41);
+	rows[1].set(m._12, m._22, m._32, m._42);
+	rows[2].set(m._13, m._23, m._33, m._43);
 }
 
-void FTreeVisual_ST::RenderSunBatch(FTreeVisual_ST* const* trees, u32 count, R_constant* rows)
+void FTreeVisual::write_instance(Fvector4* rows) const
 {
-    VERIFY(count && count <= dx12::TreeShadowLimit);
-    auto* first = trees[0];
-    auto* extra = count > 1 ? dx12::GrassArray(rows).Map(3 * (count - 1)) : nullptr;
-    if (!extra)
-    {
-        for (u32 i = 0; i < count; ++i)
-        {
-            trees[i]->Render(0.f);
-            dx12::RecordTreeShadowDraw(1);
-        }
-        return;
-    }
-    for (u32 i = 1; i < count; ++i)
-        dx12::TreeRows(extra + 3 * (i - 1), trees[i]->xform);
+	// The values Render sets for a tree
+	Fmatrix xform_v;
+	xform_v.mul_43(RCache.get_xform_view(), xform);
+	write_rows(rows, xform);
+	write_rows(rows + 3, xform_v);
+	const float s = ps_r__Tree_SBC * 1.3333f;
+	rows[6].set(s * c_scale.rgb.x, s * c_scale.rgb.y, s * c_scale.rgb.z, s * c_scale.hemi);
+	rows[7].set(s * c_bias.rgb.x, s * c_bias.rgb.y, s * c_bias.rgb.z, s * c_bias.hemi);
+	rows[8].set(s * c_scale.sun, s * c_bias.sun, 0, 0);
+}
 
-    // Instance zero keeps the ordinary transform and all shared wind inputs.
-    first->FTreeVisual::Render(0.f);
-    RCache.set_Geometry(first->rm_geom);
-    RCache.Render(D3DPT_TRIANGLELIST, first->vBase, 0, first->vCount, first->iBase, first->dwPrimitives, count);
-    RCache.stat.r.s_flora.add(first->vCount * count);
-    dx12::RecordTreeShadowDraw(count);
+static u64 tree_instance_key(const void* geom, u32 vbase, u32 ibase, u32 prims)
+{
+	return ((u64(size_t(geom)) * 0x9E3779B97F4A7C15ull) ^ (u64(vbase) << 40) ^ (u64(ibase) << 20) ^ u64(prims)) | 1;
+}
+
+static int tree_pm_lod_id(FSlideWindowItem* pSWI, float LOD, u32 last_lod)
+{
+	return LOD >= 0.f ? iFloor((1.f - LOD) * float(pSWI->count - 1) + 0.5f) : int(last_lod);
+}
+
+bool FTreeVisual::same_instance_geometry(const FTreeVisual& other) const
+{
+	return Type == other.Type && rm_geom._get() == other.rm_geom._get() && vBase == other.vBase &&
+		iBase == other.iBase && vCount == other.vCount && dwPrimitives == other.dwPrimitives;
+}
+
+u64 FTreeVisual_ST::instance_key(float LOD)
+{
+	if (!m_inst_key)
+		m_inst_key = tree_instance_key(&*rm_geom, vBase, iBase, dwPrimitives);
+	return m_inst_key;
+}
+
+void FTreeVisual_ST::render_instances(float LOD, u32 count)
+{
+	FTreeVisual::Render(LOD);
+	RCache.set_Geometry(rm_geom);
+	RCache.RenderInstanced(D3DPT_TRIANGLELIST, count, vBase, 0, vCount, iBase, dwPrimitives);
+	RCache.stat.r.s_flora.add(vCount * count);
 }
 #endif
 
@@ -409,10 +539,44 @@ void FTreeVisual_PM::Render(float LOD)
 	}
 	VERIFY(lod_id>=0 && lod_id<int(pSWI->count));
 	FSlideWindow& SW = pSWI->sw[lod_id];
+#ifdef USE_DX11
+	tree_batch_stats::record(this, &*rm_geom, vBase, iBase + SW.offset, SW.num_tris);
+#endif
 	RCache.set_Geometry(rm_geom);
 	RCache.Render(D3DPT_TRIANGLELIST, vBase, 0, SW.num_verts, iBase + SW.offset, SW.num_tris);
 	RCache.stat.r.s_flora.add(SW.num_verts);
 }
+
+#ifdef USE_DX11
+u64 FTreeVisual_PM::instance_key(float LOD)
+{
+	// The geometry's key, the LOD in the top bits (the LOD picks the slide window as render_instances does)
+	if (!m_inst_key)
+	{
+		m_inst_key = tree_instance_key(&*rm_geom, vBase, iBase, 0) & 0x0000FFFFFFFFFFFFull;
+		m_inst_lods = pSWI->count;
+	}
+	const int lod_id = LOD >= 0.f ? iFloor((1.f - LOD) * float(m_inst_lods - 1) + 0.5f) : int(last_lod);
+	return m_inst_key | (u64(lod_id + 1) << 48);
+}
+
+bool FTreeVisual_PM::same_instance_geometry(const FTreeVisual& other) const
+{
+	// A shared mesh can refer to a different table of progressive-mesh draw ranges.
+	return FTreeVisual::same_instance_geometry(other) && pSWI == static_cast<const FTreeVisual_PM&>(other).pSWI;
+}
+
+void FTreeVisual_PM::render_instances(float LOD, u32 count)
+{
+	FTreeVisual::Render(LOD);
+	const int lod_id = tree_pm_lod_id(pSWI, LOD, last_lod);
+	last_lod = lod_id;
+	FSlideWindow& SW = pSWI->sw[lod_id];
+	RCache.set_Geometry(rm_geom);
+	RCache.RenderInstanced(D3DPT_TRIANGLELIST, count, vBase, 0, SW.num_verts, iBase + SW.offset, SW.num_tris);
+	RCache.stat.r.s_flora.add(SW.num_verts * count);
+}
+#endif
 
 void FTreeVisual_PM::Copy(dxRender_Visual* pSrc)
 {

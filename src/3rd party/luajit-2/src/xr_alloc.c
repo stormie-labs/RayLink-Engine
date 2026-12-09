@@ -21,7 +21,7 @@ extern PNTAVM ntavm;
 // Поэтому сделаю два пула по эти размеры
 #define CHUNK_SIZE (64 * 1024)
 #ifndef CHUNK_COUNT // a test build of the bookkeeping takes a small arena
-#define CHUNK_COUNT 8192
+#define CHUNK_COUNT 16384
 #endif
 
 #define CHUNKS_FROM_SIZE(x) ((x + CHUNK_SIZE - 1) / CHUNK_SIZE)
@@ -99,10 +99,8 @@ void XR_INIT()
 		return;
 	g_heap = NULL;
 	size_t size = CHUNK_SIZE * CHUNK_COUNT;
-	// RayLink 2026-11-13: the range is reserved here and a chunk is committed when LuaJIT takes it (XR_MMAP). It was committed
-	// whole: 512 MB of commit in every process of the game, the client, the world server and each map server, while its Lua
-	// uses 55 to 90 MB (the console's coop_memory_map shows the block). What LuaJIT needs is the low addresses, and the
-	// reservation keeps them. A chunk LuaJIT gives back stays committed and is handed out again as it is, as before.
+	// RayLink 2026-11-13: reserve a 1 GiB low-address range and commit chunks on demand when LuaJIT takes them (XR_MMAP).
+	// LuaJIT needs low addresses; the reservation keeps them available without committing the full range at startup.
 	long st = ntavm(INVALID_HANDLE_VALUE, &g_heap, NTAVM_ZEROBITS, &size,
 	                MEM_RESERVE, PAGE_READWRITE);
 

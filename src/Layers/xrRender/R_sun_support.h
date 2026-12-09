@@ -51,12 +51,13 @@ public:
 		}
 	}
 
-	bool align_caster_model(Fvector3& translation)
+	void compute_caster_model_fixed(xr_vector<Fplane>& dest, Fvector3& translation, float map_size,
+	                                bool clip_by_view_near)
 	{
 		translation.set(0.f, 0.f, 0.f);
 
 		if (fis_zero(1 - abs(view_ray.D.dotproduct(light_ray.D)), EPS_S))
-			return false;
+			return;
 
 		// compute planes for each polygon.
 		compute_planes();
@@ -106,6 +107,13 @@ public:
 
 		translation.add(align_vector);
 
+		// Move light ray by the alignment shift.
+		light_ray.P.add(align_vector);
+
+		// Here we can skip this stage us in the next pass we need only normals of planes.
+		// in the next translate_light_model call will contain this shift as well.
+		// translate_light_model	( align_vector );
+
 		// Reset to reuse.
 		align_vector.set(0.f, 0.f, 0.f);
 
@@ -139,14 +147,7 @@ public:
 		}
 
 		translation.add(align_vector);
-		return true;
-	}
-
-	// Use the final map placement for both caster planes and the next cascade's rays.
-	void compute_caster_model_fixed(xr_vector<Fplane>& dest, const Fvector3& translation, float map_size,
-	                                bool clip_by_view_near)
-	{
-		light_ray.P.add(translation);
+		light_ray.P.add(align_vector);
 		translate_light_model(translation);
 
 

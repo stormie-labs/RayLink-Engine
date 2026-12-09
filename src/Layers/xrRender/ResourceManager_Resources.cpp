@@ -77,6 +77,7 @@ void CResourceManager::_DeleteState(const SState* state)
 //--------------------------------------------------------------------------------------------------------------
 SPass* CResourceManager::_CreatePass(const SPass& proto)
 {
+	PROF_EVENT("_CreatePass");
 	xrCriticalSectionGuard guard(creationGuard);
 	for (u32 it = 0; it < v_passes.size(); it++)
 		if (v_passes[it]->equal(proto))
@@ -455,10 +456,10 @@ void CResourceManager::DeleteGeom(const SGeometry* Geom)
 
 //--------------------------------------------------------------------------------------------------------------
 xr_task_group textures_load_tasks;
-CTexture* CResourceManager::_CreateTexture(LPCSTR _Name)
+ref_texture CResourceManager::_CreateTexture(LPCSTR _Name, bool prefetch)
 {
 	// DBG_VerifyTextures	();
-	if (0 == xr_strcmp(_Name, "null")) return 0;
+	if (0 == xr_strcmp(_Name, "null")) return {};
 	R_ASSERT(_Name && _Name[0]);
 	xrCriticalSectionGuard guard(creationGuard);
 	string_path Name;
@@ -472,41 +473,43 @@ CTexture* CResourceManager::_CreateTexture(LPCSTR _Name)
 	// ***** first pass - search already loaded texture
 	LPSTR N = LPSTR(Name);
 	map_TextureIt I = m_textures.find(N);
-	if (I != m_textures.end()) return I->second;
-	else
+	if (I != m_textures.end())
 	{
-		CTexture* T = xr_new<CTexture>();
-		T->dwFlags |= xr_resource_flagged::RF_REGISTERED;
-		m_textures.insert(mk_pair(T->set_name(Name), T));
-		T->Preload();
-		if (Device.b_is_Ready)
+		if (ref_texture texture = reference_texture_locked(I->second))
 		{
-			static DWORD this_thread_id = 0;
-			this_thread_id = GetCurrentThreadId();
-			textures_load_tasks.run([=]()
-			{
-				if (this_thread_id != GetCurrentThreadId()) { PROF_THREAD("X-Ray PPL Thread") }
-				T->Load();
-			});
+			if (!prefetch)
+				m_prefetched.erase(texture._get());
+			return texture;
 		}
-		return T;
+		m_textures.erase(I); // Its last owner released it and destruction has started.
 	}
+
+	ref_texture texture(xr_new<CTexture>());
+	CTexture* T = texture._get();
+	if (prefetch)
+		m_prefetched.emplace(T, texture);
+	T->dwFlags |= xr_resource_flagged::RF_REGISTERED;
+	m_textures.insert(mk_pair(T->set_name(Name), T));
+	T->Preload();
+	if (Device.b_is_Ready)
+	{
+		const DWORD caller_thread = GetCurrentThreadId();
+		textures_load_tasks.run([texture, caller_thread]()
+		{
+			if (caller_thread != GetCurrentThreadId()) { PROF_THREAD("X-Ray PPL Thread") }
+			texture->Load();
+		});
+	}
+	return texture;
 }
 
 void CResourceManager::_DeleteTexture(const CTexture* T)
 {
-	// DBG_VerifyTextures	();
-
 	if (0 == (T->dwFlags & xr_resource_flagged::RF_REGISTERED)) return;
 	xrCriticalSectionGuard guard(creationGuard);
-	LPSTR N = LPSTR(*T->cName);
-	map_Texture::iterator I = m_textures.find(N);
-	if (I != m_textures.end())
-	{
+	auto I = m_textures.find(*T->cName);
+	if (I != m_textures.end() && I->second == T)
 		m_textures.erase(I);
-		return;
-	}
-	Msg("! ERROR: Failed to find texture surface '%s'", *T->cName);
 }
 
 #ifdef DEBUG

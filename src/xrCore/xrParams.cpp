@@ -18,7 +18,7 @@ void xrParams::LoadParams()
 		// Special handle for some commands
 		if (Command == "60hz") Command = "_" + Command;
 		else if (Command == "-dxgi-old") Command = "dxgi_old";
-		else if (Command == "dxgi-dbg" || Command == "-dxgi-dbg") Command = "dxgi_dbg";
+		else if (Command == "-dxgi-dbg") Command = "dxgi_dbg";
 
 		auto EnumData = magic_enum::enum_cast<ECoreParams>(Command);
 		if (EnumData.has_value())

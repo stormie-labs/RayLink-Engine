@@ -11,6 +11,9 @@ enum dx10_marker_color : u32
     dx10_marker_combine = 0xff5fc27e,
     dx10_marker_post = 0xffb06fd6,
 };
+// GPU debug-event markers over ID3DUserDefinedAnnotation (HW.pAnnotation), no-op when no debugger attached
+//   PIX_EVENT(Name)      always-on phase marker, Name is a bare identifier
+//   PIX_EVENT_F(fmt,...) per-batch marker with a printf label, uniqued by __LINE__, gated on r__gpu_markers
 
 #define PIX_EVENT(Name) dxPixEventWrapper pixEvent##Name(L#Name)
 #define PIX_EVENT_C(Name, Color) dxPixEventWrapper pixEvent##Name(L#Name, Color)
@@ -21,8 +24,25 @@ class dxPixEventWrapper
 {
     ID3DUserDefinedAnnotation* annotation;
     bool perf_event;
+    bool gpu_event;
 
 public:
     dxPixEventWrapper(LPCWSTR wszName, u32 color = 0);
     ~dxPixEventWrapper();
 };
+
+// uniqued by __LINE__ so several can share one block
+#define PIX_EVENT_F_CAT_(a, b) a##b
+#define PIX_EVENT_F_CAT(a, b) PIX_EVENT_F_CAT_(a, b)
+#define PIX_EVENT_F(...) dxPixEventScope PIX_EVENT_F_CAT(pixScope_, __LINE__)(__VA_ARGS__)
+
+class dxPixEventScope
+{
+    bool active;
+
+public:
+    explicit dxPixEventScope(const char* fmt, ...);
+    ~dxPixEventScope();
+};
+
+#include "dx10DebugName.h"

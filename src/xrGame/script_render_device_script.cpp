@@ -71,7 +71,6 @@ void CScriptRenderDevice::script_register(lua_State* L)
 		.def("time_continual", &time_continual)
 		.def_readonly("precache_frame", &CRenderDevice::dwPrecacheFrame)
 		.def_readonly("frame", &CRenderDevice::dwFrame)
-		.property("rendered_frame", &CRenderDevice::RenderedFrame)
 		.def("is_paused", &is_device_paused)
 		.def("pause", &set_device_paused)
 		.def("pause_ex", &set_device_paused_ex),

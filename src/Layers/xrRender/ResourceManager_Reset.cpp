@@ -106,17 +106,18 @@ void mdump(C c)
 		Msg("*        : %3d: %s", I->second->dwReference.load(std::memory_order_relaxed), I->second->cName.c_str());
 }
 
+extern xr_task_group textures_load_tasks;
+
 CResourceManager::~CResourceManager()
 {
+	textures_load_tasks.wait();
+	m_prefetched.clear();
 	DestroyNecessaryTextures();
 	Dump(false);
 }
 
 void CResourceManager::Dump(bool bBrief)
 {
-#ifdef RAYLINK_DX12
-    xrCriticalSectionGuard guard(creationGuard);
-#endif
 	Msg("* RM_Dump: textures  : %d", m_textures.size());
 	if (!bBrief) mdump(m_textures);
 	Msg("* RM_Dump: rtargets  : %d", m_rtargets.size());

@@ -1,5 +1,4 @@
 #include "stdafx.h"
-#include "../RayLinkFsr/Scene.h"
 
 void CRenderTarget::accum_reflected(light* L)
 {
@@ -16,7 +15,6 @@ void CRenderTarget::accum_reflected(light* L)
 	RCache.set_xform_view(Device.mView);
 	RCache.set_xform_project(Device.mProject);
 	bIntersect = enable_scissor(L);
-	enable_dbt_bounds(L);
 
 	// *****************************	Minimize overdraw	*************************************
 	// Select shader (front or back-faces), *** back, if intersect near plane
@@ -27,8 +25,8 @@ void CRenderTarget::accum_reflected(light* L)
 	// 2D texgen (texture adjustment matrix)
 	Fmatrix m_Texgen;
 	{
-		float _w = float(RayLinkFsr::SceneWidth());
-		float _h = float(RayLinkFsr::SceneHeight());
+		float _w = float(Device.dwRenderWidth);
+		float _h = float(Device.dwRenderHeight);
 		float o_w = (.5f / _w);
 		float o_h = (.5f / _h);
 		Fmatrix m_TexelAdjust =
@@ -138,7 +136,4 @@ void CRenderTarget::accum_reflected(light* L)
 			RCache.set_Stencil(TRUE, D3DCMP_LESSEQUAL, 0x01, 0xff, 0x00);
 		}
 	}
-
-	// 
-	u_DBT_disable();
 }

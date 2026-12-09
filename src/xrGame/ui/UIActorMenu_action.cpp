@@ -269,6 +269,12 @@ bool CUIActorMenu::OnItemDbClick(CUICellItem* itm)
 				break;
 			}
 			PIItem iitem_to_place = (PIItem)itm->m_pData;
+			if (iitem_to_place->BaseSlot() == DETECTOR_SLOT &&
+				READ_IF_EXISTS(pSettings, r_s32, iitem_to_place->object().cNameSect().c_str(), "coop_voice_radio", 0) == 2)
+			{
+				ToSlot(itm, true, DETECTOR_SLOT);
+				break;
+			}
 			if (!m_pActorInvOwner->inventory().SlotIsPersistent(iitem_to_place->BaseSlot()) && m_pActorInvOwner
 			                                                                                   ->inventory().
 			                                                                                   ItemFromSlot(

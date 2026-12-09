@@ -8,7 +8,6 @@
 #include "xrCoop/coop_mode.h"
 #include "xrCoop/coop_spawn_commit_rules.h"
 #include "Level.h"
-#include "GameObject.h"
 #include "alife_simulator.h"
 #include "xrServer.h"
 #include "xrServer_Objects_ALife_Monsters.h"
@@ -30,16 +29,12 @@ struct Pending
 	bool stamped = false;
 	bool awaiting_connection = false;
 	Why why = Why::None; // the cause of a failed attempt, for its line
-	u32 retries = 0;     // completed failures retried for this body
-	u16 spawn_id = kNoId;
-	bool mirror = false;
+	u32 retries = 0;     // a squad member: the times its body was spawned again in this squad's commit
 };
 
 // One entry per valid local ALife ID. Prefetch workers only copy the packet bytes;
 // the engine orders ALife and level hooks against the existing entities frame.
 xr_map<u16, Pending> g_pending;
-// One exhausted entry per local ID; snapshots cannot reopen it. Explicit authority confirmations, offline, release and reset can.
-xr_map<u16, std::pair<const CSE_ALifeDynamicObject*, u16>> g_mirror_spent;
 u64 g_token = 0; // Do not reuse tokens when a level or session is replaced.
 constexpr u64 kMaxWaitMs = 30000; // Fails closed if the engine did not deliver a local packet.
 
@@ -52,7 +47,7 @@ Pending* pending(u16 id)
 Pending* pending(const CSE_ALifeDynamicObject* e)
 {
 	Pending* p = pending(e->ID);
-	return p && p->entity == e && p->spawn_id == e->m_tSpawnID ? p : nullptr;
+	return p && p->entity == e ? p : nullptr;
 }
 
 CSE_ALifeOnlineOfflineGroup* squad_of(const CSE_ALifeDynamicObject* e)
@@ -65,32 +60,15 @@ CSE_ALifeOnlineOfflineGroup* squad_of(const CSE_ALifeDynamicObject* e)
 	return smart_cast<CSE_ALifeOnlineOfflineGroup*>(world::alife_entity(member->m_group_id));
 }
 
-bool mirror_body(const CSE_ALifeDynamicObject* e)
-{
-	return is_mirror() && e->ID_Parent == kNoId && !world::is_player_character(e) &&
-	    !smart_cast<const CSE_ALifeGroupAbstract*>(e) &&
-	    (smart_cast<const CSE_ALifeCreatureAbstract*>(e) || smart_cast<const CSE_ALifeTrader*>(e));
-}
-
-bool mirror_desired(const CSE_ALifeDynamicObject* e)
-{
-	const auto* creature = smart_cast<const CSE_ALifeCreatureAbstract*>(e);
-	return mirror_body(e) && entities::client_wants_online(e->ID) && (!creature || creature->g_Alive());
-}
-
 u64 begin(const CSE_ALifeDynamicObject* e, bool squad)
 {
-	const bool mirror = mirror_body(e);
-	if (!mgr().active() || !tracks(true, mode().decides_here(), entities::client_applying(), mirror) ||
+	if (!mgr().active() || !tracks(true, mode().decides_here(), entities::client_applying()) ||
 	    e->ID == 0 || e->ID == kNoId || mode().online_elsewhere(e->ID))
 	{
 		return 0;
 	}
 	const u64 token = ++g_token;
-	Pending next{e, {token}, mgr().now_ms(), squad};
-	next.spawn_id = e->m_tSpawnID;
-	next.mirror = mirror;
-	g_pending.insert_or_assign(e->ID, next);
+	g_pending.insert_or_assign(e->ID, Pending{e, {token}, mgr().now_ms(), squad});
 	return token;
 }
 
@@ -190,18 +168,6 @@ void log_failure(const CSE_ALifeDynamicObject& e, Why why)
 	    why_text(why));
 }
 
-bool respawn_body(CSE_ALifeDynamicObject& e, bool update_registries, u32 tries)
-{
-	alife_rw().remove_online(&e, update_registries);
-	alife_rw().add_online(&e, update_registries);
-	Pending* fresh = pending(&e);
-	if (fresh)
-	{
-		fresh->retries = tries;
-	}
-	return fresh != nullptr;
-}
-
 // One member's body again, with the stock pair the squad's own switch uses for it; the members that came keep theirs. False: no
 // attempt tracks the new body, so nothing would decide it.
 bool respawn_member(CSE_ALifeOnlineOfflineGroup& group, CSE_ALifeMonsterAbstract& member, u32 came)
@@ -211,7 +177,14 @@ bool respawn_member(CSE_ALifeOnlineOfflineGroup& group, CSE_ALifeMonsterAbstract
 	      "have theirs)",
 	    u32(member.ID), member.s_name.c_str(), u32(group.ID), group.s_name.c_str(), why_text(cause(&member)), tries, kMemberRetries,
 	    came);
-	return respawn_body(member, false, tries);
+	alife_rw().remove_online(&member, false);
+	alife_rw().add_online(&member, false);
+	Pending* fresh = pending(&member);
+	if (fresh)
+	{
+		fresh->retries = tries;
+	}
+	return fresh != nullptr;
 }
 
 void finish_squad(CSE_ALifeOnlineOfflineGroup& group)
@@ -337,17 +310,6 @@ bool defer_local_spawn(const CSE_Abstract* e)
 
 bool stamp_local_spawn(NET_Packet& packet, const CSE_Abstract* e, bool local, bool connecting)
 {
-	const auto* dynamic = smart_cast<const CSE_ALifeDynamicObject*>(e);
-	if (local && mgr().active() && dynamic && dynamic->m_bOnline && mirror_body(dynamic) && !pending(dynamic))
-	{
-		// A save may already mark it online: its connection packet still owns the one local body attempt.
-		const u64 token = begin(dynamic, false);
-		if (Pending* fresh = pending(dynamic); fresh && fresh->attempt.token == token)
-		{
-			fresh->ready = true;
-			fresh->awaiting_connection = connecting;
-		}
-	}
 	if (g_pending.empty())
 	{
 		return true;
@@ -392,7 +354,7 @@ Receipt::Receipt(NET_Packet& packet) : packet_(packet)
 		packet_.B.count -= kTrailerSize;
 		const Pending* p = pending(id_);
 		stale_ = !p || p->squad || !p->attempt.accepts(token_) || world::alife_entity(id_) != p->entity ||
-		    Level().Server->ID_to_entity(id_) != p->entity || p->spawn_id != p->entity->m_tSpawnID;
+		    Level().Server->ID_to_entity(id_) != p->entity;
 	}
 }
 
@@ -431,7 +393,7 @@ void Receipt::defer()
 
 bool online_for_publication(const CSE_ALifeDynamicObject* e, bool stock_online_here)
 {
-	if (is_mirror() || !stock_online_here || g_pending.empty())
+	if (!stock_online_here || g_pending.empty())
 	{
 		return stock_online_here;
 	}
@@ -464,53 +426,15 @@ void stock_offline(CSE_ALifeDynamicObject* e, bool publish)
 	}
 }
 
-bool mirror_body_missing(const CSE_ALifeDynamicObject* e)
-{
-	if (!e || !mgr().active() || e->ID == 0 || e->ID == kNoId || !mirror_body(e) ||
-	    (!e->m_bOnline && !entities::client_wants_online(e->ID)))
-	{
-		return false;
-	}
-	const auto* creature = smart_cast<const CSE_ALifeCreatureAbstract*>(e);
-	return (!creature || creature->g_Alive()) && !world::object_here(e->ID);
-}
-
-bool mirror_spawn_pending(const CSE_ALifeDynamicObject* e)
-{
-	const Pending* p = e ? pending(e) : nullptr;
-	return p && p->mirror;
-}
-
-void repair_mirror(CSE_ALifeDynamicObject* e, bool confirmed)
-{
-	if (!e || !mgr().active() || !e->m_bOnline || !mirror_desired(e) || pending(e) ||
-	    !g_pGameLevel || Level().Objects.net_Find(e->ID))
-	{
-		return;
-	}
-	const auto spent = g_mirror_spent.find(e->ID);
-	if (spent != g_mirror_spent.end() && spent->second.first == e && spent->second.second == e->m_tSpawnID && !confirmed)
-	{
-		return; // Snapshot traffic cannot turn a permanent refusal into an endless spawn loop.
-	}
-	entities::ClientApply remote;
-	respawn_body(*e, squad_of(e) == nullptr, 0);
-}
-
 void forget(u16 id)
 {
-	g_mirror_spent.erase(id);
 	if (!g_pending.empty())
 	{
 		g_pending.erase(id);
 	}
 }
 
-void reset()
-{
-	g_pending.clear();
-	g_mirror_spent.clear();
-}
+void reset() { g_pending.clear(); }
 
 void frame()
 {
@@ -526,7 +450,7 @@ void frame()
 		const u16 id = it->first;
 		Pending& p = it->second;
 		const auto* e = smart_cast<const CSE_ALifeDynamicObject*>(world::alife_entity(id));
-		if (!e || p.entity != e || p.spawn_id != e->m_tSpawnID || !e->m_bOnline || (p.mirror && !mirror_desired(e)))
+		if (!e || p.entity != e || !e->m_bOnline)
 		{
 			it = g_pending.erase(it);
 			continue;
@@ -549,38 +473,8 @@ void frame()
 			continue;
 		}
 		auto* e = smart_cast<CSE_ALifeDynamicObject*>(world::alife_entity(item.first));
-		if (!e || p->entity != e || p->spawn_id != e->m_tSpawnID || !e->m_bOnline)
+		if (!e || p->entity != e || !e->m_bOnline)
 		{
-			continue;
-		}
-		if (p->mirror)
-		{
-			const Result result = body_result(e);
-			const CGameObject* body = result == Result::Failed ? world::object_here(e->ID) : nullptr;
-			if (!mirror_desired(e) || result == Result::Succeeded || (body && body->cNameSect() == e->s_name))
-			{
-				forget(e->ID);
-			}
-			else if (result == Result::Failed)
-			{
-				const u32 tries = p->retries + 1;
-				const bool registries = squad_of(e) == nullptr;
-				const Why why = cause(e);
-				if (member_retries(true, p->retries))
-				{
-					::Msg("! [coop] spawn commit: mirror %u [%s] has no body (%s); retry %u of %u", u32(e->ID),
-					    e->s_name.c_str(), why_text(why), tries, kMemberRetries);
-					entities::ClientApply remote;
-					respawn_body(*e, registries, tries);
-				}
-				else
-				{
-					::Msg("! [coop] spawn commit: mirror %u [%s] has no body (%s); local retries exhausted", u32(e->ID),
-					    e->s_name.c_str(), why_text(why));
-					g_mirror_spent.insert_or_assign(e->ID, std::make_pair(e, e->m_tSpawnID));
-					g_pending.erase(e->ID);
-				}
-			}
 			continue;
 		}
 		auto* squad = p->squad ? smart_cast<CSE_ALifeOnlineOfflineGroup*>(e) : squad_of(e);

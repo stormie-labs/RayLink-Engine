@@ -1,9 +1,6 @@
 #ifndef	dx10SamplerStateCache_included
 #define	dx10SamplerStateCache_included
 #pragma once
-#ifdef RAYLINK_DX12
-#include "../../RayLinkFsr/GeometrySampler.h" // coop: DX12 geometry samplers
-#endif
 
 
 class dx10SamplerStateCache
@@ -36,6 +33,8 @@ public:
 
 	void SetMaxAnisotropy(u32 uiMaxAniso);
 	void SetMipLODBias(float uiMipLODBias);
+	// Both at once, rebuilding the sampler states only once
+	void SetMaxAnisotropyAndMipLODBias(u32 uiMaxAniso, float fMipLODBias);
 
 	//	Marks all device sample as unused
 	void ResetDeviceState();
@@ -49,9 +48,6 @@ private:
 	{
 		u32 m_crc;
 		IDeviceState* m_pState;
-#ifdef RAYLINK_DX12
-		RayLinkFsr::GeometrySampler geometry; // coop: variant follows its base sampler
-#endif
 	};
 
 private:

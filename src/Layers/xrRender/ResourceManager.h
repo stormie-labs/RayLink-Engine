@@ -9,10 +9,6 @@
 #include	"shader.h"
 #include	"tss_def.h"
 #include	"TextureDescrManager.h"
-#ifdef RAYLINK_DX12
-#include "../xrRenderDX12/Scene/TextureLoads.h"
-#include <map>
-#endif
 // refs
 struct lua_State;
 
@@ -91,14 +87,10 @@ private:
 	xr_vector<Shader*> v_shaders;
 
 	xr_vector<ref_texture> m_necessary;
+	xr_map<CTexture*, ref_texture> m_prefetched;
+	static ref_texture reference_texture_locked(CTexture* texture);
 	// misc
 	xrCriticalSection creationGuard;
-#ifdef RAYLINK_DX12
-    friend class resptr_base<CTexture>;
-    xr_vector<ref_texture> TextureSnapshot();
-    dx12::scene::TextureLoads<ref_texture> textureLoads;
-    std::map<CTexture*, ref_texture> prefetched;
-#endif
 
 public:
 	CTextureDescrMngr m_textures_description;
@@ -109,6 +101,8 @@ private:
 	void LS_Load();
 	void LS_Unload();
 public:
+	const map_Texture& textures() const { return m_textures; } // stat_tex_stream
+	const map_PS& pixel_shaders() const { return m_ps; } // r4_gpu_passes_split
 	// Miscelaneous
 	void _ParseList(sh_list& dest, LPCSTR names);
 	IBlender* _GetBlender(LPCSTR Name);
@@ -130,15 +124,8 @@ public:
 #endif
 
 	// Low level resource creation
-#ifdef RAYLINK_DX12
-    ref_texture _CreateTexture(LPCSTR Name);
-    void QueueTexture(CTexture*, bool preloaded = false);
-    void PrefetchTexture(LPCSTR);
-    void DrainTextureLoads();
-#else
-    CTexture* _CreateTexture(LPCSTR Name);
+	ref_texture _CreateTexture(LPCSTR Name, bool prefetch = false);
 	void _DeleteTexture(const CTexture* T);
-#endif
 
 	CMatrix* _CreateMatrix(LPCSTR Name);
 	void _DeleteMatrix(const CMatrix* M);

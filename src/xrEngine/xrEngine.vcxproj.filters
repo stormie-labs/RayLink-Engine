@@ -207,6 +207,12 @@
     <ClInclude Include="xr_input_xinput.h">
       <Filter>Interfaces\Input</Filter>
     </ClInclude>
+    <ClInclude Include="xr_input_hid.h">
+      <Filter>Interfaces\Input</Filter>
+    </ClInclude>
+    <ClInclude Include="mod_cost.h">
+      <Filter>Interfaces\Input</Filter>
+    </ClInclude>
     <ClInclude Include="ISheduled.h">
       <Filter>Interfaces\Sheduler</Filter>
     </ClInclude>
@@ -393,6 +399,15 @@
     <ClInclude Include="xr_ioc_cmd.h">
       <Filter>Engine\Console\commands</Filter>
     </ClInclude>
+    <ClInclude Include="svp_console_policy.h">
+      <Filter>Engine\Console\commands</Filter>
+    </ClInclude>
+    <ClInclude Include="svp_gameplay_cvars.h">
+      <Filter>Engine\Console\commands</Filter>
+    </ClInclude>
+    <ClInclude Include="svp_crash_context.h">
+      <Filter>Engine\Console\commands</Filter>
+    </ClInclude>
     <ClInclude Include="Engine.h">
       <Filter>Engine\Core</Filter>
     </ClInclude>
@@ -424,6 +439,9 @@
       <Filter>Engine\text_editor\edit_actions</Filter>
     </ClInclude>
     <ClInclude Include="device.h">
+      <Filter>RenderRef\Execution &amp; 3D\Device</Filter>
+    </ClInclude>
+    <ClInclude Include="svp_state.h">
       <Filter>RenderRef\Execution &amp; 3D\Device</Filter>
     </ClInclude>
     <ClInclude Include="MonitorList.h">
@@ -541,6 +559,12 @@
       <Filter>Interfaces\Input</Filter>
     </ClCompile>
     <ClCompile Include="xr_input_xinput.cpp">
+      <Filter>Interfaces\Input</Filter>
+    </ClCompile>
+    <ClCompile Include="xr_input_hid.cpp">
+      <Filter>Interfaces\Input</Filter>
+    </ClCompile>
+    <ClCompile Include="mod_cost.cpp">
       <Filter>Interfaces\Input</Filter>
     </ClCompile>
     <ClCompile Include="ISheduled.cpp">
@@ -717,6 +741,15 @@
     <ClCompile Include="xr_ioc_cmd.cpp">
       <Filter>Engine\Console\commands</Filter>
     </ClCompile>
+    <ClCompile Include="svp_gameplay_cvars.cpp">
+      <Filter>Engine\Console\commands</Filter>
+    </ClCompile>
+    <ClCompile Include="svp_crash_context.cpp">
+      <Filter>Engine\Console\commands</Filter>
+    </ClCompile>
+    <ClCompile Include="svp_state.cpp">
+      <Filter>RenderRef\Execution &amp; 3D\Device</Filter>
+    </ClCompile>
     <ClCompile Include="Engine.cpp">
       <Filter>Engine\Core</Filter>
     </ClCompile>
@@ -751,6 +784,9 @@
       <Filter>Engine\text_editor\edit_actions</Filter>
     </ClCompile>
     <ClCompile Include="device.cpp">
+      <Filter>RenderRef\Execution &amp; 3D\Device</Filter>
+    </ClCompile>
+    <ClCompile Include="remote_console.cpp">
       <Filter>RenderRef\Execution &amp; 3D\Device</Filter>
     </ClCompile>
     <ClCompile Include="MonitorList.cpp">
@@ -846,7 +882,7 @@
     <ClCompile Include="EngineThreading.cpp" />
   </ItemGroup>
   <ItemGroup>
-    <Image Include="splash_xrcs_en.bmp">
+    <Image Include="splash_xrcs_dx11.bmp">
       <Filter>General\Resources</Filter>
     </Image>
     <Image Include="stalker_cs.ico">
@@ -857,5 +893,16 @@
     <ResourceCompile Include="resource.rc">
       <Filter>General\Resources</Filter>
     </ResourceCompile>
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="remote_console.h">
+      <Filter>RenderRef\Execution &amp; 3D\Device</Filter>
+    </ClInclude>
+  </ItemGroup>
+  <ItemGroup>
+
+  </ItemGroup>
+  <ItemGroup>
+
   </ItemGroup>
 </Project>

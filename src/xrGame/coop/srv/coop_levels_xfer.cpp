@@ -1,6 +1,27 @@
 #include "stdafx.h"
 #include "pch_script.h"
-// World/map ownership integration; the transfer rules live in xrCoop/srv.
+// The transfers of ownership in the engine, between the world server and a map server.
+//
+// World server: the Keeper (xrCoop/coop_levels_keeper.h) over the bridges of the map servers. A map server's half comes as LevelXferUp,
+// the world server's goes as LevelXferDown; after every packet the changes the keeper reports go into ALife (coop_levels_alife.cpp).
+// Every four seconds a map server hears where the squads the world server simulates offline stand on or off its level (EntitySwitch
+// offline, the usual message): its copy of them is otherwise as old as its world, and the switch manager judges by it.
+//
+// Map server: a Holder of the core. The switch manager asks xfer_stock_rules for each creature it looks at: a creature near a player
+// is asked for and stays offline until it is granted; the grant's state goes into its copy, and from then the stock rules bring it
+// online and take it offline. An object that goes offline here goes back to the world server with its state; it stays its own until
+// the world server's Ack. While it holds them the state of what is online goes up every few seconds, so that the world's save and a
+// map server that vanishes lose seconds at most.
+//
+// What happens on its level to objects that are not transferred goes up as it happens (LevelEntity): who holds an item, who died,
+// what was destroyed, what it made under its own ids (xrCoop/coop_levels_keeper.h leader_ids_of). What the binders of its static objects
+// keep goes up when it changed, the last time at the end of the hand-over (xrCoop/coop_levels_logic.h).
+//
+// The auditor: every 10 s it sends the hash of what it writes; a bucket that differs from the ledger is asked for in
+// full and goes through xfer::audit and heal, with the loud log line. Console coop_levels_audit asks at once.
+//
+// Not done yet (docs/SPLIT_LEVELS.md §7a): the journal in the save (requirement 2): marks are not saved, so a host's load takes
+// everything back to its last streamed state, each object exactly once.
 #include "../coop_levels.h"
 #include "../coop_alife.h"
 #include "../coop_checkpoint_sources.h"
@@ -42,7 +63,6 @@
 #include "xrServer.h"
 #include "xrServer_Objects_ALife_Monsters.h"
 
-#include <algorithm>
 #include <memory>
 #include <set>
 
@@ -186,7 +206,6 @@ struct State
 	u64 logic_told_bytes = 0;
 	u32 creates = 0, removes = 0, refusals = 0;
 	u32 handbacks = 0; // grants it could not apply and gave back at once (client_events)
-	u32 returns_online = 0, returns_superseded = 0; // ordinary returns canceled by a new switch or a new hold
 	std::set<u16> handed_back; // the objects whose first hand-back the log said, at most grant::kNamedMax (hand_back)
 	// Loot of its level whose state only it knows (a dead NPC's gun was 100 % on the world server and in the
 	// players' hands). death_manager wears it in the death callback, ItemProcessor a few frames later: each is looked at for a
@@ -556,13 +575,6 @@ void client_events(u64 now)
 	for (xfer::Holder::Event& ev : g.holder->take_events())
 	{
 		const u16 id = join::to_local(ev.id);
-		if (ev.kind == xfer::Holder::Event::Kind::Create || ev.kind == xfer::Holder::Event::Kind::Remove)
-		{
-			// A queued offline decision belongs to the old hold, never to the grant applied next.
-			const auto kept = std::remove(g.gives.begin(), g.gives.end(), ev.id);
-			g.returns_superseded += u32(g.gives.end() - kept);
-			g.gives.erase(kept, g.gives.end());
-		}
 		switch (ev.kind)
 		{
 		case xfer::Holder::Event::Kind::Create:
@@ -571,7 +583,6 @@ void client_events(u64 now)
 			const bool applied = client_apply_state(id, ev.state);
 			if (applied && level_of_object(id) == my_level())
 			{
-				g.refused_until.erase(ev.id); // this grant resolved the request an older refusal ended
 				g.settling.insert(ev.id);
 				break;
 			}
@@ -613,14 +624,8 @@ void client_requests(u64 now)
 	for (u16 id : g.gives)
 	{
 		CSE_ALifeDynamicObject* e = ai().alife().objects().object(join::to_local(id), true);
-		if (!e || !g.holder->authors(id) || g.holder->frozen(id))
-			continue;
-		if (e->m_bOnline)
-		{
-			++g.returns_online; // it came back online before this frame drained the ordinary return
-			continue;
-		}
-		send_up(g.holder->want_offline(id, state_with_logic(e), now));
+		if (e && g.holder->authors(id) && !g.holder->frozen(id))
+			send_up(g.holder->want_offline(id, state_with_logic(e), now));
 	}
 	g.gives.clear();
 	g.gone.clear();
@@ -1837,8 +1842,6 @@ void xfer_reset()
 	g.asks.clear();
 	g.gives.clear();
 	g.gone.clear();
-	g.returns_online = 0;
-	g.returns_superseded = 0;
 	g.refused_until.clear();
 	g.handed_back.clear();
 	g.pinned.clear();
@@ -2046,10 +2049,10 @@ void xfer_client_frame()
 		// which world_up() above reads, and a live session)? Then it handed the replay of an earlier frame to Lua whole.
 		g.replay_gate.frame(Device.dwFrame, net::live());
 		client_flush_up(); // what the hooks queued since the last frame, before this frame's transfers
-		client_events(now); // finish old holds before a queued return can refer to a replacement grant
 		client_recalls(now);
 		client_requests(now);
 		send_up(g.holder->tick(now));
+		client_events(now);
 		client_loot(now);
 		client_stream(now);
 		client_body(now);
@@ -2252,7 +2255,7 @@ bool xfer_stock_rules(u16 local_id)
 		}
 		g.pinned.erase(pin); // the stock rules again: a pin never keeps anything offline for good
 	}
-	const float distance = switch_distance(e);
+	const float distance = observer_distance(e->o_Position);
 	const bool in_reach = distance <= ai().alife().online_distance() || !e->can_switch_offline();
 	const LeadAsk a = lead_vote(transfers(e), held, frozen, in_reach);
 	if (transfers(e))
@@ -2577,8 +2580,6 @@ void xfer_print_status()
 		::Msg("[coop] levels: holding %u object(s), %s, granted %u, handed back at once %u, taken back %u, refused %u, retries %llu",
 		    u32(g.holder->ids().size()), g.holder->idle() ? "idle" : "busy", g.creates, g.handbacks, g.removes, g.refusals,
 		    g.holder->retries());
-	::Msg("[coop] levels: ordinary returns canceled: online again %u, superseded hold %u",
-	    g.returns_online, g.returns_superseded);
 	::Msg("[coop] levels: recalls heard %u, gave back %u, votes kept offline %u, %u squad(s) pinned", g.recalled, g.recall_sent,
 	    g.recall_kept, u32(g.pinned.size()));
 	const u16 proxy = join::proxy_of_peer(1);

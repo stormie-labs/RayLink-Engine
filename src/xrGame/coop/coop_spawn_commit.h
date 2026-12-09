@@ -48,11 +48,6 @@ bool online_for_publication(const CSE_ALifeDynamicObject* object, bool stock_onl
 void after_stock_online(CSE_ALifeDynamicObject* object);
 bool needs_offline_publication(const CSE_ALifeDynamicObject* object);
 void stock_offline(CSE_ALifeDynamicObject* object, bool publish);
-// A flag-only roster match does not prove that a living mirror NPC has its local body.
-bool mirror_body_missing(const CSE_ALifeDynamicObject* object);
-bool mirror_spawn_pending(const CSE_ALifeDynamicObject* object);
-// The authority still wants this NPC online. A new explicit confirmation may reopen an exhausted local attempt.
-void repair_mirror(CSE_ALifeDynamicObject* object, bool confirmed = false);
 void forget(u16 id);
 void reset();
 void frame();

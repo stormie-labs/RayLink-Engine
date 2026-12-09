@@ -1,5 +1,4 @@
 #include "stdafx.h"
-#include "../RayLinkFsr/Scene.h"
 #include "../xrRender/resourcemanager.h"
 #include "blender_light_occq.h"
 #include "blender_light_mask.h"
@@ -32,8 +31,9 @@
 
 #include "../xrRender/dxRenderDeviceRender.h"
 #include "../xrRender/xrRender_console.h"
+#include "r4_upscaler.h"
 
-#ifndef RAYLINK_DX12
+#ifndef USE_DX12
 #include <D3DX10Tex.h>
 #endif
 
@@ -97,7 +97,7 @@ void CRenderTarget::u_setrt(const ref_rt& _1, const ref_rt& _2, const ref_rt& _3
 		dwWidth = _1->dwWidth;
 		dwHeight = _1->dwHeight;
 	}
-	else
+	else if (!ps_r__light_lean || !RCache.get_smapsize_memo(zb, dwWidth, dwHeight))
 	{
 		D3D_DEPTH_STENCIL_VIEW_DESC desc;
 		zb->GetDesc(&desc);
@@ -118,6 +118,9 @@ void CRenderTarget::u_setrt(const ref_rt& _1, const ref_rt& _2, const ref_rt& _3
 		dwWidth = TexDesc.Width;
 		dwHeight = TexDesc.Height;
 		_RELEASE(pRes);
+
+		if (ps_r__light_lean)
+			RCache.set_smapsize_memo(zb, dwWidth, dwHeight);
 	}
 
 	if (_1) RCache.set_RT(_1->pRT, 0);
@@ -188,8 +191,8 @@ void CRenderTarget::u_stencil_optimize(eStencilOptimizeMode eSOM)
 	VERIFY(RImplementation.o.nvstencil);
 	//RCache.set_ColorWriteEnable	(FALSE);
 	u32 Offset;
-	float _w = float(RayLinkFsr::SceneWidth());
-	float _h = float(RayLinkFsr::SceneHeight());
+	float _w = float(Device.dwRenderWidth);
+	float _h = float(Device.dwRenderHeight);
 	u32 C = color_rgba(255, 255, 255, 255);
 	float eps = 0;
 	float _dw = 0.5f;
@@ -225,8 +228,8 @@ void CRenderTarget::u_stencil_optimize(eStencilOptimizeMode eSOM)
 // 2D texgen (texture adjustment matrix)
 void CRenderTarget::u_compute_texgen_screen(Fmatrix& m_Texgen)
 {
-	//float	_w						= float(Device.dwWidth);
-	//float	_h						= float(Device.dwHeight);
+	//float	_w						= float(Device.dwRenderWidth);
+	//float	_h						= float(Device.dwRenderHeight);
 	//float	o_w						= (.5f / _w);
 	//float	o_h						= (.5f / _h);
 	Fmatrix m_TexelAdjust =
@@ -255,8 +258,8 @@ void CRenderTarget::u_compute_texgen_jitter(Fmatrix& m_Texgen_J)
 	m_Texgen_J.mul(m_TexelAdjust, RCache.xforms.m_wvp);
 
 	// rescale - tile it
-	float scale_X = float(RayLinkFsr::SceneWidth()) / float(TEX_jitter);
-	float scale_Y = float(RayLinkFsr::SceneHeight()) / float(TEX_jitter);
+	float scale_X = float(Device.dwRenderWidth) / float(TEX_jitter);
+	float scale_Y = float(Device.dwRenderHeight) / float(TEX_jitter);
 	//float	offset			= (.5f / float(TEX_jitter));
 	m_TexelAdjust.scale(scale_X, scale_Y, 1.f);
 	//m_TexelAdjust.translate_over(offset,	offset,	0	);
@@ -350,8 +353,75 @@ void generate_jitter(DWORD* dest, u32 elem_count)
 		*dest = color_rgba(samples[2 * it].x, samples[2 * it].y, samples[2 * it + 1].y, samples[2 * it + 1].x);
 }
 
-CRenderTarget::CRenderTarget()
+#if USE_DX11
+void CRenderTarget::SetActive(bool force)
 {
+	const bool isMain = this == RImplementation.TargetMain;
+	if (isMain)
+	{
+		// main restores from the persistent swapchain RTV/DSV, not HW.pBaseRT, which SetActive
+		// clobbers per target so re-reading it would capture the SVP RT and freeze the screen
+		baseRT = HW.secret_pBaseRT;
+		baseZB = HW.secret_pBaseZB;
+	}
+	HW.pBaseRT = baseRT;
+	HW.pBaseZB = baseZB;
+
+	if (!force && RImplementation.Target == this)
+	{
+		for (auto& r : RenderTargetRemaps)
+			r.first->surface_set(r.second->pSurface);
+		return;
+	}
+
+	auto m = Device.matrices[isMain ? 0 : 1];
+	if (g_pGamePersistent)
+	{
+		g_pGamePersistent->m_pGShaderConstants->hud_params.w = !isMain;
+		Device.m_SecondViewport.m_render_pass_is_svp = !isMain;
+		RImplementation.SetMatrices(m.mView, m.mProject, m.mProjectHud);
+	}
+	RImplementation.Target = this;
+
+	RImplementation.ViewBase.CreateFromMatrix(Device.mFullTransform, FRUSTUM_P_LRTB + FRUSTUM_P_FAR);
+
+	Device.dwRenderWidth = isMain && m_upscale_in_scene ? m_upscale_render_w : Width;
+	Device.dwRenderHeight = isMain && m_upscale_in_scene ? m_upscale_render_h : Height;
+	Device.dwWidth = Width;
+	Device.dwHeight = Height;
+	Device.fASPECT = (float)Height / (float)Width;
+	Device.fWidth_2 = Width >> 1;
+	Device.fHeight_2 = Height >> 1;
+
+	// the bind cache keys on STextureList/CTexture identity (R_Backend set_Textures), so the
+	// surface_set remap below is invisible to it, a full invalidate forces every RT/texture/
+	// matrix/constant to re-bind for this viewport (non-MT calls RCache.Invalidate here too)
+	RCache.Invalidate();
+	++RCache.constants_epoch; // viewport-dependent cached handlers must rebind as well
+
+	// point the stock-named textures at this viewport's RTs (restore for the main)
+	for (auto& r : RenderTargetRemaps)
+		r.first->surface_set(r.second->pSurface);
+
+	set_viewport_size(HW.pContext, (float)Width, (float)Height);
+	RCache.set_RT(baseRT, 0);
+	RCache.set_RT(nullptr, 1);
+	RCache.set_RT(nullptr, 2);
+	RCache.set_RT(nullptr, 3);
+	RCache.set_ZB(baseZB);
+}
+#endif
+
+CRenderTarget::CRenderTarget()
+	: CRenderTarget(nullptr, Device.dwWidth, Device.dwHeight)
+{
+}
+
+CRenderTarget::CRenderTarget(LPCSTR name, u32 width, u32 height)
+	: Width(width), Height(height)
+{
+	const bool isMain = (name == nullptr);
+	const u32 savedRenderWidth = Device.dwRenderWidth, savedRenderHeight = Device.dwRenderHeight;
 	u32 SampleCount = 1;
 
 	if (ps_r_ssao_mode != 2/*hdao*/)
@@ -366,6 +436,51 @@ CRenderTarget::CRenderTarget()
 	if( RImplementation.o.dx10_msaa_opt )
 		Msg		("dx10_MSAA_opt = on" );
 #endif // DEBUG
+
+	// Upscaler: every scene target below is built at the internal render resolution.
+	// Device.dwRenderWidth/dwRenderHeight (renderer-only, game code keeps reading dwWidth/dwHeight)
+	// are restored to the output resolution at the end of the constructor
+	Device.dwRenderWidth = Width;
+	Device.dwRenderHeight = Height;
+	b_postprocess_upscaled = nullptr;
+	m_upscaler = isMain ? GetUpscaler(RImplementation.o.upscaler) : nullptr;
+	m_upscale_enabled = false;
+	m_upscale_in_scene = false;
+	m_upscale_done = false;
+	m_upscale_hud_depth = false;
+	m_upscale_reset = true;
+	m_upscale_output_w = m_upscale_render_w = Width;
+	m_upscale_output_h = m_upscale_render_h = Height;
+	m_upscale_jitter_phases = 8;
+	m_upscale_jitter_index = 0;
+	m_upscale_jitter.set(0.f, 0.f);
+	m_upscale_last_frame = 0;
+	m_upscale_last_cam.set(0.f, 0.f, 0.f);
+	m_upscale_saved_zb = nullptr;
+	m_overlays_after_upscale = false;
+	m_lens_after_upscale = false;
+	m_lens_before_upscale = false;
+	m_overlay_target = nullptr;
+
+	if (m_upscaler)
+	{
+		u32 quality = ps_r4_upscaler_quality;
+		m_upscaler->GetRenderSizeAndMode(m_upscale_output_w, m_upscale_output_h, quality, m_upscale_render_w, m_upscale_render_h);
+		if (m_upscaler->CreateFeature(m_upscale_render_w, m_upscale_render_h, m_upscale_output_w, m_upscale_output_h, quality))
+		{
+			m_upscale_enabled = true;
+			m_upscale_jitter_phases = CUpscaler::GetJitterPhaseCount(m_upscale_render_w, m_upscale_output_w);
+			Device.dwRenderWidth = m_upscale_render_w;
+			Device.dwRenderHeight = m_upscale_render_h;
+		}
+		else
+		{
+			m_upscaler = nullptr;
+			m_upscale_render_w = m_upscale_output_w;
+			m_upscale_render_h = m_upscale_output_h;
+		}
+	}
+
 	param_blur = 0.f;
 	param_gray = 0.f;
 	param_noise = 0.f;
@@ -487,28 +602,66 @@ CRenderTarget::CRenderTarget()
 			static_cast<CBlender_SSAO_MSAA*>(b_ssao_msaa[i])->SetDefine("ISAMPLE", SampleDefs[i]);
 		}
 	}
+	// SVP target builds $id-suffixed RTs and remaps them over the stock names in SetActive
+	// for the main target (name == nullptr) createUnique is a verbatim passthrough to rt.create
+	auto createUnique = [this, isMain, name](LPCSTR Name, u32 cw, u32 ch, D3DFORMAT f, u32 sc = 1, bool uav = false) -> ref_rt
+	{
+		ref_rt rt;
+		if (isMain)
+			rt.create(Name, cw, ch, f, sc, uav);
+		else
+		{
+			string256 rtname;
+			xr_sprintf(rtname, "%s$%s", Name, name);
+			rt.create(rtname, cw, ch, f, sc, uav);
+		}
+		// remap entry, stock-named texture -> this target's RT, SetActive surface_sets the texture
+		// to rt->pSurface so the deferred shaders sample the active viewport, main restores the stock
+		// surface, SVP points it at the SVP RT, never applied when PiP is off (SetActive gated)
+		ref_texture t;
+		t.create(Name);
+		RenderTargetRemaps.push_back({ t, rt });
+		return rt;
+	};
+
 	//	NORMAL
 	{
-		u32 w = RayLinkFsr::SceneWidth(), h = RayLinkFsr::SceneHeight();
-		rt_Position.create(r2_RT_P, w, h, D3DFMT_A16B16G16R16F, SampleCount);
+		u32 w = isMain ? Device.dwRenderWidth : Width, h = isMain ? Device.dwRenderHeight : Height;
+
+		// PiP base RT/ZB, main restores from the swapchain, SVP renders into its own
+		if (isMain)
+		{
+			baseRT = HW.secret_pBaseRT;
+			baseZB = HW.secret_pBaseZB;
+		}
+		else
+		{
+			D3DFORMAT colorfmt = RImplementation.o.dx11_hdr10 ? D3DFMT_A16B16G16R16F : D3DFMT_A8R8G8B8;
+			rt_baseRT = createUnique("$user$baseRT", w, h, colorfmt);
+			rt_baseZB = createUnique("$user$baseZB", w, h, D3DFMT_D24S8);
+			baseRT = rt_baseRT->pRT;
+			baseZB = rt_baseZB->pZRT;
+		}
+
+		rt_Position = createUnique(r2_RT_P, w, h, D3DFMT_A16B16G16R16F, SampleCount);
 
 		if (RImplementation.o.dx10_msaa)
 		{
-			rt_MSAADepth.create(r2_RT_MSAAdepth, w, h, D3DFMT_D24S8, SampleCount);
+			rt_MSAADepth = createUnique(r2_RT_MSAAdepth, w, h, D3DFMT_D24S8, SampleCount);
 		}
 
-		rt_tempzb.create("$user$temp_zb", w, h, D3DFMT_D24S8); // Redotix99: for 3D Shader Based Scopes
+		rt_tempzb = createUnique("$user$temp_zb", w, h, D3DFMT_D24S8); // Redotix99: for 3D Shader Based Scopes
 
 		// select albedo & accum
 		if (RImplementation.o.mrtmixdepth)
 		{
 			// NV50
 			if (RImplementation.o.dx11_hdr10) {
-				rt_Color.create(r2_RT_albedo, w, h, D3DFMT_A16B16G16R16F, SampleCount);
+				rt_Color = createUnique(r2_RT_albedo, w, h, D3DFMT_A16B16G16R16F, SampleCount);
 			} else {
-				rt_Color.create(r2_RT_albedo, w, h, D3DFMT_A8R8G8B8, SampleCount);
+				rt_Color = createUnique(r2_RT_albedo, w, h, D3DFMT_A8R8G8B8, SampleCount);
 			}
-			rt_Accumulator.create(r2_RT_accum, w, h, D3DFMT_A16B16G16R16F, SampleCount);
+			rt_Accumulator = createUnique(r2_RT_accum, w, h, D3DFMT_A16B16G16R16F, SampleCount);
 		}
 		else
 		{
@@ -516,143 +669,166 @@ CRenderTarget::CRenderTarget()
 			if (RImplementation.o.fp16_blend)
 			{
 				// NV40
-				rt_Color.create(r2_RT_albedo, w, h, D3DFMT_A16B16G16R16F, SampleCount); // expand to full
-				rt_Accumulator.create(r2_RT_accum, w, h, D3DFMT_A16B16G16R16F, SampleCount);
+				rt_Color = createUnique(r2_RT_albedo, w, h, D3DFMT_A16B16G16R16F, SampleCount); // expand to full
+				rt_Accumulator = createUnique(r2_RT_accum, w, h, D3DFMT_A16B16G16R16F, SampleCount);
 			}
 			else
 			{
 				// R4xx, no-fp-blend,-> albedo_wo
 				VERIFY(RImplementation.o.albedo_wo);
-				rt_Color.create(r2_RT_albedo, w, h, D3DFMT_A8R8G8B8, SampleCount); // normal
-				rt_Accumulator.create(r2_RT_accum, w, h, D3DFMT_A16B16G16R16F, SampleCount);
-				rt_Accumulator_temp.create(r2_RT_accum_temp, w, h, D3DFMT_A16B16G16R16F, SampleCount);
+				rt_Color = createUnique(r2_RT_albedo, w, h, D3DFMT_A8R8G8B8, SampleCount); // normal
+				rt_Accumulator = createUnique(r2_RT_accum, w, h, D3DFMT_A16B16G16R16F, SampleCount);
+				rt_Accumulator_temp = createUnique(r2_RT_accum_temp, w, h, D3DFMT_A16B16G16R16F, SampleCount);
 			}
 		}
 
 		// generic(LDR) RTs
 		//LV - we should change their formats into D3DFMT_A16B16G16R16F for better HDR support.
 		if (RImplementation.o.dx11_hdr10) {
-			rt_Generic_0.create(r2_RT_generic0, w, h, D3DFMT_A16B16G16R16F, 1);
-			rt_Generic_1.create(r2_RT_generic1, w, h, D3DFMT_A16B16G16R16F, 1);
-			rt_Generic.create(r2_RT_generic, w, h, D3DFMT_A16B16G16R16F, 1);
+			rt_Generic_0 = createUnique(r2_RT_generic0, w, h, D3DFMT_A16B16G16R16F, 1);
+			rt_Generic_1 = createUnique(r2_RT_generic1, w, h, D3DFMT_A16B16G16R16F, 1);
+			rt_Generic = createUnique(r2_RT_generic, w, h, D3DFMT_A16B16G16R16F, 1);
 		} else {
-			rt_Generic_0.create(r2_RT_generic0, w, h, D3DFMT_A8R8G8B8, 1);
-			rt_Generic_1.create(r2_RT_generic1, w, h, D3DFMT_A8R8G8B8, 1);
-			rt_Generic.create(r2_RT_generic, w, h, D3DFMT_A8R8G8B8, 1);
+			rt_Generic_0 = createUnique(r2_RT_generic0, w, h, D3DFMT_A8R8G8B8, 1);
+			rt_Generic_1 = createUnique(r2_RT_generic1, w, h, D3DFMT_A8R8G8B8, 1);
+			rt_Generic = createUnique(r2_RT_generic, w, h, D3DFMT_A8R8G8B8, 1);
 		}
 
-		rt_fakescope.create(r2_RT_scopert, w, h, D3DFMT_A8R8G8B8, 1); //crookr fakescope
+		rt_fakescope = createUnique(r2_RT_scopert, w, h, D3DFMT_A8R8G8B8, 1); //crookr fakescope
+
+		// HDR output's scene highlights: the scene's brightness and sky, combine_2's second target, read at Present
+		if (RImplementation.o.nextray_hdr_scene)
+			rt_nextray_hdr_scene.create("$user$nextray_hdr_scene", w, h, D3DFMT_G16R16F, 1);
 
 		//--DSR-- HeatVision_start
-		rt_Heat.create(r2_RT_heat, w, h, D3DFMT_A8R8G8B8, SampleCount);
+		rt_Heat = createUnique(r2_RT_heat, w, h, D3DFMT_A8R8G8B8, SampleCount);
 		//--DSR-- HeatVision_end
 
 		if (RImplementation.o.dx11_hdr10) {
-			rt_Generic_temp.create("$user$generic_temp", w, h, D3DFMT_A16B16G16R16F, RImplementation.o.dx10_msaa ? SampleCount : 1);
+			rt_Generic_temp = createUnique("$user$generic_temp", w, h, D3DFMT_A16B16G16R16F, RImplementation.o.dx10_msaa ? SampleCount : 1);
 		} else {
-			rt_Generic_temp.create("$user$generic_temp", w, h, D3DFMT_A8R8G8B8, RImplementation.o.dx10_msaa ? SampleCount : 1);
+			rt_Generic_temp = createUnique("$user$generic_temp", w, h, D3DFMT_A8R8G8B8, RImplementation.o.dx10_msaa ? SampleCount : 1);
 		}
 
-		rt_dof.create(r2_RT_dof, w, h, RImplementation.o.dx11_hdr10 ? D3DFMT_A16B16G16R16F : D3DFMT_A8R8G8B8);
+		rt_dof = createUnique(r2_RT_dof, w, h, RImplementation.o.dx11_hdr10 ? D3DFMT_A16B16G16R16F : D3DFMT_A8R8G8B8);
 
-		if (RImplementation.o.dx11_hdr10) {
-			rt_secondVP.create(r2_RT_secondVP, Device.dwWidth, Device.dwHeight, D3DFMT_A2R10G10B10, 1); //--#SM+#-- +SecondVP+ // NOTE: this is a hack to use DXGI R10G10B10A2_UNORM
-			rt_ui_pda.create(r2_RT_ui, Device.dwWidth, Device.dwHeight, D3DFMT_A2R10G10B10); // NOTE: this is a hack to use DXGI R10G10B10A2_UNORM
-		} else {
-			rt_secondVP.create(r2_RT_secondVP, Device.dwWidth, Device.dwHeight, D3DFMT_A8R8G8B8, 1); //--#SM+#-- +SecondVP+
-			rt_ui_pda.create(r2_RT_ui, Device.dwWidth, Device.dwHeight, D3DFMT_A8R8G8B8);
+		// The scope captures Generic_0, whose format can differ from the albedo target.
+		m_svp_dlss_built = (!isMain && ps_r__svp_dlss != 0);
+		const bool svp_uav = m_svp_dlss_built && rt_Generic_0->fmt == D3DFMT_A16B16G16R16F;
+		rt_secondVP = createUnique(r2_RT_secondVP, w, h, rt_Generic_0->fmt, 1, svp_uav);
+		if (isMain)
+		{
+			const D3DFORMAT format = RImplementation.o.dx11_hdr10 ? D3DFMT_A2R10G10B10 : D3DFMT_A8R8G8B8;
+			rt_ui_pda = createUnique(r2_RT_ui, m_upscale_output_w, m_upscale_output_h, format);
 		}
+
+		// DX12 samples the base level until a native mip generator is available.
+#ifndef USE_DX12
+		// pip mipped svp color source, feeds the near-blur prefilter so each sparse ring area-averages
+		if (!isMain)
+		{
+			D3D_TEXTURE2D_DESC md;
+			rt_secondVP->pSurface->GetDesc(&md);
+			md.MipLevels = 0;
+			md.BindFlags = D3D_BIND_SHADER_RESOURCE | D3D_BIND_RENDER_TARGET;
+			md.MiscFlags = D3D_RESOURCE_MISC_GENERATE_MIPS;
+			md.CPUAccessFlags = 0;
+			R_CHK(HW.pDevice->CreateTexture2D(&md, 0, &m_svp_nb_mip_surf));
+			m_svp_nb_mip_tex = dxRenderDeviceRender::Instance().Resources->_CreateTexture("$user$svp_nb_mip");
+			m_svp_nb_mip_tex->surface_set(m_svp_nb_mip_surf);
+		}
+#endif
 
 		// TODO: R11G11B10F? needs another horrible hack + cast + update to converter function
 		if (RImplementation.o.dx11_hdr10) {
-			rt_HDR10_HalfRes[0].create(r4_RT_HDR10_halfres0, w/2,  h/2,  D3DFMT_A16B16G16R16F);
-			rt_HDR10_HalfRes[1].create(r4_RT_HDR10_halfres1, w/2,  h/2,  D3DFMT_A16B16G16R16F);
+			rt_HDR10_HalfRes[0] = createUnique(r4_RT_HDR10_halfres0, w/2,  h/2,  D3DFMT_A16B16G16R16F);
+			rt_HDR10_HalfRes[1] = createUnique(r4_RT_HDR10_halfres1, w/2,  h/2,  D3DFMT_A16B16G16R16F);
 		}
 		// PDA, probably not ideal though
 // RT - KD
-		rt_sunshafts_0.create(r2_RT_sunshafts0, w, h, D3DFMT_A8R8G8B8);
-		rt_sunshafts_1.create(r2_RT_sunshafts1, w, h, D3DFMT_A8R8G8B8);
+		rt_sunshafts_0 = createUnique(r2_RT_sunshafts0, w, h, D3DFMT_A8R8G8B8);
+		rt_sunshafts_1 = createUnique(r2_RT_sunshafts1, w, h, D3DFMT_A8R8G8B8);
 
 		// RT Blur
-		rt_blur_h_2.create(r2_RT_blur_h_2, u32(w/2), u32(h/2), D3DFMT_A8R8G8B8);
-		rt_blur_2.create(r2_RT_blur_2, u32(w/2), u32(h/2), D3DFMT_A8R8G8B8);
+		rt_blur_h_2 = createUnique(r2_RT_blur_h_2, u32(w/2), u32(h/2), D3DFMT_A8R8G8B8);
+		rt_blur_2 = createUnique(r2_RT_blur_2, u32(w/2), u32(h/2), D3DFMT_A8R8G8B8);
 
-		rt_blur_h_4.create(r2_RT_blur_h_4, u32(w/4), u32(h/4), D3DFMT_A8R8G8B8);
-		rt_blur_4.create(r2_RT_blur_4, u32(w/4), u32(h/4), D3DFMT_A8R8G8B8);
+		rt_blur_h_4 = createUnique(r2_RT_blur_h_4, u32(w/4), u32(h/4), D3DFMT_A8R8G8B8);
+		rt_blur_4 = createUnique(r2_RT_blur_4, u32(w/4), u32(h/4), D3DFMT_A8R8G8B8);
 
-		rt_blur_h_8.create(r2_RT_blur_h_8, u32(w/8), u32(h/8), D3DFMT_A8R8G8B8);
-		rt_blur_8.create(r2_RT_blur_8, u32(w/8), u32(h/8), D3DFMT_A8R8G8B8);
+		rt_blur_h_8 = createUnique(r2_RT_blur_h_8, u32(w/8), u32(h/8), D3DFMT_A8R8G8B8);
+		rt_blur_8 = createUnique(r2_RT_blur_8, u32(w/8), u32(h/8), D3DFMT_A8R8G8B8);
 
-		rt_pp_bloom.create(r2_RT_pp_bloom, w, h, D3DFMT_A8R8G8B8);
+		rt_pp_bloom = createUnique(r2_RT_pp_bloom, w, h, D3DFMT_A8R8G8B8);
 
 		// Screen Space Shaders Stuff
-		rt_ssfx_taa.create(r2_RT_ssfx_taa, w, h, D3DFMT_A16B16G16R16F, SampleCount); // Temp RT
+		rt_ssfx_taa = createUnique(r2_RT_ssfx_taa, w, h, D3DFMT_A16B16G16R16F, SampleCount); // Temp RT
 
 		if (RImplementation.o.dx11_hdr10)
-			rt_ssfx_prev_frame.create(r2_RT_ssfx_prev_frame, w, h, D3DFMT_A16B16G16R16F); // Temp RT
+			rt_ssfx_prev_frame = createUnique(r2_RT_ssfx_prev_frame, w, h, D3DFMT_A16B16G16R16F); // Temp RT
 		else
-			rt_ssfx_prev_frame.create(r2_RT_ssfx_prev_frame, w, h, D3DFMT_A8R8G8B8); // Temp RT
+			rt_ssfx_prev_frame = createUnique(r2_RT_ssfx_prev_frame, w, h, D3DFMT_A8R8G8B8); // Temp RT
 
-		rt_ssfx_motion_vectors.create(r2_RT_ssfx_motion_vectors, w, h, D3DFMT_A16B16G16R16F, SampleCount); // HUD mask & Velocity buffer
+		rt_ssfx_motion_vectors = createUnique(r2_RT_ssfx_motion_vectors, w, h, D3DFMT_A16B16G16R16F, SampleCount); // HUD mask & Velocity buffer
 		
-		rt_ssfx.create(r2_RT_ssfx, w, h, D3DFMT_A8R8G8B8); // Temp RT
-		rt_ssfx_temp.create(r2_RT_ssfx_temp, w, h, D3DFMT_A8R8G8B8); // Temp RT
-		rt_ssfx_temp2.create(r2_RT_ssfx_temp2, w, h, D3DFMT_A8R8G8B8); // Temp RT
-		rt_ssfx_temp3.create(r2_RT_ssfx_temp3, w, h, D3DFMT_A8R8G8B8); // Temp RT
+		rt_ssfx = createUnique(r2_RT_ssfx, w, h, D3DFMT_A8R8G8B8); // Temp RT
+		rt_ssfx_temp = createUnique(r2_RT_ssfx_temp, w, h, D3DFMT_A8R8G8B8); // Temp RT
+		rt_ssfx_temp2 = createUnique(r2_RT_ssfx_temp2, w, h, D3DFMT_A8R8G8B8); // Temp RT
+		rt_ssfx_temp3 = createUnique(r2_RT_ssfx_temp3, w, h, D3DFMT_A8R8G8B8); // Temp RT
 
-		rt_ssfx_accum.create(r2_RT_ssfx_accum, w, h, D3DFMT_A16B16G16R16F, SampleCount); // Volumetric Acc
-		rt_ssfx_ssr.create(r2_RT_ssfx_ssr, w, h, D3DFMT_A8R8G8B8); // SSR Acc
-		rt_ssfx_water.create(r2_RT_ssfx_water, w, h, D3DFMT_A8R8G8B8); // Water Acc
-		rt_ssfx_ao.create(r2_RT_ssfx_ao, w, h, D3DFMT_A8R8G8B8); // AO Acc
-		rt_ssfx_il.create(r2_RT_ssfx_il, w, h, D3DFMT_A8R8G8B8); // IL Acc
+		rt_ssfx_accum = createUnique(r2_RT_ssfx_accum, w, h, D3DFMT_A16B16G16R16F, SampleCount); // Volumetric Acc
+		rt_ssfx_ssr = createUnique(r2_RT_ssfx_ssr, w, h, D3DFMT_A8R8G8B8); // SSR Acc
+		rt_ssfx_water = createUnique(r2_RT_ssfx_water, w, h, D3DFMT_A8R8G8B8); // Water Acc
+		rt_ssfx_ao = createUnique(r2_RT_ssfx_ao, w, h, D3DFMT_A8R8G8B8); // AO Acc
+		rt_ssfx_il = createUnique(r2_RT_ssfx_il, w, h, D3DFMT_A8R8G8B8); // IL Acc
 
 		if (RImplementation.o.ssfx_sss)
 		{
-			rt_ssfx_sss.create(r2_RT_ssfx_sss, w, h, D3DFMT_A8R8G8B8); // SSS Acc
-			rt_ssfx_sss_ext.create(r2_RT_ssfx_sss_ext, w, h, D3DFMT_A8R8G8B8); // SSS EXT Acc
-			rt_ssfx_sss_ext2.create(r2_RT_ssfx_sss_ext2, w, h, D3DFMT_A8R8G8B8); // SSS EXT Acc
-			rt_ssfx_sss_tmp.create(r2_RT_ssfx_sss_tmp, w, h, D3DFMT_A8R8G8B8); // SSS EXT Acc
+			rt_ssfx_sss = createUnique(r2_RT_ssfx_sss, w, h, D3DFMT_A8R8G8B8); // SSS Acc
+			rt_ssfx_sss_ext = createUnique(r2_RT_ssfx_sss_ext, w, h, D3DFMT_A8R8G8B8); // SSS EXT Acc
+			rt_ssfx_sss_ext2 = createUnique(r2_RT_ssfx_sss_ext2, w, h, D3DFMT_A8R8G8B8); // SSS EXT Acc
+			rt_ssfx_sss_tmp = createUnique(r2_RT_ssfx_sss_tmp, w, h, D3DFMT_A8R8G8B8); // SSS EXT Acc
 		}
 
 		if (RImplementation.o.ssfx_bloom)
 		{
-			rt_ssfx_bloom1.create(r2_RT_ssfx_bloom1, w / 2.0f, h / 2.0f, D3DFMT_A16B16G16R16F); // Bloom
-			rt_ssfx_bloom_emissive.create(r2_RT_ssfx_bloom_emissive, w, h, D3DFMT_A8R8G8B8, SampleCount); // Emissive
-			rt_ssfx_bloom_lens.create(r2_RT_ssfx_bloom_lens, w / 4.0f, h / 4.0f, D3DFMT_A8R8G8B8); // Lens
+			rt_ssfx_bloom1 = createUnique(r2_RT_ssfx_bloom1, w / 2.0f, h / 2.0f, D3DFMT_A16B16G16R16F); // Bloom
+			rt_ssfx_bloom_emissive = createUnique(r2_RT_ssfx_bloom_emissive, w, h, D3DFMT_A8R8G8B8, SampleCount); // Emissive
+			rt_ssfx_bloom_lens = createUnique(r2_RT_ssfx_bloom_lens, w / 4.0f, h / 4.0f, D3DFMT_A8R8G8B8); // Lens
 
-			rt_ssfx_bloom_tmp2.create(r2_RT_ssfx_bloom_tmp2, w / 2.0f, h / 2.0f, D3DFMT_A16B16G16R16F); // Bloom / 2
-			rt_ssfx_bloom_tmp4.create(r2_RT_ssfx_bloom_tmp4, w / 4.0f, h / 4.0f, D3DFMT_A16B16G16R16F); // Bloom / 4
-			rt_ssfx_bloom_tmp8.create(r2_RT_ssfx_bloom_tmp8, w / 8.0f, h / 8.0f, D3DFMT_A16B16G16R16F); // Bloom / 8
-			rt_ssfx_bloom_tmp16.create(r2_RT_ssfx_bloom_tmp16, w / 16.0f, h / 16.0f, D3DFMT_A16B16G16R16F); // Bloom / 16
-			rt_ssfx_bloom_tmp32.create(r2_RT_ssfx_bloom_tmp32, w / 32.0f, h / 32.0f, D3DFMT_A16B16G16R16F); // Bloom / 32
-			rt_ssfx_bloom_tmp64.create(r2_RT_ssfx_bloom_tmp64, w / 64.0f, h / 64.0f, D3DFMT_A16B16G16R16F); // Bloom / 64
+			rt_ssfx_bloom_tmp2 = createUnique(r2_RT_ssfx_bloom_tmp2, w / 2.0f, h / 2.0f, D3DFMT_A16B16G16R16F); // Bloom / 2
+			rt_ssfx_bloom_tmp4 = createUnique(r2_RT_ssfx_bloom_tmp4, w / 4.0f, h / 4.0f, D3DFMT_A16B16G16R16F); // Bloom / 4
+			rt_ssfx_bloom_tmp8 = createUnique(r2_RT_ssfx_bloom_tmp8, w / 8.0f, h / 8.0f, D3DFMT_A16B16G16R16F); // Bloom / 8
+			rt_ssfx_bloom_tmp16 = createUnique(r2_RT_ssfx_bloom_tmp16, w / 16.0f, h / 16.0f, D3DFMT_A16B16G16R16F); // Bloom / 16
+			rt_ssfx_bloom_tmp32 = createUnique(r2_RT_ssfx_bloom_tmp32, w / 32.0f, h / 32.0f, D3DFMT_A16B16G16R16F); // Bloom / 32
+			rt_ssfx_bloom_tmp64 = createUnique(r2_RT_ssfx_bloom_tmp64, w / 64.0f, h / 64.0f, D3DFMT_A16B16G16R16F); // Bloom / 64
 
-			rt_ssfx_bloom_tmp32_2.create(r2_RT_ssfx_bloom_tmp32_2, w / 32.0f, h / 32.0f, D3DFMT_A16B16G16R16F); // Bloom / 32
-			rt_ssfx_bloom_tmp16_2.create(r2_RT_ssfx_bloom_tmp16_2, w / 16.0f, h / 16.0f, D3DFMT_A16B16G16R16F); // Bloom / 16
-			rt_ssfx_bloom_tmp8_2.create(r2_RT_ssfx_bloom_tmp8_2, w / 8.0f, h / 8.0f, D3DFMT_A16B16G16R16F); // Bloom / 8
-			rt_ssfx_bloom_tmp4_2.create(r2_RT_ssfx_bloom_tmp4_2, w / 4.0f, h / 4.0f, D3DFMT_A16B16G16R16F); // Bloom / 4
+			rt_ssfx_bloom_tmp32_2 = createUnique(r2_RT_ssfx_bloom_tmp32_2, w / 32.0f, h / 32.0f, D3DFMT_A16B16G16R16F); // Bloom / 32
+			rt_ssfx_bloom_tmp16_2 = createUnique(r2_RT_ssfx_bloom_tmp16_2, w / 16.0f, h / 16.0f, D3DFMT_A16B16G16R16F); // Bloom / 16
+			rt_ssfx_bloom_tmp8_2 = createUnique(r2_RT_ssfx_bloom_tmp8_2, w / 8.0f, h / 8.0f, D3DFMT_A16B16G16R16F); // Bloom / 8
+			rt_ssfx_bloom_tmp4_2 = createUnique(r2_RT_ssfx_bloom_tmp4_2, w / 4.0f, h / 4.0f, D3DFMT_A16B16G16R16F); // Bloom / 4
 		}
 
-		rt_ssfx_volumetric.create(r2_RT_ssfx_volumetric, w / 8.0f, h / 8.0f, D3DFMT_A16B16G16R16F); // Volumetric
-		rt_ssfx_volumetric_tmp.create(r2_RT_ssfx_volumetric_tmp, w / 8.0f, h / 8.0f, D3DFMT_A16B16G16R16F); // Volumetric
-		rt_ssfx_rain.create(r2_RT_ssfx_rain, w / 8.0f, h / 8.0f, D3DFMT_A8R8G8B8); // Rain refraction buffer
-		rt_ssfx_water_waves.create(r2_RT_ssfx_water_waves, 512, 512, D3DFMT_A8R8G8B8); // Water Waves
+		rt_ssfx_volumetric = createUnique(r2_RT_ssfx_volumetric, w / 8.0f, h / 8.0f, D3DFMT_A16B16G16R16F); // Volumetric
+		rt_ssfx_volumetric_tmp = createUnique(r2_RT_ssfx_volumetric_tmp, w / 8.0f, h / 8.0f, D3DFMT_A16B16G16R16F); // Volumetric
+		rt_ssfx_rain = createUnique(r2_RT_ssfx_rain, w / 8.0f, h / 8.0f, D3DFMT_A8R8G8B8); // Rain refraction buffer
+		rt_ssfx_water_waves = createUnique(r2_RT_ssfx_water_waves, 512, 512, D3DFMT_A8R8G8B8); // Water Waves
 
-		rt_ssfx_prevPos.create(r2_RT_ssfx_prevPos, w, h, D3DFMT_A16B16G16R16F, SampleCount);
+		rt_ssfx_prevPos = createUnique(r2_RT_ssfx_prevPos, w, h, D3DFMT_A16B16G16R16F, SampleCount);
 
-		//rt_ssfx_hud.create(r2_RT_ssfx_hud, w, h, D3DFMT_A16B16G16R16F); // Deprecated
+		//rt_ssfx_hud = createUnique(r2_RT_ssfx_hud, w, h, D3DFMT_A16B16G16R16F); // Deprecated
 
 		if (RImplementation.o.dx10_msaa)
 		{
-            rt_Generic_0_r.create(r2_RT_generic0_r, w, h, ps_r4_hdr10_on ? D3DFMT_A16B16G16R16F : D3DFMT_A8R8G8B8, SampleCount);
-            rt_Generic_1_r.create(r2_RT_generic1_r, w, h, ps_r4_hdr10_on ? D3DFMT_A16B16G16R16F : D3DFMT_A8R8G8B8, SampleCount);
+            rt_Generic_0_r = createUnique(r2_RT_generic0_r, w, h, ps_r4_hdr10_on ? D3DFMT_A16B16G16R16F : D3DFMT_A8R8G8B8, SampleCount);
+            rt_Generic_1_r = createUnique(r2_RT_generic1_r, w, h, ps_r4_hdr10_on ? D3DFMT_A16B16G16R16F : D3DFMT_A8R8G8B8, SampleCount);
 			//rt_Generic.create		      (r2_RT_generic,w,h,   D3DFMT_A8R8G8B8, 1		);
 		}
 		//	Igor: for volumetric lights
 		//rt_Generic_2.create			(r2_RT_generic2,w,h,D3DFMT_A8R8G8B8		);
 		//	temp: for higher quality blends
 		if (RImplementation.o.advancedpp)
-			rt_Generic_2.create(r2_RT_generic2, w, h, D3DFMT_A16B16G16R16F, SampleCount);
+			rt_Generic_2 = createUnique(r2_RT_generic2, w, h, D3DFMT_A16B16G16R16F, SampleCount);
 	}
 
 	s_hdr10_bloom_downsample.create(b_hdr10_bloom_downsample, "hdr10_bloom_downsample");
@@ -716,11 +892,15 @@ CRenderTarget::CRenderTarget()
 		if (RImplementation.o.nullrt) nullrt = (D3DFORMAT)MAKEFOURCC('N', 'U', 'L', 'L');
 
 		u32 size = RImplementation.o.smapsize;
-		rt_smap_depth.create(r2_RT_smap_depth, size, size, depth_format);
+		// the svp never rasterizes a shadow map, it reads the main atlas through the stock texture name
+		const bool smap_alloc = isMain || ps_r__svp_smap_alloc != 0;
+		if (smap_alloc)
+			rt_smap_depth = createUnique(r2_RT_smap_depth, size, size, depth_format);
 
 		if (RImplementation.o.dx10_minmax_sm)
 		{
-			rt_smap_depth_minmax.create(r2_RT_smap_depth_minmax, size / 4, size / 4, D3DFMT_R32F);
+			if (smap_alloc)
+				rt_smap_depth_minmax = createUnique(r2_RT_smap_depth_minmax, size / 4, size / 4, D3DFMT_R32F);
 			CBlender_createminmax TempBlender;
 			s_create_minmax_sm.create(&TempBlender, "null");
 		}
@@ -876,8 +1056,8 @@ CRenderTarget::CRenderTarget()
 		u32 fvf_filter = (u32)D3DFVF_XYZRHW | D3DFVF_TEX8 | D3DFVF_TEXCOORDSIZE4(0) | D3DFVF_TEXCOORDSIZE4(1) |
 			D3DFVF_TEXCOORDSIZE4(2) | D3DFVF_TEXCOORDSIZE4(3) | D3DFVF_TEXCOORDSIZE4(4) | D3DFVF_TEXCOORDSIZE4(5) |
 			D3DFVF_TEXCOORDSIZE4(6) | D3DFVF_TEXCOORDSIZE4(7);
-		rt_Bloom_1.create(r2_RT_bloom1, w, h, fmt);
-		rt_Bloom_2.create(r2_RT_bloom2, w, h, fmt);
+		rt_Bloom_1 = createUnique(r2_RT_bloom1, w, h, fmt);
+		rt_Bloom_2 = createUnique(r2_RT_bloom2, w, h, fmt);
 		g_bloom_build.create(fvf_build, RCache.Vertex.Buffer(), RCache.QuadIB);
 		g_bloom_filter.create(fvf_filter, RCache.Vertex.Buffer(), RCache.QuadIB);
 		s_bloom_dbg_1.create("effects\\screen_set", r2_RT_bloom1);
@@ -893,19 +1073,19 @@ CRenderTarget::CRenderTarget()
 
 	//SMAA
 	{
-		u32 w = RayLinkFsr::SceneWidth();
-		u32 h = RayLinkFsr::SceneHeight();
+		u32 w = Device.dwRenderWidth;
+		u32 h = Device.dwRenderHeight;
 
-		rt_smaa_edgetex.create(r2_RT_smaa_edgetex, w, h, D3DFMT_A8R8G8B8);
-		rt_smaa_blendtex.create(r2_RT_smaa_blendtex, w, h, D3DFMT_A8R8G8B8);
+		rt_smaa_edgetex = createUnique(r2_RT_smaa_edgetex, w, h, D3DFMT_A8R8G8B8);
+		rt_smaa_blendtex = createUnique(r2_RT_smaa_blendtex, w, h, D3DFMT_A8R8G8B8);
 
 		s_smaa.create(b_smaa, "r3\\smaa");
 	}
 
 	// TONEMAP
 	{
-		rt_LUM_64.create(r2_RT_luminance_t64, 64, 64, D3DFMT_A16B16G16R16F);
-		rt_LUM_8.create(r2_RT_luminance_t8, 8, 8, D3DFMT_A16B16G16R16F);
+		rt_LUM_64 = createUnique(r2_RT_luminance_t64, 64, 64, D3DFMT_A16B16G16R16F);
+		rt_LUM_8 = createUnique(r2_RT_luminance_t8, 8, 8, D3DFMT_A16B16G16R16F);
 		s_luminance.create(b_luminance, "r2\\luminance");
 		f_luminance_adapt = 0.5f;
 
@@ -916,12 +1096,12 @@ CRenderTarget::CRenderTarget()
 		for (u32 it = 0; it < 2; it++)
 		{
 			shared_str name; name.printf("%s_%d", r2_RT_luminance_pool, it);
-			rt_LUM_pool[it].create(name.c_str(), 1, 1, D3DFMT_R32F);
+			rt_LUM_pool[it] = createUnique(name.c_str(), 1, 1, D3DFMT_R32F);
 
 			FLOAT ColorRGBA[4] = { 127.0f / 255.0f, 127.0f / 255.0f, 127.0f / 255.0f, 127.0f / 255.0f };
 			HW.pContext->ClearRenderTargetView(rt_LUM_pool[it]->pRT, ColorRGBA);
 		}
-		u_setrt(RayLinkFsr::SceneWidth(), RayLinkFsr::SceneHeight(), HW.pBaseRT,NULL,NULL, HW.pBaseZB);
+		u_setrt(Device.dwRenderWidth, Device.dwRenderHeight, HW.pBaseRT,NULL,NULL, HW.pBaseZB);
 	}
 
 	// HBAO
@@ -931,24 +1111,24 @@ CRenderTarget::CRenderTarget()
 		u32 h = 0;
 		if (RImplementation.o.ssao_half_data)
 		{
-			w = RayLinkFsr::SceneWidth() / 2;
-			h = RayLinkFsr::SceneHeight() / 2;
+			w = Device.dwRenderWidth / 2;
+			h = Device.dwRenderHeight / 2;
 		}
 		else
 		{
-			w = RayLinkFsr::SceneWidth();
-			h = RayLinkFsr::SceneHeight();
+			w = Device.dwRenderWidth;
+			h = Device.dwRenderHeight;
 		}
 
 		D3DFORMAT fmt = HW.Caps.id_vendor == 0x10DE ? D3DFMT_R32F : D3DFMT_R16F;
-		rt_half_depth.create(r2_RT_half_depth, w, h, fmt);
+		rt_half_depth = createUnique(r2_RT_half_depth, w, h, fmt);
 
 		s_ssao.create(b_ssao, "r2\\ssao");
 	}
 
 	//if (RImplementation.o.ssao_blur_on)
 	//{
-	//	u32		w = Device.dwWidth, h = Device.dwHeight;
+	//	u32		w = Device.dwRenderWidth, h = Device.dwRenderHeight;
 	//	rt_ssao_temp.create			(r2_RT_ssao_temp, w, h, D3DFMT_G16R16F, SampleCount);
 	//	s_ssao.create				(b_ssao, "r2\\ssao");
 
@@ -966,8 +1146,8 @@ CRenderTarget::CRenderTarget()
 	// HDAO
 	if (RImplementation.o.ssao_hdao && RImplementation.o.ssao_ultra)
 	{
-		u32 w = RayLinkFsr::SceneWidth(), h = RayLinkFsr::SceneHeight();
-		rt_ssao_temp.create(r2_RT_ssao_temp, w, h, D3DFMT_R16F, 1, true);
+		u32 w = isMain ? Device.dwRenderWidth : Width, h = isMain ? Device.dwRenderHeight : Height;
+		rt_ssao_temp = createUnique(r2_RT_ssao_temp, w, h, D3DFMT_R16F, 1, true);
 		s_hdao_cs.create(b_hdao_cs, "r2\\ssao");
 		if (RImplementation.o.dx10_msaa)
 		{
@@ -1007,23 +1187,20 @@ CRenderTarget::CRenderTarget()
 		t_envmap_0.create(r2_T_envs0);
 		t_envmap_1.create(r2_T_envs1);
 	}
+	t_reticle.create("$user$reticle"); // pip per-lens reticle texture for the scope color shader
 
 	// Build textures
 	{
 		// Testure for async sreenshots
 		{
 			D3D_TEXTURE2D_DESC desc;
-			desc.Width = Device.dwWidth;
-			desc.Height = Device.dwHeight;
+			desc.Width = m_upscale_output_w; // copy of the backbuffer
+			desc.Height = m_upscale_output_h;
 			desc.MipLevels = 1;
 			desc.ArraySize = 1;
 			desc.SampleDesc.Count = 1;
 			desc.SampleDesc.Quality = 0;
-#ifdef RAYLINK_DX12
-			desc.Format = HW.m_ChainDesc.Format;
-#else
 			desc.Format = DXGI_FORMAT_R8G8B8A8_SNORM;
-#endif
 			desc.Usage = D3D_USAGE_STAGING;
 			desc.BindFlags = 0;
 			desc.CPUAccessFlags = D3D_CPU_ACCESS_READ;
@@ -1054,7 +1231,7 @@ CRenderTarget::CRenderTarget()
 			desc.CPUAccessFlags = 0;
 			desc.MiscFlags = 0;
 
-			D3D_SUBRESOURCE_DATA subData;
+			D3D_SUBRESOURCE_DATA subData = {};
 
 			subData.pSysMem = tempData;
 			subData.SysMemPitch = desc.Width * 2;
@@ -1174,7 +1351,7 @@ CRenderTarget::CRenderTarget()
 			desc.CPUAccessFlags = 0;
 			desc.MiscFlags = 0;
 
-			D3D_SUBRESOURCE_DATA subData[TEX_jitter_count];
+			D3D_SUBRESOURCE_DATA subData[TEX_jitter_count] = {};
 
 			for (int it = 0; it < TEX_jitter_count - 1; it++)
 			{
@@ -1280,20 +1457,32 @@ CRenderTarget::CRenderTarget()
 			{
 				//	Autogen mipmaps
 				desc.MipLevels = 0;
-#ifdef RAYLINK_DX12
-                R_CHK(dx12::scene::PointMips(*HW.pDevice, desc, subData[0].pSysMem,
-                    subData[0].SysMemPitch, &t_noise_surf_mipped));
-#else
-                R_CHK(HW.pDevice->CreateTexture2D(&desc, 0, &t_noise_surf_mipped));
-#endif
+				R_CHK(HW.pDevice->CreateTexture2D(&desc, 0, &t_noise_surf_mipped));
 				t_noise_mipped = dxRenderDeviceRender::Instance().Resources->_CreateTexture(r2_jitter_mipped);
 				t_noise_mipped->surface_set(t_noise_surf_mipped);
 
-#ifndef RAYLINK_DX12
 				//	Update texture. Generate mips.
 
 				HW.pContext->CopySubresourceRegion(t_noise_surf_mipped, 0, 0, 0, 0, t_noise_surf[0], 0, 0);
 
+#ifdef USE_DX12
+				// No D3DX11: the mips point-filtered on the CPU from the level 0 data, as D3DX10_FILTER_POINT
+				xr_vector<u32> mip_src, mip_dst;
+				mip_src.assign(tempData[0], tempData[0] + TEX_jitter * TEX_jitter);
+				u32 mip_w = TEX_jitter, mip_h = TEX_jitter;
+				for (UINT level = 1; mip_w > 1 || mip_h > 1; level++)
+				{
+					const u32 dw = _max(mip_w / 2, 1u), dh = _max(mip_h / 2, 1u);
+					mip_dst.resize(dw * dh);
+					for (u32 y = 0; y < dh; y++)
+						for (u32 x = 0; x < dw; x++)
+							mip_dst[y * dw + x] = mip_src[_min(y * 2, mip_h - 1) * mip_w + _min(x * 2, mip_w - 1)];
+					HW.pContext->UpdateSubresource(t_noise_surf_mipped, level, nullptr, mip_dst.data(), UINT(dw * sizeof(u32)), 0);
+					mip_src.swap(mip_dst);
+					mip_w = dw;
+					mip_h = dh;
+				}
+#else
 				D3DX11FilterTexture(HW.pContext, t_noise_surf_mipped, 0, D3DX10_FILTER_POINT);
 #endif
 			}
@@ -1309,13 +1498,160 @@ CRenderTarget::CRenderTarget()
 	s_menu.create("distort");
 	g_menu.create(FVF::F_TL, RCache.Vertex.Buffer(), RCache.QuadIB);
 
+	// Upscaler: depth readable by the upscaler, upscaled color and the final pass reading it
+	if (m_upscale_enabled)
+	{
+		rt_upscale_depth.create(r4_RT_upscale_depth, m_upscale_render_w, m_upscale_render_h, D3DFMT_D24S8);
+		rt_upscale_output.create(r4_RT_upscale_output, m_upscale_output_w, m_upscale_output_h, D3DFMT_A16B16G16R16F, 1, true);
+		rt_upscale_overlay.create(r4_RT_upscale_overlay, m_upscale_output_w, m_upscale_output_h, D3DFMT_A16B16G16R16F, 1);
+		extern int ps_r4_upscaler_scope_late;
+		if (ps_r4_upscaler_scope_late)
+		{
+			rt_upscale_lens_src.create("$user$nextray_lens_src", m_upscale_output_w, m_upscale_output_h, D3DFMT_A16B16G16R16F, 1);
+			rt_upscale_lens_depth.create("$user$nextray_lens_depth", m_upscale_output_w, m_upscale_output_h, D3DFMT_D24S8);
+		}
+		b_postprocess_upscaled = xr_new<CBlender_postprocess_upscaled>();
+		s_postprocess_upscaled.create(b_postprocess_upscaled, "r4\\postprocess_upscaled");
+
+		Device.dwRenderWidth = m_upscale_output_w;
+		Device.dwRenderHeight = m_upscale_output_h;
+	}
+	if (isMain) g_svp_keep_main_prev = m_upscale_enabled;
+
+	// Sample scene textures as sharp as at output resolution (NVIDIA and AMD recommend log2(render / output)),
+	// applied by phase_scene_begin
+	if (isMain) r__upscaler_mip_bias = m_upscale_enabled ? log2f(float(m_upscale_render_w) / float(m_upscale_output_w)) : 0.f;
+
 	//
-	dwWidth = RayLinkFsr::SceneWidth();
-	dwHeight = RayLinkFsr::SceneHeight();
+	dwWidth = Device.dwRenderWidth;
+	dwHeight = Device.dwRenderHeight;
+	if (!isMain) { Device.dwRenderWidth = savedRenderWidth; Device.dwRenderHeight = savedRenderHeight; }
+}
+
+void upscale_mask_release();
+
+int ps_r4_post_pingpong = 1;
+
+void CRenderTarget::post_chain_begin()
+{
+	// The scope uses separate shader aliases. Keep their surfaces stable throughout post-processing.
+	m_post_chain = this == RImplementation.TargetMain && ps_r4_post_pingpong &&
+		!RImplementation.o.dx10_msaa && rt_Color->dwWidth == rt_Generic_0->dwWidth &&
+		rt_Color->dwHeight == rt_Generic_0->dwHeight && rt_Color->fmt == rt_Generic_0->fmt;
+	m_post_swaps = 0;
+}
+
+// Exchanges the GPU resources (and sizes) of two render targets; their names, and so the shaders that bind them by
+// name, stay. The backend forgets both textures' bindings so their next use binds the exchanged views
+static void swap_rt_resources(CRT* a, CRT* b)
+{
+	std::swap(a->pSurface, b->pSurface);
+	std::swap(a->pRT, b->pRT);
+	std::swap(a->pZRT, b->pZRT);
+	std::swap(a->pUAView, b->pUAView);
+	std::swap(a->dwWidth, b->dwWidth);
+	std::swap(a->dwHeight, b->dwHeight);
+	a->pTexture->surface_swap(*b->pTexture);
+	RCache.forget_texture(&*a->pTexture);
+	RCache.forget_texture(&*b->pTexture);
+}
+
+void CRenderTarget::post_result(ref_rt& dest)
+{
+	if (!m_post_chain || &dest != &rt_Color)
+	{
+		// Through the textures, as before the post chain: after an upscaler (phase_screen_overlays_upscaled)
+		// rt_Generic_0's texture is the upscaled image and dest the output sized overlay target, while
+		// rt_Generic_0->pSurface stays the render resolution one (copying there lost the overlay: a red screen with
+		// night vision under FSR)
+		ID3DBaseTexture* to = rt_Generic_0->pTexture->surface_get();
+		ID3DBaseTexture* from = dest->pTexture->surface_get();
+		HW.pContext->CopyResource(to, from);
+		_RELEASE(to);
+		_RELEASE(from);
+		return;
+	}
+	swap_rt_resources(&*rt_Generic_0, &*rt_Color);
+	m_post_swaps++;
+}
+
+int ps_r4_upscaler_nvg_blur = 1;
+
+bool CRenderTarget::upscale_blur_targets()
+{
+	const u32 w = m_upscale_output_w, h = m_upscale_output_h;
+	if (w < 16 || h < 16)
+		return false;
+	if (m_blur_out[0] && m_blur_out_w == w && m_blur_out_h == h)
+		return true;
+	static const char* names[6] = { "$user$blur_h_2_out", "$user$blur_2_out", "$user$blur_h_4_out", "$user$blur_4_out",
+		"$user$blur_h_8_out", "$user$blur_8_out" };
+	for (u32 i = 0; i < 6; i++)
+	{
+		const u32 div = 2u << (i / 2);
+		m_blur_out[i].destroy();
+		m_blur_out[i].create(names[i], w / div, h / div, D3DFMT_A8R8G8B8);
+	}
+	m_blur_out_w = w;
+	m_blur_out_h = h;
+	return true;
+}
+
+int ps_r4_upscaler_nvg_res = 1;
+
+bool CRenderTarget::upscale_position_target()
+{
+	const u32 w = m_upscale_output_w, h = m_upscale_output_h;
+	if (w < 16 || h < 16)
+		return false;
+	if (m_position_out && m_position_out->dwWidth == w && m_position_out->dwHeight == h)
+		return true;
+	m_position_out.destroy();
+	m_position_out.create("$user$position_out", w, h, D3DFMT_A16B16G16R16F);
+	return !!m_position_out;
+}
+
+void CRenderTarget::swap_position_target() { swap_rt_resources(&*rt_Position, &*m_position_out); }
+
+void CRenderTarget::swap_blur_targets()
+{
+	ref_rt* blur[6] = { &rt_blur_h_2, &rt_blur_2, &rt_blur_h_4, &rt_blur_4, &rt_blur_h_8, &rt_blur_8 };
+	for (u32 i = 0; i < 6; i++)
+		swap_rt_resources(&**blur[i], &*m_blur_out[i]);
+}
+
+// Both targets end the chain holding the result, on their own resources (the same state as after the copies)
+void CRenderTarget::post_chain_end()
+{
+	if (m_post_chain && m_post_swaps)
+	{
+		HW.pContext->CopyResource(rt_Color->pSurface, rt_Generic_0->pSurface);
+		if (m_post_swaps & 1)
+		{
+			m_post_chain = true;
+			post_result(rt_Color); // back to their own resources, both now hold the result
+		}
+	}
+	m_post_chain = false;
+	m_post_swaps = 0;
+}
+
+ref_rt& CRenderTarget::overlay_target()
+{
+	if (m_overlay_target)
+		return *m_overlay_target;
+	return RImplementation.o.dx10_msaa ? rt_Generic : rt_Color;
 }
 
 CRenderTarget::~CRenderTarget()
 {
+	upscale_end_scene();
+	upscale_mask_release();
+	if (m_upscaler)
+		m_upscaler->ReleaseFeature();
+	g_svp_keep_main_prev = false;
+	xr_delete(b_postprocess_upscaled);
+
 	_RELEASE(t_ss_async);
 
 	// Textures
@@ -1460,8 +1796,8 @@ void CRenderTarget::reset_light_marker(bool bResetStencil)
 	if (bResetStencil)
 	{
 		u32 Offset;
-		float _w = float(RayLinkFsr::SceneWidth());
-		float _h = float(RayLinkFsr::SceneHeight());
+		float _w = float(Device.dwRenderWidth);
+		float _h = float(Device.dwRenderHeight);
 		u32 C = color_rgba(255, 255, 255, 255);
 		float eps = 0;
 		float _dw = 0.5f;

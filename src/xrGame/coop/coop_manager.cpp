@@ -298,7 +298,7 @@ const char* Manager::build_id()
 	// (engine version, "p" protocol, compile date and time: the build mismatch refusal shows both sides' ids).
 	static string128 id = "";
 	if (!id[0])
-		xr_sprintf(id, "%s p%u %s %s", RAYLINK_ENGINE_VERSION, kProtocolVersion, __DATE__, __TIME__);
+		xr_sprintf(id, "%s p%u %s %s", RAYLINK_ENGINE_VERSION, kProtocolVersion, RAYLINK_COOP_BUILD_DATE, RAYLINK_COOP_BUILD_TIME);
 	return id;
 }
 

@@ -10,9 +10,6 @@ R_tree::R_tree()
 
 void R_tree::unmap()
 {
-#ifdef RAYLINK_DX12
-	bindings.invalidate();
-#endif
 	c_m_xform_v = 0;
 	c_m_xform = 0;
 	c_consts = 0;

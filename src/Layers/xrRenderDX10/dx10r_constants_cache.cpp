@@ -1,15 +1,10 @@
 #include "stdafx.h"
 #pragma hdrstop
-#ifdef RAYLINK_DX12
-#include "../xrRenderDX12/ConstantBindings.h"
-#include "../xrRenderDX12/Scene/Context.h"
-#endif
 
 #include "../xrRender/r_constants_cache.h"
 
 dx10ConstantBuffer& R_constants::GetCBuffer(R_constant* C, BufferType BType)
 {
-	PROF_EVENT("R_constants::GetCBuffer");
 	if (BType == BT_PixelBuffer)
 	{
 		//	Decode index
@@ -76,44 +71,9 @@ dx10ConstantBuffer& R_constants::GetCBuffer(R_constant* C, BufferType BType)
 void R_constants::flush_cache()
 {
 	PROF_EVENT("R_constants::flush_cache");
-#ifdef RAYLINK_DX12
-    dx12::BindAll(RCache, HW.pContext); // coop: restore active slots after handlers and direct context users
-#else
-	for (int i = 0; i < CBackend::MaxCBuffers; ++i)
-	{
-		if (RCache.m_aVertexConstants[i])
-		{
-			RCache.m_aVertexConstants[i]->Flush();
-		}
-
-		if (RCache.m_aPixelConstants[i])
-		{
-			RCache.m_aPixelConstants[i]->Flush();
-		}
-
-		if (RCache.m_aGeometryConstants[i])
-		{
-			RCache.m_aGeometryConstants[i]->Flush();
-		}
-
-#ifdef USE_DX11
-		if (RCache.m_aHullConstants[i])
-		{
-			RCache.m_aHullConstants[i]->Flush();
-		}
-
-		if (RCache.m_aDomainConstants[i])
-		{
-			RCache.m_aDomainConstants[i]->Flush();
-		}
-
-		if (RCache.m_aComputeConstants[i])
-		{
-			RCache.m_aComputeConstants[i]->Flush();
-		}
-#endif
-	}
-#endif
+	// Only the buffers bound now (listed by set_Constants), instead of every slot of every stage
+	for (u32 i = 0; i < RCache.m_bound_cbuffers_count; ++i)
+		RCache.m_bound_cbuffers[i]->Flush();
 }
 
 /*

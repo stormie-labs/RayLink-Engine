@@ -1,5 +1,4 @@
 #include "stdafx.h"
-#include "../RayLinkFsr/Scene.h"
 
 void CRenderTarget::phase_rain()
 {
@@ -17,8 +16,8 @@ void CRenderTarget::phase_ssfx_rain()
 	u32 Offset = 0;
 	u32 C = color_rgba(0, 0, 0, 255);
 
-	float w = float(RayLinkFsr::SceneWidth());
-	float h = float(RayLinkFsr::SceneHeight());
+	float w = float(Device.dwRenderWidth);
+	float h = float(Device.dwRenderHeight);
 
 	set_viewport_size(HW.pContext, w / 8.0f, h / 8.0f);
 

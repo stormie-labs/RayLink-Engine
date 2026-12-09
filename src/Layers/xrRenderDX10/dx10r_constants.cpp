@@ -13,9 +13,6 @@
 #include "../xrRender/dxRenderDeviceRender.h"
 
 #include "../xrRenderDX10/dx10ConstantBuffer.h"
-#ifdef RAYLINK_DX12
-#include "../xrRenderDX12/Failure.h"
-#endif
 
 IC bool p_sort(ref_constant C1, ref_constant C2)
 {
@@ -377,38 +374,40 @@ BOOL R_constant_table::parse(void* _desc, u32 destination)
 		//	Parse single constant table
 		ID3DShaderReflectionConstantBuffer* pTable = 0;
 
+		u16 realBuf = 0;
 		for (u16 iBuf = 0; iBuf < ShaderDesc.ConstantBuffers; ++iBuf)
 		{
 			pTable = pReflection->GetConstantBufferByIndex(iBuf);
 			if (pTable)
 			{
-				u32 slot = iBuf;
-#ifdef RAYLINK_DX12
-				// coop: reflection order can differ from the b-register used by the root table.
-				D3D_SHADER_BUFFER_DESC buffer{};
-				dx12::Require(pTable->GetDesc(&buffer), "Reflect constant buffer");
-				if (buffer.Type != D3D_CT_CBUFFER) continue;
-				D3D_SHADER_INPUT_BIND_DESC binding{};
-				dx12::Require(pReflection->GetResourceBindingDescByName(buffer.Name, &binding), "Reflect constant slot");
-				if (binding.Type != D3D_SIT_CBUFFER || binding.BindCount != 1 || binding.BindPoint >= CBackend::MaxCBuffers)
-					dx12::Require(E_INVALIDARG, "Unsupported constant slot");
-				slot = binding.BindPoint;
-#endif
+				// a structured buffer reflects its element layout as a pseudo cbuffer
+				// only real cbuffers parse and bind
+				D3D_SHADER_BUFFER_DESC BufDesc;
+				pTable->GetDesc(&BufDesc);
+				if (BufDesc.Type != D3D_CT_CBUFFER)
+				{
+					// reflection drops after parse so keep the declared detail record size now
+					if (BufDesc.Name && 0 == xr_strcmp(BufDesc.Name, "dt_instances"))
+						dt_instance_size = u16(BufDesc.Size);
+					continue;
+				}
+
 				//	Encode buffer index into destination
 				u32 updatedDest = destination;
-				updatedDest |= slot << dest_to_shift_value(destination); /*((destination&RC_dest_pixel)
+				updatedDest |= realBuf << dest_to_shift_value(destination); /*((destination&RC_dest_pixel)
 					? RC_dest_pixel_cb_index_shift : (destination&RC_dest_vertex)
 					? RC_dest_vertex_cb_index_shift : RC_dest_geometry_cb_index_shift);*/
 
 				//	Encode bind dest (pixel/vertex buffer) and bind point index
-				u32 uiBufferIndex = slot;
-				uiBufferIndex |= dest_to_cbuf_type(destination); /*(destination&RC_dest_pixel) 
+				u32 uiBufferIndex = realBuf;
+				uiBufferIndex |= dest_to_cbuf_type(destination); /*(destination&RC_dest_pixel)
 					? CB_BufferPixelShader : (destination&RC_dest_vertex)
 					? CB_BufferVertexShader : CB_BufferGeometryShader;*/
 
 				parseConstants(pTable, updatedDest);
 				ref_cbuffer tempBuffer = dxRenderDeviceRender::Instance().Resources->_CreateConstantBuffer(pTable);
 				m_CBTable.push_back(cb_table_record(uiBufferIndex, tempBuffer));
+				++realBuf;
 			}
 		}
 	}

@@ -112,6 +112,11 @@ inline Need need_of(Msg type)
 	case Msg::PlayerEquip: // periodic refresh and a resend at every join
 	case Msg::PlayerAnim:
 	case Msg::PlayerShot:
+	case Msg::VoiceFrame: // voice from a world that has been replaced is stale
+	case Msg::VoiceRadioState:
+	case Msg::VoiceRadioSync:
+	case Msg::VoiceRadioTrunk:
+	case Msg::VoiceRadioDelivery:
 	case Msg::PlayerGrenade:
 	case Msg::PlayerHit: // a hit of a world that is gone must not hurt the next one
 	case Msg::EntitySnapshot: // unreliable lane
@@ -133,8 +138,6 @@ inline Need need_of(Msg type)
 	case Msg::LevelXferDown: // the world server repeats it until it is acknowledged
 	case Msg::LevelBrain: // 1 Hz, the next one replaces it
 	case Msg::LevelHash: // every 10 s
-	case Msg::VoiceFrame:
-	case Msg::VoiceAudio: // a frame of an unloaded level is stale
 	case Msg::VehicleInput: // the driver sends his keys again at a change and every 200 ms
 	case Msg::VehicleState: // the decider sends a car's state again; a car of a world that is gone is nobody's
 	case Msg::LevelResync: return Need::Drop;

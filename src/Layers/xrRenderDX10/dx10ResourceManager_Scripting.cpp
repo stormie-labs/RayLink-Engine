@@ -16,8 +16,6 @@
 
 #include	"../xrRender/dxRenderDeviceRender.h"
 
-#include "../xrRender/coop/shader_adapter_dispatch.h" // coop: renderer-VM extension ownership
-
 using namespace luabind;
 
 #ifdef	DEBUG
@@ -467,7 +465,6 @@ void CResourceManager::LS_Load()
 		]
 	];
 
-	shader_adapters::install(LSVM); // coop: material extensions stay outside mod sources
 	// load shaders
 	xr_vector<char*>* folder = FS.file_list_open("$game_shaders$", ::Render->getShaderPath(),
 	                                             FS_ListFiles | FS_RootOnly);
@@ -630,9 +627,17 @@ ShaderElement* CBlender_Compile::_lua_Compile(LPCSTR namesp, LPCSTR name)
 	LPCSTR t_1 = (L_textures.size() > 1) ? *L_textures[1] : "null";
 	LPCSTR t_d = detail_texture ? detail_texture : "null";
 	lua_State* LSVM = dxRenderDeviceRender::Instance().Resources->LSVM;
+	object shader = get_globals(LSVM)[namesp];
+	functor<void> element = object_cast<functor<void>>(shader[name]);
 	bool bFirstPass = false;
 	adopt_compiler ac = adopt_compiler(this, bFirstPass);
-	shader_adapters::compile(LSVM, namesp, name, ac, t_0, t_1, t_d); // coop: preserve the original element
+	element(ac, t_0, t_1, t_d);
+
+	// pip auto-flag the 3DSS reflex reticle blenders as scopelense(10) so the engine routes them through
+	// draw_reflex (the GAMMA 4.17 3DSS port dropped the flag), reticle variants only and only if unset
+	if (E.flags.iScopeLense == 0 && namesp && strstr(namesp, "models_reflex_reticle") == namesp)
+		E.flags.iScopeLense = 10;
+
 	r_End();
 	ShaderElement* _r = dxRenderDeviceRender::Instance().Resources->_CreateElement(E);
 	return _r;

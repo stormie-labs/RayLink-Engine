@@ -22,8 +22,20 @@ public:
 		R_ASSERT(name && name[0]);
 		fName = name;
 		VerifyPath(fName.c_str());
-		hf = _fsopen(fName.c_str(), "wb", exclusive ? SH_DENYWR : SH_DENYNO);
-		if (!hf) Msg("!Can't write file '%s': %s", name, strerror(errno));
+		if (exclusive)
+		{
+			int handle = _sopen(fName.c_str(),_O_WRONLY | _O_TRUNC | _O_CREAT | _O_BINARY,SH_DENYWR);
+            if (handle==-1)
+                Msg("!Can't create file: '%s'. Error: '%s'.", fName.c_str(), _sys_errlist[errno]);
+			else // Anomaly Coop: _fdopen(-1) ends in the CRT's invalid parameter handler: a file mapped by another process of this game
+				hf = _fdopen(handle, "wb");
+		}
+		else
+		{
+			hf = fopen(fName.c_str(), "wb");
+			if (hf == 0)
+				Msg("!Can't write file: '%s'. Error: '%s'.", fName.c_str(), _sys_errlist[errno]);
+		}
 	}
 
 	virtual ~CFileWriter()

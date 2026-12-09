@@ -8,7 +8,6 @@
 
 #if defined(USE_DX11)
 #include <d3d11_4.h>
-#include "../xrRenderDX10/RenderTypes.h"
 #include <dxgi1_4.h>
 #endif
 
@@ -72,12 +71,27 @@ public:
     IDXGIFactory2*          m_pFactory; //  DXGI factory
 	IDXGIAdapter1*			m_pAdapter;	//	pD3D equivalent
 	IDXGIOutput*			m_pOutput;	//	the output we render to (belongs to m_pAdapter)
-	r4gpu::Device1*			pDevice;	//	combine with DX9 pDevice via typedef
-	r4gpu::DeviceContext1*   pContext;	//	combine with DX9 pDevice via typedef
+#if defined(USE_DX12)
+	dx12::Device*			pDevice;
+	dx12::Context*			pContext;
+	IDXGISwapChain1*        m_pSwapChain;	//	on the D3D12 queue; its buffers are wrapped by pDevice
+	dx12::RenderTargetView*	pBaseRT;	//	follows the swap chain's current buffer
+	dx12::DepthStencilView*	pBaseZB;
+	dx12::RenderTargetView* secret_pBaseRT = nullptr;
+	dx12::DepthStencilView* secret_pBaseZB = nullptr;
+	dx12::Context*			pAnnotation;	//	PIX events on the command list
+#else
+	ID3D11Device1*			pDevice;	//	combine with DX9 pDevice via typedef
+	ID3D11DeviceContext1*   pContext;	//	combine with DX9 pDevice via typedef
 	IDXGISwapChain1*        m_pSwapChain;
-	r4gpu::RenderTargetView*	pBaseRT;	//	combine with DX9 pBaseRT via typedef
-	r4gpu::DepthStencilView*	pBaseZB;
+	ID3D11RenderTargetView*	pBaseRT;	//	combine with DX9 pBaseRT via typedef
+	ID3D11DepthStencilView*	pBaseZB;
+	// persistent swapchain RTV/DSV snapshotted in UpdateViews, SetActive clobbers pBaseRT per
+	// target so the main target restores from these and the SVP RT never stays bound
+	ID3D11RenderTargetView*	secret_pBaseRT = nullptr;
+	ID3D11DepthStencilView*	secret_pBaseZB = nullptr;
 	ID3DUserDefinedAnnotation* pAnnotation;
+#endif
 
 	CHWCaps					Caps;
 
@@ -88,6 +102,20 @@ public:
 	bool							m_bUsePerfhud;
 	D3D_FEATURE_LEVEL				FeatureLevel;
 	bool 							m_SupportsVRR; // whether we can use DXGI_PRESENT_ALLOW_TEARING etc.
+	// Frame pacing (r4_frame_pacing.h): the swap chain created with DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT
+	// (r4_swap_wait, windowed and borderless modes) and its waitable object, nullptr without
+	bool							m_FrameLatencyWaitable = false;
+#ifdef USE_DX12
+	u32								m_FrameGenChainMode = 0;
+#endif
+	HANDLE							m_hFrameLatency = nullptr;
+	bool							m_FrameWaitOwed = false; // a wait is due before the next Present (one per frame)
+	UINT	SwapChainFlags() const;
+	DXGI_FORMAT SwapChainFormat() const; // 10 bits with HDR10 (r4_hdr10_on) or HDR output (r4_hdr_output, DX12)
+	void	CreateSwapChain();  // from m_ChainDesc / m_ChainDescFullscreen, with the color space and the frame latency
+	void	DestroySwapChain();
+	void	SetupFrameLatency(); // r4_frame_latency on the swap chain (waitable) or the DXGI device
+	float	WaitFrameLatency(); // when a wait is due: blocks until the display queue has room; the ms spent
 #elif defined(USE_DX10)
 public:
 	IDXGIAdapter*			m_pAdapter;	//	pD3D equivalent

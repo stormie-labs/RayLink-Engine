@@ -7,6 +7,10 @@
 
 using dx10StateUtils::operator==;
 
+// fps audit tally, one shared counter across every shader-stage sampler apply, read by the overlay
+extern int ps_r__svp_stats;
+extern u32 svp_stats_sampler_set;
+
 dx10SamplerStateCache SSManager;
 
 dx10SamplerStateCache::dx10SamplerStateCache():
@@ -69,9 +73,6 @@ void dx10SamplerStateCache::ClearStateArray()
 	for (u32 i = 0; i < m_StateArray.size(); ++i)
 	{
 		_RELEASE(m_StateArray[i].m_pState);
-#ifdef RAYLINK_DX12
-		m_StateArray[i].geometry.Reset(); // coop: release the variant with its base sampler
-#endif
 	}
 
 	m_StateArray.clear_not_free();
@@ -107,6 +108,7 @@ void dx10SamplerStateCache::VSApplySamplers(HArray& samplers)
 	u32 uiMin;
 	u32 uiMax;
 	PrepareSamplerStates(samplers, pSS, m_aVSSamplers, uiMin, uiMax);
+	if (ps_r__svp_stats) ++svp_stats_sampler_set;
 	HW.pContext->VSSetSamplers(uiMin, uiMax - uiMin + 1, &pSS[uiMin]);
 }
 
@@ -116,9 +118,7 @@ void dx10SamplerStateCache::PSApplySamplers(HArray& samplers)
 	u32 uiMin;
 	u32 uiMax;
 	PrepareSamplerStates(samplers, pSS, m_aPSSamplers, uiMin, uiMax);
-#ifdef RAYLINK_DX12
-	RayLinkFsr::ApplyGeometrySamplers(HW.pDevice, m_StateArray, samplers, pSS, m_uiMipLODBias, dx10_state_create_failed); // coop: select geometry variants
-#endif
+	if (ps_r__svp_stats) ++svp_stats_sampler_set;
 	HW.pContext->PSSetSamplers(uiMin, uiMax - uiMin + 1, &pSS[uiMin]);
 }
 
@@ -128,6 +128,7 @@ void dx10SamplerStateCache::GSApplySamplers(HArray& samplers)
 	u32 uiMin;
 	u32 uiMax;
 	PrepareSamplerStates(samplers, pSS, m_aGSSamplers, uiMin, uiMax);
+	if (ps_r__svp_stats) ++svp_stats_sampler_set;
 	HW.pContext->GSSetSamplers(uiMin, uiMax - uiMin + 1, &pSS[uiMin]);
 }
 
@@ -138,6 +139,7 @@ void dx10SamplerStateCache::HSApplySamplers(HArray& samplers)
 	u32 uiMin;
 	u32 uiMax;
 	PrepareSamplerStates(samplers, pSS, m_aHSSamplers, uiMin, uiMax);
+	if (ps_r__svp_stats) ++svp_stats_sampler_set;
 	HW.pContext->HSSetSamplers(uiMin, uiMax - uiMin + 1, &pSS[uiMin]);
 }
 
@@ -147,6 +149,7 @@ void dx10SamplerStateCache::DSApplySamplers(HArray& samplers)
 	u32 uiMin;
 	u32 uiMax;
 	PrepareSamplerStates(samplers, pSS, m_aDSSamplers, uiMin, uiMax);
+	if (ps_r__svp_stats) ++svp_stats_sampler_set;
 	HW.pContext->DSSetSamplers(uiMin, uiMax - uiMin + 1, &pSS[uiMin]);
 }
 
@@ -156,6 +159,7 @@ void dx10SamplerStateCache::CSApplySamplers(HArray& samplers)
 	u32 uiMin;
 	u32 uiMax;
 	PrepareSamplerStates(samplers, pSS, m_aCSSamplers, uiMin, uiMax);
+	if (ps_r__svp_stats) ++svp_stats_sampler_set;
 	HW.pContext->CSSetSamplers(uiMin, uiMax - uiMin + 1, &pSS[uiMin]);
 }
 #endif
@@ -178,9 +182,6 @@ void dx10SamplerStateCache::SetMaxAnisotropy(u32 uiMaxAniso)
 		if (!rec.m_pState)
 			continue;
 
-#ifdef RAYLINK_DX12
-		rec.geometry.Reset(); // coop: invalidate before replacing the base sampler
-#endif
 		rec.m_pState->GetDesc(&desc);
 
 		//	MaxAnisitropy is reset by ValidateState if not aplicable
@@ -213,9 +214,6 @@ void dx10SamplerStateCache::SetMipLODBias(float uiMipLODBias)
         if (!rec.m_pState) // coop: its create failed (as in SetMaxAnisotropy)
             continue;
 
-#ifdef RAYLINK_DX12
-		rec.geometry.Reset(); // coop: invalidate before replacing the base sampler
-#endif
         rec.m_pState->GetDesc(&desc);
 
         desc.MipLODBias = m_uiMipLODBias;
@@ -229,6 +227,36 @@ void dx10SamplerStateCache::SetMipLODBias(float uiMipLODBias)
     }
 }
 
+
+void dx10SamplerStateCache::SetMaxAnisotropyAndMipLODBias(u32 uiMaxAniso, float fMipLODBias)
+{
+	clamp(uiMaxAniso, (u32)1, (u32)16);
+
+	if (m_uiMaxAnisotropy == uiMaxAniso && m_uiMipLODBias == fMipLODBias)
+		return;
+
+	m_uiMaxAnisotropy = uiMaxAniso;
+	m_uiMipLODBias = fMipLODBias;
+
+	for (u32 i = 0; i < m_StateArray.size(); ++i)
+	{
+		StateRecord& rec = m_StateArray[i];
+		StateDecs desc;
+
+		if (!rec.m_pState)
+			continue;
+
+		rec.m_pState->GetDesc(&desc);
+
+		desc.MaxAnisotropy = m_uiMaxAnisotropy;
+		desc.MipLODBias = m_uiMipLODBias;
+		dx10StateUtils::ValidateState(desc);
+
+		// This can cause fragmentation if called too often
+		rec.m_pState->Release();
+		CreateState(desc, &rec.m_pState);
+	}
+}
 
 void dx10SamplerStateCache::ResetDeviceState()
 {

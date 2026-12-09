@@ -13,8 +13,13 @@ public:
 
 	bool Similar(dx10ConstantBuffer& _in);
 	ID3DBuffer* GetBuffer() { return m_pBuffer; }
+	// The render (CBackend::constants_epoch) the per-frame constant handlers last wrote this buffer in. Buffers with
+	// one layout are shared by every shader using it, so a table whose buffers were all written in this render skips
+	// its per-frame handlers (CBackend::set_Constants)
+	u32 frame_written = u32(-1);
 
 	void Flush();
+	bool IsChanged() const { return m_bChanged; }
 
 	//	Set copy data into constant buffer
 	//	Plain buffer member
@@ -27,26 +32,18 @@ public:
 	void seta(R_constant* C, R_constant_load& L, u32 e, const Fvector4& A);
 
 	void* AccessDirect(R_constant_load& L, u32 DataSize);
-#ifdef RAYLINK_DX12
-	u32 MemberSize(u16 offset) const;
-	void SetVectorBanks(const R_constant_load& load, u32 stride, u32 count,
-		const Fvector4* first, const Fvector4* second);
-#endif
 
 private:
 	Fvector4* Access(u16 offset);
-#ifdef RAYLINK_DX12
-	bool Matches(u32 offset, const void* value, u32 bytes) const;
-#endif
+	// Copies data at offset; the buffer is uploaded again only when the data differs
+	void Write(u32 offset, const void* data, u32 size);
 
 private:
 	shared_str m_strBufferName;
 	D3D_CBUFFER_TYPE m_eBufferType;
 
 	//	Buffer data description
-#ifndef RAYLINK_DX12
 	u32 m_uiMembersCRC;
-#endif
 	xr_vector<D3D_SHADER_TYPE_DESC> m_MembersList;
 	xr_vector<shared_str> m_MembersNames;
 
@@ -54,10 +51,10 @@ private:
 	u32 m_uiBufferSize; //	Cache buffer size for debug validation
 	void* m_pBufferData;
 	bool m_bChanged;
-#ifdef RAYLINK_DX12
-	bool m_directAccess = false; // coop: a writable pointer can survive Flush
-	xr_vector<std::pair<u32, u32>> m_memberRanges; // reflected offset and size, in member order
-#endif
+	// Tree instancing's xr_tree_instances is only written with AccessDirect, a few trees of its 32 at a time: Flush
+	// uploads the part the last AccessDirect wrote (the shader reads no further)
+	bool m_bDirectOnly = false;
+	u32 m_uiDirectEnd = 0;
 
 	static const u32 lineSize = sizeof(Fvector4);
 

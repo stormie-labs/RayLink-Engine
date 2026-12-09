@@ -96,6 +96,7 @@ public:
 public:
 	void initFPCam();
 	void removeFPCam();
+	void OnFPCamReleased();
 
 public:
 	virtual BOOL AlwaysTheCrow() { return TRUE; }
@@ -382,7 +383,7 @@ protected:
 	void cam_SetFreelook();
 	void cam_UnsetFreelook();
 	bool CanUseFreelook();
-	float currentFOV();
+	float currentFOV(bool wantSVPFov = false); // pip wantSVPFov true returns the zoomed fov, false keeps the main view wide while the SVP zooms
 
 	// Cameras
 	CCameraBase* cameras[eacMaxCam];
@@ -500,8 +501,16 @@ public:
 	// demonized: lookout modifier
 	float m_fLookoutFactor = 1;
 
-    // verdatim: damage stagger time factor
-    float DamageStaggerTimeFactor = 1;
+	// verdatim: damage stagger time factor
+	float DamageStaggerTimeFactor = 1;
+
+	// Gamepad: the speed the stick sets, in walks of the current posture and direction (0 with keys), the run's speed
+	// in them (1 in the walk's state), how long the stick has been pushed less than a run
+	float m_pad_walks = 0.f;
+	float m_pad_run_walks = 1.f;
+	float m_pad_walk_time = 0.f;
+	// The rate the walk and run animations play at for the stick's speed, of their own (1 with keys)
+	float PadMoveAnimRate() const;
 
 public:
 	Fvector GetMovementSpeed() { return NET_SavedAccel; };
