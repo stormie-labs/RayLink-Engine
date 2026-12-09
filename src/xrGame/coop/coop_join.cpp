@@ -997,6 +997,8 @@ void on_peer_left(PeerId id)
     }
 	diag::arm_destroyed_object_stacks(); // his character and its items leave the world now
 	const u16 proxy = it->second.proxy;
+	if (g_coop_dedicated && is_world_server())
+		script::queue_callback("coop_quest_character_detached", {script::cb_int(proxy), script::cb_bool(true)});
 	world::host_park_proxy(proxy);
 	g_join.peers.erase(it);
 	take_offline(proxy); // gone from the session = gone from the world (stays in the save)

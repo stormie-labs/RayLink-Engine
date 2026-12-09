@@ -26,5 +26,6 @@ int lua_answer(lua_State* L);
 int lua_leave(lua_State* L);
 int lua_kick(lua_State* L);
 int lua_state(lua_State* L);
+int lua_quest_characters(lua_State* L);
 }
 }

@@ -10,6 +10,7 @@
 #include "xrServer_Objects_ALife_Monsters.h"
 #include <cstring>
 #include "coop_lua.h"
+#include "coop_script.h"
 #include "xrCoop/coop_consent.h"
 
 #include <algorithm>
@@ -106,12 +107,18 @@ void cancel_involving(PeerId peer)
 	}
 }
 
-void remove(PeerId peer)
+void remove(PeerId peer, bool disconnected = false)
 {
 	cancel_involving(peer);
 	const u32 id = group_of(peer);
 	if (!id)
 		return;
+	if (!disconnected)
+	{
+		const u16 character = join::proxy_of_peer(peer);
+		if (character != 0xffff)
+			script::queue_callback("coop_quest_character_detached", {script::cb_int(character), script::cb_bool(false)});
+	}
 	auto& group = groups.at(id);
 	membership.erase(peer);
 	group.members.erase(std::find(group.members.begin(), group.members.end(), peer));
@@ -387,7 +394,7 @@ void frame()
 void on_peer_left(PeerId peer)
 {
 	if (g_coop_dedicated && is_world_server())
-		remove(peer);
+		remove(peer, true);
 }
 
 void on_ready(PeerId peer)
@@ -427,6 +434,33 @@ int lua_kick(lua_State* L)
 {
 	u32 peer = 0;
 	lua_pushboolean(L, my_group && lua_api::arg_whole_u32(L, 1, kInvalidPeer - 1, peer) && send(Op::Kick, peer));
+	return 1;
+}
+
+int lua_quest_characters(lua_State* L)
+{
+	u32 peer = 0;
+	if (!g_coop_dedicated || !is_world_server() ||
+	    !lua_api::arg_whole_u32(L, 1, kInvalidPeer - 1, peer) || !present(peer))
+		return 0;
+
+	lua_newtable(L);
+	int index = 0;
+	const auto add = [&](PeerId member)
+	{
+		const u16 character = join::proxy_of_peer(member);
+		if (character != kNoId)
+		{
+			lua_pushnumber(L, character);
+			lua_rawseti(L, -2, ++index);
+		}
+	};
+	const u32 id = group_of(peer);
+	if (id)
+		for (PeerId member : groups.at(id).members)
+			add(member);
+	else
+		add(peer);
 	return 1;
 }
 

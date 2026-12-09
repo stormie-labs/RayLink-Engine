@@ -4,6 +4,7 @@
 #include "pch_script.h"
 #include "coop_story_impl.h"
 #include "coop_manager.h"
+#include "coop_levels.h"
 #include "coop_world.h"
 #include "xrCoop/coop_mode.h"
 
@@ -29,6 +30,43 @@ namespace
 
 // Personal tasks (coop.story_local_task): this machine only. Process lifetime, like addon task ids.
 constexpr size_t kMaxLocalTasks = 1024;
+
+bool alpha_allows_task(const shared_str& id, bool native_give = false)
+{
+	if (!g_coop_dedicated && !is_map_server() && !levels::split())
+		return true;
+	struct Policy
+	{
+		xr_set<shared_str> allowed;
+		bool enabled = false;
+		Policy()
+		{
+			string_path path;
+			FS.update_path(path, "$game_config$", "coop_alpha_quests.ltx");
+			if (!FS.exist(path))
+				return;
+			CInifile ini(path, TRUE, TRUE, FALSE);
+			enabled = ini.line_exist("alpha_quests", "enabled") && ini.r_bool("alpha_quests", "enabled");
+			if (enabled && ini.section_exist("allowed"))
+				for (const auto& entry : ini.r_section("allowed").Data)
+					allowed.insert(entry.first);
+		}
+	};
+	static const Policy policy;
+	if (!policy.enabled)
+		return true;
+	if (native_give)
+		return false; // The Lua request allocates the instance and its audience.
+	const std::string_view name(cs(id));
+	const auto suffix = name.rfind("dq");
+	if (suffix == std::string_view::npos)
+		return policy.allowed.count(id) != 0;
+	const auto serial = name.substr(suffix + 2);
+	if (serial.empty() || serial.front() == '0' || serial.find_first_not_of("0123456789") != std::string_view::npos)
+		return false;
+	const xr_string template_id(name.data(), suffix);
+	return policy.allowed.count(shared_str(template_id.c_str())) != 0;
+}
 } // namespace
 
 xr_set<shared_str> g_local_tasks;
@@ -494,7 +532,7 @@ void host_on_task_give(PeerId from, Reader& r)
 	const u32 timer_ttl = r.u32();
 	TaskRec rec;
 	const bool has_rec = read_task(r, rec);
-	if (!id.size() || is_local_task(id))
+	if (!id.size() || is_local_task(id) || !alpha_allows_task(id, true))
 		return; // a personal task of the host is not given out
 	++g_stats.requests_in;
 	CGameTaskManager& m = Level().GameTaskManager();
@@ -831,6 +869,8 @@ void client_reconcile(bool full)
 
 bool on_give_task(CGameTask* t, u32 time_to_complete, u32 timer_ttl)
 {
+	if (t && t->m_ID.size() && !applying_this(Kind::Task, t->m_ID) && !alpha_allows_task(t->m_ID))
+		return true;
 	if (!t || !t->m_ID.size() || !client_live())
 		return false;
 	if (is_local_task(t->m_ID))

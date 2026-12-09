@@ -279,16 +279,29 @@ function open(ticket, state, can_heal)
 	window:Open(ticket, state, can_heal)
 end
 
-function invite(id, sender)
+local pending_trade
+
+local function show_trade(id, sender)
 	if not window then window = UICoopPlayerInteraction() end
-	if window:IsShown() then window:Close() end
 	window.invite_id = id
 	window:ShowPrompt(tr("trade_invite"), sender, tr("accept"), tr("decline"))
 	window:ShowDialog(true)
 	Register_UI(WINDOW_NAME, "coop_player_interaction")
 end
 
+function invite(id, sender)
+	if window and window:IsShown() then
+		if window.party_invite_id then
+			pending_trade = { id = id, sender = sender }
+			return
+		end
+		window:Close()
+	end
+	show_trade(id, sender)
+end
+
 function dismiss_invite()
+	pending_trade = nil
 	if window and window.invite_id then
 		window.invite_id = nil
 		window:Close()
@@ -305,6 +318,12 @@ end
 function update_party(tg)
 	if tg < next_party_check and next_party_check - tg <= 250 then return end
 	next_party_check = tg + 250
+	if not coop.is_active() then pending_trade = nil end
+	if pending_trade and not (window and window:IsShown()) then
+		local invite = pending_trade
+		pending_trade = nil
+		show_trade(invite.id, invite.sender)
+	end
 	if not dedicated_party() or not coop.is_active() or not coop_mode.is_player_mirror() then return end
 	local party = coop.party_state(true)
 	if party.result == 6 then notify("party_hostile") end

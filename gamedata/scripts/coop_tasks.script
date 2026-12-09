@@ -1,0 +1,962 @@
+-- Ядро: без проверок режима (docs/MODES.md)
+--[[
+	Anomaly Coop - shared tasks in Lua (gamedata\scripts\coop_tasks.script): who took a task, who gets what its end hands
+	out, and the patches of the stock task_manager. Engine side: src\xrGame\coop\coop_story_tasks.cpp (task routing and verdicts), dispatched from coop_story.cpp.
+
+	One task manager for the whole group: the deciding process's Anomaly task_manager. The engine layer (coop_story)
+	already mirrors the engine task list (texts, targets, states, PDA spots) to every client. The task scripts do the same
+	for the Lua side and route every task decision to the host:
+
+	Client (connected, in the host's world):
+	  - task_manager:give_task / set_task_completed / set_task_failed / set_task_cancelled are sent to the
+	    host (event coop_tq) and are NOT run locally, so on-give effects, on_complete, rewards and news run
+	    exactly once, on the host. The task vars a dialog prepared in this player's
+	    pstor (fetch item, stash target, keys starting with the task id) travel with the give request.
+	  - The client never evaluates tasks (no status functors, no completion checks): its task_manager holds
+	    stubs mirrored from the host (stage, status, giver, task vars), so dialogs that read
+	    task_info[id].stage / .status / .task_giver_id offer the same turn-in and cancel options as on the
+	    host, for every task, including tasks the host gave after this client joined.
+	    A dialog script that writes stub.stage or stub.forced_status sends that to the host as well.
+	Host:
+	  - Runs the requests with Anomaly's own task_manager and remembers who took and who turned in a task.
+	    In the task callback the rewards go to the player who turned it in: money through the host
+	    ledger (coop.money_grant onto the player's character; the client only gets the news line in
+	    event coop_trw), items spawned by the host into that player's character, goodwill/faction effects
+	    keyed to that character. Console coop_share_rewards: 1 splits money equally among the online players,
+	    2 and 3 reward everyone who played, split or in full (coop_reward_group.script);
+	    items still go to the finisher.
+	  - Quest items count from any group member's inventory: fetch / stash status functors also count
+	    the other players' characters, and removing the items takes them from whoever holds them (the player
+	    who turned the task in first).
+	  - Broadcasts the Lua task state (coop_tl, on change, scanned every 0.5 s), a digest list every 10 s
+	    (coop_tl_list, in parts of 200 tasks) and the full state on request (coop_tl_req).
+	  - Group task bookkeeping in the actor's pstor (keys "drx_sl_*": givers with outstanding tasks, the
+	    current storyline task, ...) is the host's: mirrored to clients (coop_tv: the keys that changed, the whole set in
+	    parts for a sync, never an empty set for a set that got long); a client's save_var of such a key goes to the host
+	    (coop_tvd, giver counters as deltas, the rest as values), so a giver's "has a task for you" state is the same for
+	    everybody.
+	  - What a task's end does to the character of the player who turned it in (statistics, rank, reputation, faction)
+	    runs on that player's machine (coop_trw k = stat, fx), whatever coop_share_rewards says. His machine answers
+	    (coop_trw_ok); unanswered effects go out again on his next coop_tl_req.
+	  - While the host's actor is dead the stock binder stops before task_manager:update and the actor_on_update callback:
+	    a frame call (level.add_call) goes on with both, so the group's tasks do not stand still.
+	  - Messages (docs\MESSAGES.md): the host's news_manager.send_task ("new" / "updated" / "complete" / "fail" / "reversed")
+	    goes to every client as event coop_tn with the player who caused it. A client shows the stock line for its own
+	    action and for an event nobody caused, "<nick> took / completed / failed / cancelled a task" (coop_quests_news)
+	    for another player's; the host does the same for a client's action. The client's own send_task for a group
+	    task is swallowed: the engine fires the actor's task callback for the copy it applies ("new"), a second line.
+	The files:
+	  coop_tasks            this API, the task's audience, the stock task_manager patches, the guide markers, update, start
+	  coop_tasks_base       the kit the task scripts share (log, counters, payload codec, the host's state table)
+	  coop_tasks_mirror     the Lua task state: the host's scan and lists, a client's stubs, requests and shared vars
+	  coop_tasks_requests   a client's requests on the host and the host's checks of them
+	  coop_tasks_rewards    what a task's end hands out, and the effects on a player's own character
+	  coop_tasks_items      quest items of the whole group
+	  coop_tasks_news       the lines of the shared journal
+	API for scripts (any machine):
+	  coop_tasks.recipient(task_id) -> peer that would get the reward now (host only)
+	  coop_tasks.taker(task_id) -> peer that took the task (host only; 0 = the host)
+	  coop_tasks.reward_peer() -> client peer that gets the effects being run now, or nil (host only)
+	  coop_tasks.run_as(peer, fn, ...) -> runs fn as a request of that player (host: gives / turn-ins
+	    inside belong to that player)
+	  coop_tasks.with_task_owner(task_id, fn, ...) -> runs fn with the companions it adds and the effects keyed to the actor going
+	    to the player who took the task (host: items a status functor hands out, news)
+	  coop_tasks.with_recipient(peer, fn, ...) -> the same for a given player (host)
+	  coop_tasks.in_reward_scope() -> true while such effects belong to one player (host)
+	  coop_tasks.taker_money(task_id) -> the ledger balance of the client who took the task (host; nil: the host took it)
+	  coop_tasks.giving_npc() -> the giver of the client's give request being run (host; nil outside one)
+	  coop_tasks.set_local_task(task_id) -> a personal task (xrRazom xrr_local_tasks): given, checked
+	    and finished on the machine that has it, never sent to the host or mirrored
+	  coop_tasks_items.party_has(section, count, min_condition) -> bool   (also coop.party_has when not set)
+	  coop_tasks_items.party_count(section, min_condition)      -> number (multi-use items count their uses)
+	    Host: the host's actor + the characters of all connected players. Client: own actor + the other
+	    players' characters as mirrored here.
+	  coop_tasks_items.party_object(section) -> item of that section held by another player's character, or nil
+	  coop_tasks_items.party_holds_id(item_id, section) -> true if a player character holds that item
+	  coop_tasks_items.party_take(section, amount) -> removes that many items from the group (host), count
+	  coop_tasks_items.party_inventory_walker(real) -> an iterate_inventory over every player's character (host, for one call)
+	  coop_tasks_items.give_to_peer(peer, money, sections[, effect]) -> money / items for one player (host)
+	  coop_tasks_news.news_actor(kind, task_id) -> peer, cancelled: the player whose action caused a task event ("new" |
+	    "complete" | "fail"; 0 = the host, nil = nobody: a script, a timer). The one rule the task lines and any
+	    other report of "who did it" (docs\MESSAGES.md, docs\ABSENT_REWARDS.md) share. Host only.
+	  coop_tasks_rewards.money_line(peer, n) -> the "money received" line on that player's machine for money the host
+	    changed outside a task reward (the achievement money of coop_quests_pda). Host only.
+	Called by the engine: coop_tasks.host_note(task_id, "taker"|"finisher", peer) and coop_tasks.host_state_verdict
+	from coop_story_tasks.cpp (lua_note, lua_task_state_ok), coop_tasks.print_status from coop_story.cpp.
+--]]
+
+local api = rawget(_G, "coop") -- engine namespace (nil on an exe without co-op)
+local tostring, tonumber, type, pairs, ipairs, pcall, next = tostring, tonumber, type, pairs, ipairs, pcall, next
+local active = coop_util.active
+local B = coop_tasks_base
+local EVERYONE_SHARED, EV_ACK, EV_LIST, EV_NEWS, EV_REQ, EV_REWARD = B.EVERYONE_SHARED, B.EV_ACK, B.EV_LIST, B.EV_NEWS, B.EV_REQ, B.EV_REWARD
+local EV_STATE, EV_SYNC, EV_VAR, EV_VARS, avatar_obj, client_live = B.EV_STATE, B.EV_SYNC, B.EV_VAR, B.EV_VARS, B.avatar_obj, B.client_live
+local has_clients, host, is_local, is_task, ledger_money, local_tasks = B.has_clients, B.host, B.is_local, B.is_task, B.ledger_money, B.local_tasks
+local log, now, players, report, reward_mode = B.log, B.now, B.players, B.report, B.reward_mode
+local self_peer, send, stats, tmgr, world_active = B.self_peer, B.send, B.stats, B.tmgr, B.world_active
+
+local SCAN_MS = 500
+local LIST_MS = 10000
+local DEAD_UPDATE_MS = 500 -- task_manager:update while the actor is dead (the stock binder: every frame)
+
+-- Needs the engine side too: coop_story must give/finish the engine task of such an id locally as well.
+-- Without coop.story_local_task the request is refused (the engine would still send the task to the host).
+function set_local_task(id)
+	if type(id) ~= "string" or id == "" then return false end
+	if not (api and api.story_local_task) then
+		log("! personal task '%s' not set: the engine has no coop.story_local_task", id)
+		return false
+	end
+	-- true = the engine keeps it local; false = refused (id over 256 chars, more than 1024 tasks)
+	local ok, res = pcall(api.story_local_task, id)
+	if ok and res then
+		local_tasks[id] = true
+		return true
+	end
+	log("! personal task '%s' refused by the engine (%s)", id, ok and "limit" or tostring(res))
+	return false
+end
+
+function character_of(peer)
+	if host.ctx and host.ctx.rcpt == peer and host.ctx.character ~= nil then return host.ctx.character end
+	if peer == 0 then return 0 end
+	local rg = coop_reward_group
+	local id = rg and rg.id_of(peer)
+	if id == nil and api.avatar_of then id = api.avatar_of(peer) end
+	if id ~= nil then host.char_of[peer] = id end
+	return id or host.char_of[peer]
+end
+
+function peer_for_character(id)
+	if id == 0 then return 0 end
+	for _, p in ipairs(players()) do if p.avatar_id == id then return p.id end end
+	local rg = coop_reward_group
+	for _, m in ipairs(rg and rg.list() or {}) do if m.id == id then return m.peer end end
+end
+
+function recipient_body(peer)
+	local id = character_of(peer)
+	if id == 0 then
+		local p = rawget(_G, "coop_npc_players")
+		return p and p.own_actor and p.own_actor() or db.actor
+	end
+	if id == nil then return nil end
+	local o = level.object_by_id(id)
+	if o then return o end
+	local qc = _G.coop_quests_core
+	return qc and qc.body_for_character and qc.body_for_character(id)
+end
+
+function participant_ids()
+	local ids, seen = {}, {}
+	for _, p in ipairs(players()) do
+		local id = p.is_self and self_peer() == 0 and 0 or p.avatar_id
+		if id ~= nil and not seen[id] then ids[#ids + 1], seen[id] = id, true end
+	end
+	return ids
+end
+
+local function peer_in_session(peer)
+	for _, p in ipairs(players()) do
+		if p.id == peer then return true end
+	end
+	return false
+end
+
+-------------------------------------------------------------------------------
+-- Host: a task's audience in a split-levels world (coop_srv_task_audience.script). A task
+-- without a record - every task outside a split-levels world or on an exe without the engine's filter - goes to everybody as
+-- before.
+-------------------------------------------------------------------------------
+function task_audience()
+	local qc = rawget(_G, "coop_quests_core")
+	local m = qc and qc.part and qc.part("audience") -- a server's part (from coop_mode.when_srv), nil in the co-op
+	return type(m) == "table" and m or nil
+end
+
+-- The record of task `id` ({ k, t = taker character, inn = { [character] = true }, ... }), or nil: everybody sees it.
+function host.aud_rec(id)
+	-- a reward handed out later (a delayed payout) keeps the record of its task's end: the task may be gone from the table
+	if host.ctx and host.ctx.task == id and host.ctx.aud then return host.ctx.aud end
+	local m = task_audience()
+	return m and type(m.record) == "function" and m.record(id) or nil
+end
+
+-- May `peer` see task `id`? A map server's registered route always; peer 0 of a dedicated world server is nobody; any
+-- other sender sees it only when the engine classes it as a player's slot.
+function host.aud_sees(id, peer)
+	local rec = host.aud_rec(id)
+	if not rec then return true end
+	if type(peer) ~= "number" then return false end
+	if coop_mode.from_level(peer) then return true end
+	if not coop_mode.seat_plays(peer) then return false end
+	local c = character_of(peer)
+	return c ~= nil and rec.inn[c] == true
+end
+
+-- Optional delivery functions supplied by the server's task script.
+function host.task_delivery()
+	local qc = rawget(_G, "coop_quests_core")
+	return qc and qc.part and qc.part("task_delivery") or nil
+end
+
+function host.bridges()
+	local delivery = host.task_delivery()
+	return delivery and delivery.bridges() or {}
+end
+
+-- Every peer a message of this world goes to one by one: the other players and the bridges.
+function host.aud_peers()
+	local out = {}
+	for _, p in ipairs(players()) do
+		if not p.is_self and type(p.id) == "number" then out[#out + 1] = p.id end
+	end
+	for _, b in ipairs(host.bridges()) do out[#out + 1] = b end
+	return out
+end
+
+-- A message about task `id`: to everybody (-1) without a record, else to each player who may see it and to every bridge.
+function host.send_task(name, payload, id)
+	if not host.aud_rec(id) then return send(name, payload, -1) end
+	for _, p in ipairs(host.aud_peers()) do
+		if host.aud_sees(id, p) then send(name, payload, p) end
+	end
+	return true
+end
+
+-- Characters `ids` of task `id` cut to its audience; none left: its taker. No record: `ids` as it is.
+function host.aud_cut(id, ids)
+	local rec = host.aud_rec(id)
+	if not rec or ids == nil then return ids end
+	local out = {}
+	for _, c in ipairs(ids) do
+		if rec.inn[c] then out[#out + 1] = c end
+	end
+	if #out == 0 and rec.t ~= nil then out[1] = rec.t end
+	return out
+end
+
+-- The reward group (coop_reward_group.list) cut to the audience of task `id`; none left: the taker's member.
+function host.aud_group(id, group)
+	local rec = host.aud_rec(id)
+	if not rec or group == nil then return group end
+	local out = {}
+	for _, m in ipairs(group) do
+		if rec.inn[m.id] then out[#out + 1] = m end
+	end
+	if #out == 0 and rec.t ~= nil then
+		local peer = peer_for_character(rec.t)
+		out[1] = { id = rec.t, peer = peer, in_world = peer ~= nil }
+	end
+	return #out > 0 and out or group
+end
+
+-- The peer of the taker of task `id` (a recipient who is out is replaced by him).
+function host.aud_taker_peer(id)
+	local rec = host.aud_rec(id)
+	local peer = rec and rec.t ~= nil and peer_for_character(rec.t) or nil
+	return peer or host.taker[id] or 0
+end
+
+-- Who gets the reward of `id` now: the player who turned it in, else who took it, else the host.
+function recipient(id)
+	local r = host.finisher[id]
+	if r == nil then r = host.taker[id] end
+	return r or 0
+end
+
+function detach_alpha_quest_member(id, replacement)
+	if replacement then
+		host.taker_char[id] = replacement
+		host.taker[id] = peer_for_character(replacement)
+		return
+	end
+	local tm = tmgr()
+	if not (tm and tm.task_info and tm.task_info[id]) then return false end
+	tm:set_task_cancelled(id)
+	return true
+end
+
+function taker(id)
+	return host.taker[id] or 0
+end
+
+-- The character of the player who took task `id` (the host's save keeps it), nil: not known (coop_quests_trust counts the
+-- items a task asked of the group per task and taker).
+function taker_character(id)
+	return host.taker_char[id]
+end
+
+-- The player who took task `id` is in the session and not in the world (on his loading screen): true. One who left is not waited for.
+function taker_away(id)
+	local t = host.taker[id]
+	if not t or t == 0 then return false end
+	for _, p in ipairs(players()) do
+		if p.id == t then return p.avatar_id == nil end
+	end
+	return false
+end
+
+-- Host: the giver of the task a client's request is giving right now (the speaker an on_init effect asks the
+-- host's dialog for; the host is not talking then), or nil.
+function giving_npc()
+	local id = host.giver
+	return type(id) == "number" and level.object_by_id(id) or nil
+end
+
+-- Host: runs fn as if `peer` had asked for it through a task request (give_task inside = its task).
+function run_as(peer, fn, ...)
+	local prev = host.exec_peer
+	host.exec_peer = tonumber(peer) ~= 0 and tonumber(peer) or nil
+	local res = { pcall(fn, ...) }
+	host.exec_peer = prev
+	if not res[1] then error(res[2], 0) end
+	return unpack(res, 2)
+end
+
+-- coop_story_tasks.cpp: a client asked through the engine requests (TaskReqGive / TaskReqState).
+function host_note(id, kind, peer)
+	peer = tonumber(peer)
+	if type(id) ~= "string" or not peer then return end
+	if kind == "taker" then
+		host.taker_note[id] = peer
+	elseif kind == "finisher" and host.finisher[id] == nil then
+		host.finisher[id] = peer
+	end
+end
+
+local function host_talking()
+	local ok, yes = pcall(function() return db.actor:is_talking() end)
+	return ok and yes == true
+end
+-- Host: the ledger balance of the client who took a task (nil: the host took it, or the ledger does not answer). The
+-- host's own status functors read db.actor:money(), the host's: a money task a client took needs HIS money.
+function taker_money(id)
+	local peer = host.taker[id]
+	if not world_active() or not peer or peer == 0 then return nil end
+	return ledger_money(peer)
+end
+-- Called by the engine (coop_story_tasks.cpp host_on_task_state, lua_task_state_ok) on the host for a client's TaskReqState, before
+-- it notes the finisher or changes the task, whether the request is "explicit" or not. st: 2 completed, 0 failed. `from` is the
+-- transport's sender, bridge: it is a map server. timed_out: the host's own clock says the task's time ran out (the engine's
+-- fail of a task with a time limit). explicit: a script's set_task_state (else the client's own task check). False: refuse.
+-- A turn-in also needs the host's own check of the task to say it is done (host.still_running), explicit or not:
+-- no honest flow completes a group task through the engine (a client's task functors answer false for them). A map server's
+-- turn-in is its level's logic, whose facts the world server has not: not judged by the world server's own check.
+function host_state_verdict(id, st, from, bridge, timed_out, explicit)
+	if not world_active() or type(id) ~= "string" or type(from) ~= "number" then return true end
+	-- Instanced fetch tasks are turned in through the Lua dialog request with server-side checks.
+	if st == 2 and coop_alpha_quests.enabled() and coop_alpha_quests.template_of(id) then return false end
+	local tm = tmgr()
+	if not (tm and tm.task_info and tm.task_info[id] ~= nil) then return true end -- no Lua task: nothing of ops.complete to ask
+	if st == 2 then
+		local who = coop_tasks_requests.player_of_request(from, id)
+		if bridge ~= true then host.fact_line(tm, id, who) end -- as ops.complete
+		local short = host.turn_in_short(tm, id, who)
+		if short == nil and bridge ~= true then short = host.still_running(tm, id) end
+		return host.trust("task_complete", short == nil, "player %s (#%s), task %s: turned in through the engine (%s), %s",
+			host.nick(who), tostring(who), id, explicit == true and "a script's set_task_state" or "his task check", tostring(short))
+	end
+	if bridge == true or timed_out == true then return host.trust("task_fail", true) end
+	return host.may_end("fail", id, from, "failed through the engine")
+end
+
+-- Client peer the effects being run now are keyed to (items into its character, news to it), or nil.
+function reward_peer()
+	return host.ctx ~= nil and host.ctx.rcpt ~= 0 and host.ctx.rcpt or nil
+end
+
+function personal_character()
+	return host.ctx and host.ctx.character
+end
+
+-- True while a task's rewards / status effects are being handed out (they belong to one player).
+function in_reward_scope()
+	return host.ctx ~= nil
+end
+
+-- Host: runs fn with the effects keyed to the actor (items, news, money, goodwill) going to `peer`.
+function with_recipient(peer, fn, ...)
+	peer = tonumber(peer)
+	if not active() or not (coop_mode.decides_world() or coop_mode.leads_here()) then return fn(...) end
+	if not peer or peer < 0 or peer % 1 ~= 0 then
+		report("recipient", "missing or invalid player; personal effects were not applied")
+		return
+	end
+	-- A player can be loading or disconnected while a timer fires. Keep his address:
+	-- send_effect persists statistics until he acknowledges them. Never substitute the host.
+	-- An explicit nested scope (including peer 0) must temporarily replace the outer recipient.
+	local id, previous = character_of(peer), host.ctx
+	host.ctx = { task = previous and previous.task or "", rcpt = peer, owner = peer, character = id, share = false, status = true }
+	local res = { pcall(fn, ...) }
+	host.ctx = previous
+	if not res[1] then error(res[2], 0) end
+	return unpack(res, 2)
+end
+
+function with_character(id, fn, ...)
+	if type(id) ~= "number" or id < 0 then return end
+	local peer, previous = peer_for_character(id), host.ctx
+	host.ctx = { task = previous and previous.task or "", rcpt = peer or -1, owner = peer or -1,
+		character = id, share = false, status = true }
+	local p = rawget(_G, "coop_npc_players")
+	local result
+	if id == 0 and p and p.in_identity and p.in_identity() then
+		result = { pcall(p.with_identity, p.own_actor(), fn, ...) }
+	else result = { pcall(fn, ...) } end
+	host.ctx = previous
+	if not result[1] then error(result[2], 0) end
+	return unpack(result, 2)
+end
+
+function each_personal(fn, ...)
+	if not (host.ctx and host.ctx.personal and #host.ctx.personal > 0) then return false end
+	for _, id in ipairs(host.ctx.personal) do with_character(id, fn, ...) end
+	return true
+end
+
+-- Execute world logic once, distributing only its personal reputation/statistic/goodwill effects.
+function with_participants(ids, peer, fn, ...)
+	if not active() or not (coop_mode.decides_world() or coop_mode.leads_here()) then return fn(...) end
+	local previous = host.ctx
+	host.ctx = { task = previous and previous.task or "", rcpt = peer or 0, owner = peer or 0,
+		character = character_of(peer or 0), personal = ids, share = false, status = true }
+	local result = { pcall(fn, ...) }
+	host.ctx = previous
+	if not result[1] then error(result[2], 0) end
+	return unpack(result, 2)
+end
+
+-- Host: a task's status / target functors run with the actor's effects going to the player who took it
+-- (a measuring device handed out on the first check lands in that player's character).
+function with_task_owner(id, fn, ...)
+	if host.ctx ~= nil or not world_active() or type(id) ~= "string" then return fn(...) end
+	local t = host.taker[id]
+	if t == nil then return fn(...) end
+	host.ctx = { task = id, rcpt = t, owner = t, character = host.taker_char[id] or character_of(t), share = false, status = true,
+		personal = host.aud_cut(id, host.participants[id]) }
+	-- a functor can make a companion by writing the stock table itself (tasks_agent_rescue): what it added is the taker's
+	local comp = rawget(_G, "coop_npc_companions")
+	local before = comp and comp.squads_now and comp.squads_now()
+	local res = { pcall(fn, ...) }
+	host.ctx = nil
+	if before then comp.claim_since(before, t) end
+	if not res[1] then error(res[2], 0) end
+	return unpack(res, 2)
+end
+-------------------------------------------------------------------------------
+-- task_manager patches (installed once, host.patched; every wrapper checks the role when called)
+-------------------------------------------------------------------------------
+host.patched = false
+
+-- Host: the player a task given by a script belongs to: the one nearest to its giver, or to the zone of the effect that gave
+-- it. A task nothing locates stays the host's.
+function host.nearest_taker(giver)
+	local qc = rawget(_G, "coop_quests_core")
+	if not (type(qc) == "table" and qc.nearest_character) then return 0 end
+	local pos, gv
+	local function place_of(o)
+		local ok, p = pcall(function() return o:position() end)
+		local ok2, v = pcall(function() return o:game_vertex_id() end)
+		return ok and p or nil, ok2 and type(v) == "number" and v or nil
+	end
+	local near = host.give_near
+	if near then pos, gv = place_of(near) end
+	if not pos and type(giver) == "number" then
+		local o = level.object_by_id(giver)
+		if o then
+			pos, gv = place_of(o)
+		else
+			local se = rawget(_G, "alife_object") and alife_object(giver)
+			pos, gv = se and se.position or nil, se and se.m_game_vertex_id or nil
+		end
+	end
+	-- A seat that plays no character: its ghost takes no task. With nobody to measure to (a script gave it with no giver:
+	-- operacia_monolith's PDA in the group's inventory), or nobody on that level, a player of the world takes it, the one
+	-- who has been in it longest (the lowest peer): rewards written on the ghost were nobody's.
+	local function anybody()
+		if coop_mode.actor_is_player() or not qc.bodies then return 0 end
+		local first
+		for _, c in ipairs(qc.bodies()) do
+			if type(c.peer) == "number" and c.peer ~= 0 and (not first or c.peer < first) then first = c.peer end
+		end
+		return first or 0
+	end
+	if not pos then return anybody() end
+	-- Split levels: only a player of that level is next to it; the world server's own characters are not all there is, and the
+	-- coordinates of two levels do not compare (a task given by logic was written on the ghost).
+	local _, peer
+	if qc.nearest_body then
+		_, peer = qc.nearest_body({ position = pos, m_game_vertex_id = gv })
+	else
+		_, peer = qc.nearest_character(pos)
+	end
+	if not peer or peer == 0 then return anybody() end
+	return peer
+end
+
+local function patch_method(name, make)
+	local tm = tmgr()
+	local mod = rawget(_G, "task_manager") or task_manager
+	local cls = mod and mod.CRandomTask
+	if cls then
+		local ok, f = pcall(function() return cls[name] end)
+		if ok and type(f) == "function" then
+			local w = make(f)
+			local set_ok = pcall(function() cls[name] = w end)
+			local read_ok, back = pcall(function() return cls[name] end)
+			if set_ok and read_ok and back == w then return true end
+		end
+	end
+	if tm then -- the class is not reachable: patch the manager object itself
+		local ok, f = pcall(function() return tm[name] end)
+		if ok and type(f) == "function" then
+			local w = make(f)
+			if pcall(function() tm[name] = w end) then return true end
+		end
+	end
+	log("! task_manager:%s could not be patched", name)
+	return false
+end
+
+local function patch_task_manager()
+	local mod = rawget(_G, "task_manager") or task_manager
+	if not mod then
+		log("! task_manager not found: tasks are not shared in Lua")
+		return
+	end
+
+	patch_method("give_task", function(orig)
+		return function(self, id, giver, ...)
+			if not coop_alpha_quests.allows(id) then
+				if id ~= nil then host.taker_note[id] = nil end
+				return
+			end
+			if is_local(id) then return orig(self, id, giver, ...) end
+			if coop_mode.follows_world() then
+				if not client_live() then return end -- loading the host's world: the host has it already
+				local ok, res = pcall(coop_tasks_mirror.client_give, self, id, giver)
+				if ok and res then return end
+				report("give " .. tostring(id), ok and "send failed" or res)
+				return
+			end
+			if world_active() and type(id) == "string" then
+				if coop_alpha_quests.enabled() and not coop_alpha_quests.template_of(id) then return end
+				-- split levels: may this player take it (coop_conditions_stock.may_take)? A give for a player - his Lua request (ops.give
+				-- asked already) or the engine's TaskReqGive (coop_story_tasks.cpp host_on_task_give: lua_note "taker", then this) - is
+				-- asked before anything of it is made; a script's give for nobody is not the storyline's to refuse.
+				if (host.exec_peer or host.taker_note[id]) and host.take_asked ~= id then
+					local sl = rawget(_G, "coop_conditions_stock")
+					local okm, may = true, true
+					if type(sl) == "table" and type(sl.may_take) == "function" then
+						okm, may = pcall(sl.may_take, id, host.exec_peer or host.taker_note[id])
+					end
+					if okm and may == false then
+						log("#%s may not take '%s': another faction's main story or a second change-faction task",
+							tostring(host.exec_peer or host.taker_note[id]), id)
+						host.taker_note[id] = nil
+						return
+					end
+				end
+				-- news: a player's action gave it (a request, the host's own dialog, the reward of a player's task)
+				local who = host.exec_peer or host.taker_note[id]
+				if who == nil and host.ctx and host.ctx.rcpt ~= nil and host.ctx.rcpt ~= 0 then who = host.ctx.rcpt end
+				if who == nil and host_talking() then who = 0 end
+				host.given_by[id] = who
+				-- a follow-up task given by a reward belongs to the player who earned it
+				host.taker[id] = host.exec_peer or host.taker_note[id] or (host.ctx and host.ctx.rcpt) or 0
+				if who == nil and host.ctx == nil and has_clients() then host.taker[id] = host.nearest_taker(giver) end
+				host.taker_note[id] = nil
+				host.finisher[id] = nil
+				host.taker_char[id] = character_of(host.taker[id])
+				host.participants[id] = reward_mode() >= EVERYONE_SHARED and participant_ids() or nil
+				host.failure_participants[id] = participant_ids()
+				host.rep_party[id] = participant_ids()
+				-- split levels: who sees the task, decided now, before the stock give, so its first message already goes by it
+				local aud = task_audience()
+				local audience_ready = false
+				if aud and aud.on_give then
+					local ok, result = pcall(aud.on_give, id, giver, host.taker_char[id])
+					if not ok then report("task audience " .. id, result) end
+					audience_ready = ok and result == true
+				end
+				if coop_alpha_quests.enabled() and not audience_ready then return end
+				-- the engine makes every new task the active one: a task another player took leaves the host's alone
+				local keep = nil
+				if host.taker[id] ~= 0 then keep = select(2, coop_tasks_mirror.active_task(self)) end
+				local prev_ctx = host.ctx
+				if host.ctx == nil then
+					-- On_init (start items, PDAs) is the taker's, not a story reward for the whole group
+					local t = host.taker[id]
+					host.ctx = { task = id, rcpt = t, character = host.taker_char[id], share = false }
+				end
+				local res = { pcall(orig, self, id, giver, ...) }
+				host.ctx = prev_ctx
+				if keep then pcall(db.actor.set_active_task, db.actor, keep) end
+				if not res[1] then error(res[2], 0) end
+				return unpack(res, 2)
+			end
+			return orig(self, id, giver, ...)
+		end
+	end)
+
+	for name, op in pairs({ set_task_completed = "complete", set_task_failed = "fail", set_task_cancelled = "cancel" }) do
+		patch_method(name, function(orig)
+			return function(self, id, ...)
+				if is_local(id) then return orig(self, id, ...) end
+				if coop_mode.follows_world() then
+					if client_live() then
+						local ok, err = pcall(coop_tasks_mirror.client_finish, self, id, op)
+						if not ok then report(name .. " " .. tostring(id), err) end
+					end
+					return
+				end
+				if world_active() and type(id) == "string" and host.finisher[id] == nil then
+					-- a client's request, or the host turning it in in a dialog; a script completing it on
+					-- its own leaves the reward to the player who took the task
+					if host.exec_peer then
+						host.finisher[id] = host.exec_peer
+					elseif host_talking() then
+						host.finisher[id] = 0
+					end
+				end
+				return orig(self, id, ...)
+			end
+		end)
+	end
+
+	-- A client never evaluates the group's tasks: the host's scripts do, its state is mirrored here.
+	-- Personal tasks are checked where they are.
+	patch_method("update", function(orig)
+		return function(self, ...)
+			if coop_mode.follows_world() then
+				if next(local_tasks) and type(self.task_info) == "table" then
+					for id, tsk in pairs(self.task_info) do
+						if is_local(id) and not coop_tasks_mirror.stub_data(tsk) and type(tsk.check_task) == "function" then
+							local ok, err = pcall(tsk.check_task, tsk, self)
+							if not ok then report("local task " .. id, err) end
+						end
+					end
+				end
+				return
+			end
+			return orig(self, ...)
+		end
+	end)
+	for _, name in ipairs({ "task_complete", "task_fail" }) do
+		patch_method(name, function(orig)
+			return function(self, id, ...)
+				if coop_mode.follows_world() and not is_local(id) then return false end
+				return orig(self, id, ...)
+			end
+		end)
+		local f = mod[name]
+		if type(f) == "function" then
+			mod[name] = function(id, ...)
+				if coop_mode.follows_world() and not is_local(id) then return false end
+				return f(id, ...)
+			end
+		end
+	end
+
+	local cb = mod.task_callback
+	if type(cb) == "function" then
+		mod.task_callback = function(tsk, state)
+			if coop_mode.follows_world() then
+				local ok, id = pcall(function() return tsk:get_id() end)
+				if ok and is_local(id) then return cb(tsk, state) end
+				return -- results come from the host (silently, see coop_story)
+			end
+			if world_active() then return coop_tasks_rewards.host_task_callback(cb, tsk, state) end
+			return cb(tsk, state)
+		end
+	end
+end
+
+-- Guide markers (a target on another level): the host's task objects add them for the host's active task only. The same
+-- check runs for each client's active task, and the marker of a target somebody still needs stays when the host's own target
+-- is on this level. The markers are the group's, a client sees those of the others too. A player on a map server's level has
+-- his on the exits of his level: the check looks from there (far view); the stock spot goes to him through coop_story.
+-- (Both modes: in the co-op the clients' active tasks get their markers here too.)
+function host.target_elsewhere(target)
+	local ok, yes = pcall(function()
+		local se = alife_object(target)
+		if not se then return false end
+		return alife():level_name(game_graph():vertex(se.m_game_vertex_id):level_id()) ~= level.name()
+	end)
+	return ok and yes == true
+end
+
+function host.guide_wanted()
+	local tm = tmgr()
+	if not (tm and type(tm.task_info) == "table") then return false end
+	for _, id in pairs(host.active) do
+		local rt = tm.task_info[id]
+		if is_task(rt) and rt.current_target ~= nil and host.target_elsewhere(rt.current_target) then return true end
+	end
+	return false
+end
+
+function host.guides()
+	local tm = tmgr()
+	local qc = rawget(_G, "coop_quests_core")
+	if not (next(host.active) and tm and type(tm.task_info) == "table" and type(qc) == "table" and qc.with_actor) then return end
+	local fields = { is_active_task = function() return true end }
+	for peer, id in pairs(host.active) do
+		local rt = tm.task_info[id]
+		local body = avatar_obj(peer)
+		if not peer_in_session(peer) then
+			host.active[peer] = nil -- left the game
+		elseif body and is_task(rt) and rt.check_level and rt.current_target ~= nil then
+			local ok, err = true, nil
+			if body.far then
+				ok, err = qc.with_level_of(peer, qc.with_actor, fields, rt.check_level, rt, rt.current_target)
+			elseif host.target_elsewhere(rt.current_target) then
+				ok, err = qc.with_actor(fields, rt.check_level, rt, rt.current_target)
+			end
+			if not ok then report("guide of #" .. tostring(peer), err) end
+		end
+	end
+end
+
+function host.patch_guides()
+	local mod = rawget(_G, "task_objects") or task_objects
+	local cls = mod and mod.CGeneralTask
+	local orig = cls and cls.remove_guider_spot
+	if type(orig) ~= "function" then return end
+	local guide_wanted = host.guide_wanted
+	cls.remove_guider_spot = function(self, ...)
+		if world_active() and guide_wanted() then return end
+		return orig(self, ...)
+	end
+end
+
+-------------------------------------------------------------------------------
+-- Update, events, start
+-------------------------------------------------------------------------------
+-- coop_srv_tasks handles heal_lost_gives, map-server effect resends and coop_rep_map / coop_rep_map_ack.
+host.next_tick = 0
+
+local function actor_on_update()
+	if not api then return end
+	local t = now()
+	if t < host.next_tick then return end
+	host.next_tick = t + 250
+	if world_active() and next(host.fines) ~= nil then coop_tasks_rewards.flush_fines() end
+	if world_active() then
+		if not has_clients() then
+			-- nobody to send to: host_scan does not run, the audiences of tasks that ended go here
+			local aud = task_audience()
+			local tm = aud and aud.prune and tmgr()
+			if tm and type(tm.task_info) == "table" then aud.prune(tm.task_info) end
+			return
+		end
+		if t >= host.next_scan then
+			host.next_scan = t + SCAN_MS
+			coop_tasks_mirror.host_scan(false)
+			host.guides()
+			host.talk_watch()
+		end
+		if t >= host.next_list then
+			host.next_list = t + LIST_MS
+			coop_tasks_mirror.host_list(-1)
+		end
+	elseif client_live() then
+		coop_tasks_mirror.client_tick()
+	end
+end
+
+-- level.add_call runs every frame of the level. Stock actor_binder:update returns while the actor is dead, before
+-- task_manager:update and before the actor_on_update callback: the host's revive delay, longer for a wipe, would stop the
+-- group's tasks, their mirror and every client's turn-in (the stub falls back to open after PENDING_MS). A live actor's
+-- binder does all of this itself.
+function host.actor_dead()
+	local a = db and db.actor
+	if not a then return false end
+	local ok, alive = pcall(a.alive, a)
+	return ok and alive == false
+end
+
+local function dead_tick()
+	if not (api and active() and host.actor_dead()) then return false end
+	local t = now()
+	if world_active() and t >= host.next_dead_update then
+		host.next_dead_update = t + DEAD_UPDATE_MS
+		local tm = tmgr()
+		if tm then
+			local ok, err = pcall(tm.update, tm)
+			if not ok then report("task update while dead", err) end
+		end
+	end
+	local ok, err = pcall(actor_on_update) -- the host runs a unique call without a guard
+	if not ok then report("tick while dead", err) end
+	return false
+end
+
+local function actor_on_reinit()
+	if type(AddUniqueCall) == "function" then AddUniqueCall(dead_tick) end
+end
+
+local function guarded(what, f)
+	return function(...)
+		local ok, err = pcall(f, ...)
+		if not ok then report(what, err) end
+	end
+end
+
+local function register_events()
+	local cm = coop_main
+	cm.add_event_handler(EV_REQ, guarded("task request", coop_tasks_requests.host_on_request))
+	cm.add_event_handler(EV_SYNC, guarded("task sync", function(_, from)
+		if not world_active() or type(from) ~= "number" or from == 0 then return end
+		local player = coop_mode.seat_plays(from)
+		if player or coop_mode.from_level(from) then
+			local rg = coop_reward_group
+			local id = rg and rg.id_of(from)
+			local complete = true
+			local audience = player and task_audience()
+			if audience then
+				complete = audience.sync_join(from)
+				-- Nil means no matching current avatar or live join; false keeps the reply unmarked for retry.
+				if complete == nil then return end
+			end
+			coop_tasks_mirror.host_full_sync(from, complete)
+			if id then host.char_of[from] = id end
+			local e = id and rg.take(id)
+			if e then coop_tasks_rewards.send_reward(from, { k = "away", m = e.m, c = e.c, x = e.x, i = rg.items_text(e.i) }) end
+			coop_tasks_rewards.host_resend_effects(from)
+			coop_tasks_rewards.send_reward(from, { k = "lang", l = game.translate_string("general_new_task") })
+		end
+	end))
+	cm.add_event_handler(EV_STATE, guarded("task state", function(payload, from)
+		if from == 0 and coop_mode.follows_world() then coop_tasks_mirror.client_apply_state(payload) end
+	end))
+	cm.add_event_handler(EV_LIST, guarded("task list", function(payload, from)
+		if from == 0 and coop_mode.follows_world() then coop_tasks_mirror.client_on_list(payload) end
+	end))
+	cm.add_event_handler(EV_REWARD, guarded("task reward", coop_tasks_mirror.client_on_reward))
+	cm.add_event_handler(EV_NEWS, guarded("task news", coop_tasks_news.client_on_news))
+	cm.add_event_handler(EV_VAR, guarded("shared var", coop_tasks_mirror.host_on_var))
+	cm.add_event_handler(EV_ACK, guarded("effect answer", coop_tasks_rewards.host_on_effect_ack))
+	-- (a map server's personal effects, coop_rep_map / coop_rep_map_ack: coop_srv_tasks)
+	cm.add_event_handler(EV_VARS, guarded("shared vars", function(payload, from)
+		if from == 0 and coop_mode.follows_world() then coop_tasks_mirror.client_apply_shared(payload) end
+	end))
+end
+
+-- Host: effects nobody answered yet, in the save: a restart of the host must not lose what was already paid for.
+function save_effects(m_data)
+	if coop_mode.follows_world() then
+		coop_tasks_mirror.save_answered(m_data)
+		return
+	end
+	local wait
+	for key, list in pairs(host.fx_wait) do
+		if #list > 0 then
+			wait = wait or {}
+			wait[key] = list
+		end
+	end
+	m_data.coop_task_fx = { quest_seq = host.quest_seq, seq = host.fx_seq, wait = wait, characters = host.char_of,
+		takers = host.taker, taker_char = host.taker_char, participants = host.participants, rep_party = host.rep_party,
+		failure_participants = host.failure_participants, map_seen = host.map_seen, fines = host.fines }
+end
+
+function load_effects(m_data)
+	if coop_mode.follows_world() then
+		coop_tasks_mirror.load_answered(m_data)
+		return
+	end
+	local saved = m_data.coop_task_fx
+	host.quest_seq = saved and saved.quest_seq or 0
+	host.fx_seq = saved and saved.seq or 0
+	host.fx_wait = saved and saved.wait or {}
+	host.char_of = saved and saved.characters or {}
+	host.taker = saved and saved.takers or {}
+	host.taker_char = saved and saved.taker_char or {}
+	host.participants = saved and saved.participants or {}
+	host.rep_party = saved and saved.rep_party or {}
+	host.failure_participants = saved and saved.failure_participants or {}
+	host.map_seen = saved and saved.map_seen or {}
+	host.fines = saved and saved.fines or {}
+	host.esc_own, host.esc_ready = {}, false -- the escort keys of this save are taken as the host's at the first look
+	m_data.coop_task_fx = nil
+end
+
+function print_status()
+	local role = not api and "no engine API" or world_active() and "host" or coop_mode.follows_world() and "client" or "off"
+	local n_stub, n_real = 0, 0
+	local tm = tmgr()
+	if tm and type(tm.task_info) == "table" then
+		for _, tsk in pairs(tm.task_info) do
+			if coop_tasks_mirror.stub_data(tsk) then n_stub = n_stub + 1 else n_real = n_real + 1 end
+		end
+	end
+	log("role %s, tasks: %d script, %d mirrored | requests out %d in %d refused %d | states out %d in %d, lists %d, syncs %d",
+		role, n_real, n_stub, stats.req_out, stats.req_in, stats.refused, stats.state_out, stats.state_in, stats.lists, stats.syncs)
+	log("rewards routed %d received %d, share %s | group items: moved %d released %d, stages %d | errors %d",
+		stats.rewards_routed, stats.rewards_in, tostring(reward_mode()), stats.party_moves, stats.party_releases,
+		stats.stage_by_party, stats.errors)
+	log("task lines: sent %d, received %d, own engine lines dropped %d, limited %d", stats.news_out, stats.news_in,
+		stats.news_swallowed, stats.news_limited)
+	log("task_auto_end [%s]: %d, refused %d (ends of tasks a player did not take that his own stock logic sent: DRX tasks at a "
+		.. "faction change, the base defense at a level change; no line each)", host.trust_mode("task_auto_end"), stats.auto_end,
+		stats.auto_end_refused)
+	if world_active() then
+		for id, peer in pairs(host.taker) do
+			if peer ~= 0 and tm and tm.task_info and tm.task_info[id] then log("  '%s' taken by #%s", id, tostring(peer)) end
+		end
+	end
+	-- the rest of the quests group (offers, group items, story, PDA)
+	local qc = rawget(_G, "coop_quests_core")
+	if type(qc) == "table" and type(qc.print_status) == "function" then
+		local ok, err = pcall(qc.print_status)
+		if not ok then report("quests status", err) end
+	end
+end
+
+function on_game_start()
+	coop_util.add_status("coop_tasks", 200)
+	if not api then return end
+	local md = _G.coop_economy_mdata
+	if md and md.register_player_key then md.register_player_key("coop_task_fx_done", coop_tasks_mirror.answered) end
+	if not host.patched then
+		host.patched = true
+		local steps = {
+			{ "alpha quest config", function()
+				if coop_alpha_quests.enabled() then coop_alpha_quests.install_task_ini() end
+			end },
+			{ "alpha combat objectives", function()
+				if coop_alpha_quests.enabled() and coop_mode.decides_world() then
+					coop_alpha_quests.patch_combat()
+					coop_alpha_quests.patch_stash()
+				end
+			end },
+			{ "alpha quest prerequisites", coop_alpha_quests.patch_prerequisites },
+			{ "task_manager", patch_task_manager },
+			{ "task news", coop_tasks_news.patch_task_news },
+			{ "rewards", coop_tasks_rewards.patch_rewards },
+			{ "statistics", coop_tasks_rewards.patch_statistics },
+			{ "stash lines", coop_tasks_rewards.patch_stash_line },
+			{ "guide markers", host.patch_guides },
+			{ "group items", coop_tasks_items.patch_party_items },
+			{ "shared vars", coop_tasks_mirror.patch_shared_vars },
+			{ "events", register_events },
+		}
+		for _, s in ipairs(steps) do
+			local ok, err = pcall(s[2])
+			if not ok then report("install " .. s[1], err) end
+		end
+		if api.party_has == nil then
+			pcall(function()
+				api.party_has = coop_tasks_items.party_has
+				api.party_count = coop_tasks_items.party_count
+			end)
+		end
+	end
+	RegisterScriptCallback("actor_on_update", actor_on_update)
+	RegisterScriptCallback("actor_on_reinit", actor_on_reinit)
+	RegisterScriptCallback("save_state", save_effects)
+	RegisterScriptCallback("load_state", load_effects)
+	coop_tasks_mirror.register_callbacks()
+end

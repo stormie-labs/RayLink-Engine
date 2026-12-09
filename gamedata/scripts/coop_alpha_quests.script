@@ -1,0 +1,306 @@
+local api = rawget(_G, "coop")
+local filename = "coop_alpha_quests.ltx"
+local config
+
+function enabled()
+	if not api then return false end
+	if not ((api.is_dedicated and api.is_dedicated()) or
+	    (api.is_map_server and api.is_map_server()) or
+	    (api.levels and api.levels.split and api.levels.split())) then
+		return false
+	end
+	if config == nil then
+		config = getFS():exist("$game_config$", filename) and ini_file(filename) or false
+	end
+	return config and config:r_bool_ex("alpha_quests", "enabled") == true
+end
+
+function template_of(id)
+	if type(id) ~= "string" then return nil end
+	return id:match("^(simulation_task_%d+)dq[1-9]%d*$")
+end
+
+function allows(id)
+	return not enabled() or (type(id) == "string" and config:line_exist("allowed", template_of(id) or id))
+end
+
+function objective_kind(id)
+	if not enabled() or not allows(id) then return nil end
+	local template = template_of(id) or id
+	if config:line_exist("bounty", template) then return "bounty" end
+	if config:line_exist("assault", template) then return "assault" end
+	if config:line_exist("stash", template) then return "stash" end
+	return "fetch"
+end
+
+function combat_objective(id)
+	if not template_of(id) or not db.actor then return nil end
+	return load_var(db.actor, id .. "_dq_objective")
+end
+
+function combat_complete(id)
+	local objective = combat_objective(id)
+	if type(objective) ~= "table" then return false end
+	local target = alife_object(objective.target)
+	if objective.kind == "bounty" then
+		return not target or (IsStalker(nil, target:clsid()) and not target:alive())
+	end
+	return not target or (target:clsid() == clsid.online_offline_group_s and target:npc_count() == 0)
+end
+
+function patch_combat()
+	coop_util.module("tasks_bounty")
+	coop_util.module("tasks_assault")
+	for _, name in ipairs({ "bounty_task", "assault_task_status_functor" }) do
+		local original = task_status_functor[name]
+		task_status_functor[name] = function(tsk, id)
+			local kind = objective_kind(id)
+			if not template_of(id) or (kind ~= "bounty" and kind ~= "assault") then
+				return original(tsk, id)
+			end
+			if not combat_objective(id) then return "fail" end
+			if combat_complete(id) then tsk.stage = 1 end
+		end
+	end
+	for _, name in ipairs({ "general_bounty_task", "assault_task_target_functor" }) do
+		local original = task_functor[name]
+		task_functor[name] = function(id, field, params, tsk)
+			local kind = objective_kind(id)
+			if not template_of(id) or (kind ~= "bounty" and kind ~= "assault") then
+				return original(id, field, params, tsk)
+			end
+			if field ~= "target" or not tsk then return end
+			if tsk.stage == 1 then return tsk.task_giver_id end
+			local objective = combat_objective(id)
+			return objective and objective.target
+		end
+	end
+end
+
+function stash_objective(id)
+	if not template_of(id) or objective_kind(id) ~= "stash" or not db.actor then return nil end
+	return load_var(db.actor, id .. "_dq_stash")
+end
+
+local function stash_item(objective)
+	local item = objective and alife_object(objective.item)
+	if not item or item:section_name() ~= objective.section then return nil end
+	if objective.identity then return item:name() == objective.identity and item or nil end
+	-- Saves made before per-instance copies used the original story items.
+	if objective.section:match("^drx_sl_quest_item_[123]$") then return item end
+end
+
+function stash_ready(id)
+	local objective = stash_objective(id)
+	local item = stash_item(objective)
+	local audience = coop_tasks.task_audience()
+	local record = audience and audience.record(id)
+	return item and record and record.inn[item.parent_id] == true
+end
+
+local function reserved_stashes(tm)
+	local reserved = {}
+	for id in pairs(tm.task_info) do
+		local existing = stash_objective(id)
+		if existing then reserved[existing.box] = true end
+	end
+	return reserved
+end
+
+function offer_stash()
+	local tm = task_manager.get_task_manager()
+	if not tm then return nil end
+	local reserved = reserved_stashes(tm)
+	for attempt = 1, 12 do
+		local id = treasure_manager.get_random_stash(true, nil, true, true)
+		if not id then return nil end
+		if not reserved[id] then
+			local box = alife_object(id)
+			if box and box:clsid() == clsid.inventory_box_s then
+				local map = alife():level_name(game_graph():vertex(box.m_game_vertex_id):level_id())
+				return { target_id = id, lvl_target = map, lvl_task = level.name() }
+			end
+		end
+	end
+end
+
+function prepare_stash(tm, template, offer)
+	if objective_kind(template) ~= "stash" then return nil end
+	local section = config:r_string("stash", template)
+	if not ini_sys:section_exist(section) or ini_sys:line_exist(section, "story_id") then return nil end
+	local box = type(offer) == "table" and alife_object(offer.target_id)
+	if not box or box:clsid() ~= clsid.inventory_box_s or reserved_stashes(tm)[box.id] then return nil end
+	return { section = section, box = box.id }
+end
+
+function spawn_stash(id, objective)
+	local box = alife_object(objective.box)
+	if not box then return false end
+	local item = alife():create(objective.section, box.position, box.m_level_vertex_id, box.m_game_vertex_id, box.id)
+	if not item then return false end
+	local identity = "coop_dq_" .. id
+	if not api.quest_stash_bind(item.id, box.id, identity) then
+		alife_release(item)
+		return false
+	end
+	objective.item, objective.identity = item.id, identity
+	return true
+end
+
+function drop_stash_from(id, character)
+	local objective = stash_objective(id)
+	local item = stash_item(objective)
+	if not item or item.parent_id ~= character then return end
+	if not api.quest_stash_drop(objective.item, character) then
+		objective.drop_pending = character
+		save_var(db.actor, id .. "_dq_stash", objective)
+	end
+end
+
+function retry_stash_drop(id)
+	local objective = stash_objective(id)
+	if not (objective and objective.drop_pending) then return end
+	local item = stash_item(objective)
+	if not item or item.parent_id ~= objective.drop_pending
+		or api.quest_stash_drop(objective.item, objective.drop_pending) then
+		objective.drop_pending = nil
+		save_var(db.actor, id .. "_dq_stash", objective)
+	end
+end
+
+function clear_stash(id)
+	local objective = stash_objective(id)
+	if not objective then return end
+	local item = stash_item(objective)
+	if item then alife_release(item) end
+	save_var(db.actor, id .. "_dq_stash", nil)
+end
+
+local map_stashes = {}
+local map_session, map_generation
+
+local function active_map_stashes()
+	local session, generation = api.session_identity()
+	if map_session ~= session or map_generation ~= generation then
+		map_stashes = {}
+		map_session, map_generation = session, generation
+	end
+	return map_stashes
+end
+
+function map_stash_state(id, item, box, members)
+	if not (api and api.is_map_server and api.is_map_server() and api.session_identity) then return end
+	local stash_access = active_map_stashes()
+	stash_access[id] = nil
+	if type(item) ~= "number" or type(box) ~= "number" or type(members) ~= "string" then return end
+	local allowed = {}
+	for character in members:gmatch("%d+") do allowed[tonumber(character)] = true end
+	stash_access[id] = { item = item, box = box, allowed = allowed }
+end
+
+-- Engine entry point for authoritative inventory requests.
+function stash_move_allowed(item, source, destination)
+	if not enabled() then return true end
+	if api.is_map_server and api.is_map_server() then
+		if not (api.is_active and api.is_active()) then return false end
+		local host_id = api.to_host_id
+		if not host_id then return false end
+		local key = host_id(item)
+		if not api.session_identity then return false end
+		for _, acl in pairs(active_map_stashes()) do
+			if acl.item == key then
+				if destination == 65535 then return acl.allowed[host_id(source)] == true end
+				return acl.allowed[host_id(destination)] == true and (source == 65535 or host_id(source) == acl.box)
+			end
+		end
+		return false
+	end
+	local tm = task_manager.get_task_manager()
+	local audience = coop_tasks.task_audience()
+	if not (tm and audience) then return false end
+	for id in pairs(tm.task_info) do
+		local objective = stash_objective(id)
+		if objective and objective.item == item and stash_item(objective) then
+			local record = audience.record(id)
+			if not record or record.fin then return false end
+			if destination == 65535 then return record.inn[source] == true end
+			return record.inn[destination] == true and (source == 65535 or source == objective.box)
+		end
+	end
+	return false
+end
+
+function patch_stash()
+	coop_util.module("tasks_stash")
+	local status = task_status_functor.drx_sl_quest_item_task_status
+	task_status_functor.drx_sl_quest_item_task_status = function(tsk, id)
+		if not template_of(id) or objective_kind(id) ~= "stash" then return status(tsk, id) end
+		if not stash_item(stash_objective(id)) then return "fail" end
+		tsk.stage = stash_ready(id) and 1 or 0
+	end
+	local target = task_functor.drx_sl_quest_item_task_target
+	task_functor.drx_sl_quest_item_task_target = function(id, field, params, tsk)
+		if not template_of(id) or objective_kind(id) ~= "stash" then return target(id, field, params, tsk) end
+		if field ~= "target" or not tsk then return end
+		if tsk.stage == 1 then return tsk.task_giver_id end
+		local item = stash_item(stash_objective(id))
+		if item then return item.parent_id == 65535 and item.id or item.parent_id end
+	end
+end
+
+local installed_ini
+
+function install_task_ini()
+	local manager = task_manager
+	local ini = manager and manager.task_ini
+	if not ini or ini == installed_ini then return end
+	local proxy = {}
+	setmetatable(proxy, { __index = function(self, method)
+		local read = ini[method]
+		if type(read) ~= "function" then return read end
+		local function call(_, ...)
+			local id, key, default = ...
+			local template = template_of(id)
+			if not template or not enabled() then return read(ini, ...) end
+			if method == "r_string_to_condlist" then
+				local source = ini:r_string_ex(template, key) or default
+				if source then
+					if key == "on_complete" and objective_kind(id) == "stash" then
+						source = source:gsub("=remove_item%(drx_sl_quest_item_%d+%)", "")
+					end
+					source = source:gsub("[%w_]+", function(token)
+						if token == template or token:sub(1, #template + 1) == template .. "_" then
+							return id .. token:sub(#template + 1)
+						end
+					end)
+					return xr_logic.parse_condlist(nil, id, key, source)
+				end
+				return nil
+			end
+			return read(ini, template, select(2, ...))
+		end
+		self[method] = call
+		return call
+	end })
+	manager.task_ini = proxy
+	installed_ini = proxy
+end
+
+function dialog_entry(id, present)
+	local template = template_of(id)
+	if not template or not enabled() then return end
+	local cache = axr_task_manager and axr_task_manager.CFG_CACHE
+	if type(cache) == "table" then cache[id] = present and cache[template] or nil end
+end
+
+function reward_to_submitter()
+	return enabled() and config:r_bool_ex("alpha_quests", "reward_to_submitter") == true
+end
+
+function patch_prerequisites()
+	local original = xr_conditions.has_completed_task_prerequisites
+	xr_conditions.has_completed_task_prerequisites = function(actor, npc, params, ...)
+		if enabled() and params and params[1] and (template_of(params[1]) or not allows(params[1])) then return false end
+		return original(actor, npc, params, ...)
+	end
+end

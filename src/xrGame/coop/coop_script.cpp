@@ -2620,6 +2620,8 @@ void register_raw(lua_State* L)
 		{"spot_is_local", &l_spot_is_local},
 		{"story_hold_infos", &l_story_hold_infos},
 		{"story_local_task", &l_story_local_task},
+		{"quest_stash_bind", &requests::lua_bind_reserved_stash},
+		{"quest_stash_drop", &requests::lua_drop_reserved_stash},
 		{"story_task_audience", &l_story_task_audience}, // who sees a task
 		{"story_resend_tasks", &l_story_resend_tasks},
 		{"life_of", &l_life_of},
@@ -2635,6 +2637,7 @@ void register_raw(lua_State* L)
 		{"party_leave", &party::lua_leave},
 		{"party_kick", &party::lua_kick},
 		{"party_state", &party::lua_state},
+		{"party_quest_characters", &party::lua_quest_characters},
 		{"player_interaction_peer", &l_player_interaction_peer},
 		{"player_interaction_trade", &l_player_interaction_trade},
 		{"player_invitation_answer", &l_player_invitation_answer},

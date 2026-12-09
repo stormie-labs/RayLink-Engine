@@ -1,0 +1,651 @@
+-- Сервер (srv): кто видит задание в мире с картами по серверам (docs/MODES.md)
+--[[
+	Anomaly Coop - who sees a task in a world with split levels (docs\plans\2026-11-16-task-audience.md, section A). Test:
+	tests\lua\test_srv_task_audience.lua. World server only. Its callbacks, its save and its part for the Core
+	(coop_quests_core.part("audience"): coop_tasks, coop_quests_trust) come from coop_mode.when_srv: in the co-op there is no part,
+	and every task is everybody's.
+
+	In a split-levels world players may be in different factions. When a task is given it gets an AUDIENCE: the characters
+	who see it. Decided once, per character, kept for the task's life:
+	  - side task: a character X is out when the giver's faction is X's enemy by the game's own sum,
+	    relation_registry.community_relation(giver faction, true faction of X) + community_goodwill(giver faction, X)
+	    <= game_relations.ENEMIES (-1000, stock game_relations.script:34-36, 603). The taker is always in. A task with no giver,
+	    or a giver whose faction cannot be told (no object, a monster, an unknown community), gets NO record.
+	  - storyline task (drx_sl_*, lttz_*): in iff the character's true faction is the task's (coop_srv_storyline.owner_of_task, else
+	    the taker's). The taker is in.
+	  - change-faction task (drx_sl_*_cf_task_*): the taker alone.
+	A character who joins later is judged after the saved audiences are restored. The world sends one native list per join;
+	the ready event, a task sync request and the world tick all use the same join record. A faction change re-judges only the
+	storyline tasks for that character. A later change of goodwill re-judges nothing.
+	The record is pushed to the engine (coop.story_task_audience), which then sends the task's engine messages only to the
+	audience; coop_tasks sends its own Lua messages, takes requests and shares rewards by it.
+
+	Off (no record ever, every function says "everybody") when: the world has no split levels (coop_faction.split_mode()),
+	the engine has no coop.story_task_audience (an older exe: one log line), this is not the authority (a client, a map server).
+
+	For coop_tasks (host):
+		on() -> bool                             records are made and used now
+		classify(id) -> "side" | "story" | "cf"
+		giver_faction(giver_id) -> faction | nil
+		on_give(id, giver, taker_character)      a task is being given: (re)computes its record and pushes it
+		record(id) -> record | nil               { k, gf, sf, t = taker character, inn = { [c] = true }, out = { [c] = true } }
+		sees_character(id, c) -> bool            no record: true
+		sync_join(peer) -> bool | nil            true when no join work remains; nil means no matching current avatar or live join
+		drop(id) / prune(task_info)              the task ended: its record is marked finished and KEPT (see below)
+		any() -> bool                            at least one record of a running task is in use
+	A finished task stays in the engine's journal for ever (its task manager never erases one), so its record and its engine
+	entry stay too: otherwise every peer would be sent it, finished. A finished record is frozen: a late joiner is not judged
+	for it (unjudged = out: he never had it), a faction change does not move it; a re-give of the id makes the record anew.
+	At most FINISHED_MAX finished records are kept (the engine's table holds 4096, engine/src/xrCoop/coop_task_audience.h):
+	beyond it the oldest finished (by a saved sequence number) are dropped with their engine entries, and those old finished
+	tasks become visible to everybody (the accepted cost of the bound), one log line per batch.
+--]]
+
+local api = rawget(_G, "coop") -- engine namespace (nil on an exe without co-op)
+
+local tostring, tonumber, type, pairs, ipairs, pcall, next = tostring, tonumber, type, pairs, ipairs, pcall, next
+local table_sort = table.sort
+
+local TAG = "[coop-audience]"
+local STORE = "coop_task_audience" -- m_data key
+local CHANGED = "coop_faction_changed" -- coop_faction's script callback (peer, character_id, old, new)
+local ENEMIES_DEFAULT = -1000 -- game_relations.ENEMIES (stock game_relations.script:34-36)
+-- gameplay_disguise.possible_factions, as coop_faction FACTIONS
+local FACTIONS = {
+	army = true, bandit = true, csky = true, dolg = true, ecolog = true, freedom = true, killer = true, monolith = true,
+	stalker = true, renegade = true, greh = true, isg = true,
+}
+
+FINISHED_MAX = 2000 -- finished records kept at most (module field: a test may lower it)
+
+local aud = {} -- task id -> record
+local need_push = false -- At least one audience needs a native install.
+local was_on = false -- The audience tick has run for this session and world.
+local session_serial, world_generation
+local seq = 0 -- the number of the last finished record (saved in each record as n)
+local said_off = false
+local listening = false
+local stats = { made = 0, none = 0, finished = 0, dropped = 0, pushed = 0, refused = 0, late = 0, moved = 0 }
+local JOIN_MAX = coop_util.MAX_PEER
+local MEMBER_MAX = 64 -- Native task_audience::kMaxMembers.
+local joins = {} -- Fixed slots, reused across joins and sessions.
+for peer = 1, JOIN_MAX do joins[peer] = { generation = 0 } end
+local join_failed, join_dropped, members_dropped = 0, 0, 0
+local all_members, trimmed_members, kept_members = {}, {}, {} -- Scratch for synchronous native installs.
+
+local log = coop_util.logger(TAG)
+
+local mod, call = coop_util.module, coop_util.call
+local world_server = coop_srv_roles.world_server
+
+local function engine_ok()
+	return api ~= nil and type(api.story_task_audience) == "function"
+end
+
+-- The authority of a split-levels world with an engine that filters.
+function on()
+	if not world_server() then return false end
+	local cf = mod("coop_faction")
+	local alpha = api and api.is_dedicated and api.is_dedicated() and coop_alpha_quests.enabled()
+	if not alpha and not (cf and call(cf.split_mode) == true) then return false end
+	if not engine_ok() then
+		if not said_off then
+			said_off = true
+			log("the engine has no coop.story_task_audience: every task is shown to everybody")
+		end
+		return false
+	end
+	return true
+end
+
+-------------------------------------------------------------------------------
+-- The decision
+-------------------------------------------------------------------------------
+function classify(id)
+	if type(id) ~= "string" then return "side" end
+	if id:find("^drx_sl_") then
+		if id:find("^drx_sl_.+_cf_task_") then return "cf" end
+		return "story"
+	end
+	if id:find("^lttz_") then return "story" end
+	-- the Brain Scorcher pair (coop_srv_scorcher.script): Monolith's own task, taken by a Monolith player
+	if id:find("^coop_scorcher_") then return "story" end
+	return "side"
+end
+
+local function field(se, name)
+	local ok, v = pcall(function() return se[name] end)
+	return ok and v or nil
+end
+
+local function community_of(se)
+	local ok, c = pcall(function() return se:community() end)
+	return ok and type(c) == "string" and c ~= "" and c or nil
+end
+
+-- The giver's faction from his server object (offline-safe). A squad (DRX gives pass the squad): its player_id, else its
+-- commander's community. "trader" is mapped as the stock does it (dialogs.script:105-112: the squad's player_id, then
+-- "trader" -> "stalker").
+function giver_faction(giver)
+	if type(giver) ~= "number" then return nil end
+	local ao = rawget(_G, "alife_object") or alife_object
+	local se = call(ao, giver)
+	if not se then return nil end
+	local comm
+	local cmd = field(se, "commander_id")
+	if cmd ~= nil then -- a squad
+		local pid = field(se, "player_id")
+		comm = type(pid) == "string" and pid ~= "" and pid or nil
+		if comm == nil then
+			local okc, cid = pcall(function() return se:commander_id() end)
+			local leader = okc and type(cid) == "number" and call(ao, cid) or nil
+			comm = leader and community_of(leader) or nil
+		end
+	else
+		comm = community_of(se)
+		if comm == "trader" then
+			local gid = field(se, "group_id")
+			local squad = type(gid) == "number" and gid ~= 65535 and call(ao, gid) or nil
+			local pid = squad and field(squad, "player_id")
+			if type(pid) == "string" and pid ~= "" then comm = pid end
+		end
+	end
+	if comm == "trader" then comm = "stalker" end
+	return FACTIONS[comm] and comm or nil
+end
+
+local function true_faction(c)
+	local cf = mod("coop_faction")
+	local f = cf and call(cf.faction_of_character, c)
+	return type(f) == "string" and f or nil
+end
+
+local function enemies()
+	local gr = mod("game_relations")
+	local v = gr and tonumber(gr.ENEMIES)
+	return v or ENEMIES_DEFAULT
+end
+
+-- Side task: is character c an enemy of the giver's faction gf? The game's own sum, the stock threshold (<= ENEMIES).
+local function hostile(gf, c)
+	local f = true_faction(c)
+	if not f then return false end -- nothing to judge by: shown, as today
+	local rr = rawget(_G, "relation_registry") or relation_registry
+	if not rr then return false end
+	local ok, sum = pcall(function()
+		return (tonumber(rr.community_relation(gf, f)) or 0) + (tonumber(rr.community_goodwill(gf, c)) or 0)
+	end)
+	return ok and type(sum) == "number" and sum <= enemies()
+end
+
+local function sees(rec, c)
+	if rec.k == "alpha_party" then return rec.inn[c] == true end
+	if c == rec.t then return true end
+	if rec.k == "cf" then return false end
+	if rec.k == "story" then return true_faction(c) == rec.sf end
+	return not hostile(rec.gf, c)
+end
+
+local function judge(rec, c)
+	if type(c) ~= "number" then return end
+	if sees(rec, c) then
+		rec.inn[c], rec.out[c] = true, nil
+	else
+		rec.inn[c], rec.out[c] = nil, true
+	end
+end
+
+-- The characters of the world now: in the game (coop_tasks.participant_ids) and the reward group's members (also away).
+local function characters()
+	local ids, seen = {}, {}
+	local function put(c)
+		if type(c) == "number" and not seen[c] then ids[#ids + 1], seen[c] = c, true end
+	end
+	local ct = mod("coop_tasks")
+	for _, c in ipairs(ct and call(ct.participant_ids) or {}) do put(c) end
+	local rg = mod("coop_reward_group")
+	for _, m in ipairs(rg and call(rg.list) or {}) do put(type(m) == "table" and m.id or nil) end
+	return ids
+end
+
+local function keep_member(rec, c)
+	if c ~= nil and rec.inn[c] and not kept_members[c] and #trimmed_members < MEMBER_MAX then
+		kept_members[c] = true
+		trimmed_members[#trimmed_members + 1] = c
+	end
+end
+
+local function members(rec)
+	for c in pairs(rec.inn) do all_members[#all_members + 1] = c end
+	if #all_members <= MEMBER_MAX then return all_members, 0 end
+	keep_member(rec, rec.t)
+	for peer = 1, JOIN_MAX do keep_member(rec, api.avatar_of(peer)) end
+	if rec.order then
+		for _, c in ipairs(rec.order) do keep_member(rec, c) end
+	end
+	if #trimmed_members < MEMBER_MAX then
+		table_sort(all_members)
+		for _, c in ipairs(all_members) do keep_member(rec, c) end
+	end
+	return trimmed_members, #all_members - #trimmed_members
+end
+
+local function push(id)
+	local rec = aud[id]
+	local ok, res
+	if rec then
+		local list, dropped = members(rec)
+		ok, res = pcall(api.story_task_audience, id, list)
+		if ok and res == true and dropped > 0 then
+			for _, c in ipairs(all_members) do
+				if not kept_members[c] then rec.inn[c], rec.out[c] = nil, true end
+			end
+			members_dropped = members_dropped + dropped
+			if not rec.trim_logged then
+				rec.trim_logged = true
+				log("! audience '%s' trimmed: dropped %d", id, dropped)
+			end
+		end
+		for i = #all_members, 1, -1 do all_members[i] = nil end
+		for i = #trimmed_members, 1, -1 do
+			kept_members[trimmed_members[i]], trimmed_members[i] = nil, nil
+		end
+	else
+		ok, res = pcall(api.story_task_audience, id, nil)
+	end
+	if ok and res == true then
+		stats.pushed = stats.pushed + 1
+		return true
+	end
+	stats.refused = stats.refused + 1
+	log("! the engine did not take the audience of '%s' (%s)", tostring(id), tostring(ok and res or "error"))
+	return false
+end
+
+-- Host, inside the give (before the stock give runs): the record of task `id` is made anew.
+local function peer_of_char_for_quest(character)
+	if type(character) ~= "number" then return nil end
+	local tasks = mod("coop_tasks")
+	return tasks and call(tasks.peer_for_character, character)
+end
+
+function on_give(id, giver, taker)
+	if type(id) ~= "string" then return end
+	local had = aud[id] ~= nil
+	aud[id] = nil
+	if not on() then return end
+	if coop_alpha_quests.enabled() and coop_alpha_quests.allows(id) then
+		local peer = peer_of_char_for_quest(taker)
+		local ids = peer and api.party_quest_characters(peer)
+		local rec = { k = "alpha_party", t = taker, inn = {}, out = {}, party = ids and #ids > 1 or false }
+		if type(taker) == "number" then rec.inn[taker] = true end
+		for _, character in ipairs(ids or {}) do rec.inn[character] = true end
+		aud[id] = rec
+		return push(id)
+	end
+	local kind = classify(id)
+	local rec = { k = kind, t = type(taker) == "number" and taker or nil, inn = {}, out = {} }
+	if kind == "side" then
+		rec.gf = giver_faction(giver)
+		if not rec.gf then
+			stats.none = stats.none + 1
+			log("'%s': giver %s has no faction to judge by: shown to everybody", id, tostring(giver))
+			if had then push(id) end
+			return
+		end
+	elseif kind == "story" then
+		local sl = mod("coop_srv_storyline")
+		local f = sl and call(sl.owner_of_task, id)
+		rec.sf = type(f) == "string" and f ~= "" and f or (rec.t and true_faction(rec.t)) or nil
+		if not rec.sf then
+			stats.none = stats.none + 1
+			log("'%s': no faction for the storyline task: shown to everybody", id)
+			if had then push(id) end
+			return
+		end
+	elseif not rec.t then -- cf with nobody to give it to
+		stats.none = stats.none + 1
+		log("'%s': the taker has no character: shown to everybody", id)
+		if had then push(id) end
+		return
+	end
+	if rec.t then judge(rec, rec.t) end
+	for _, c in ipairs(characters()) do judge(rec, c) end
+	aud[id] = rec
+	stats.made = stats.made + 1
+	push(id)
+end
+
+function record(id)
+	if not on() then return nil end
+	return aud[id]
+end
+
+function any()
+	if next(aud) == nil or not on() then return false end
+	for _, rec in pairs(aud) do
+		if not rec.fin then return true end
+	end
+	return false
+end
+
+function sees_character(id, c)
+	local rec = record(id)
+	if not rec then return true end
+	return type(c) == "number" and rec.inn[c] == true
+end
+
+-- A character seen for the first time by the tasks of now (a late joiner): judged once, kept (a reconnect keeps him).
+local function judge_new(c)
+	local ok = true
+	for id, rec in pairs(aud) do
+		-- a finished task is not judged for him: he never had it (unjudged = out)
+		if not rec.fin and not rec.inn[c] and not rec.out[c] then
+			judge(rec, c)
+			if rec.inn[c] and not push(id) then
+				rec.inn[c] = nil -- Keep this task unjudged until the engine accepts the audience.
+				ok = false
+			else
+				stats.late = stats.late + 1
+			end
+		end
+	end
+	return ok
+end
+
+local function reset_joins()
+	for peer = 1, JOIN_MAX do
+		local rec = joins[peer]
+		rec.generation, rec.sent, rec.refresh = 0, false, false
+	end
+	join_failed, join_dropped, members_dropped = 0, 0, 0
+end
+
+local function check_session()
+	local serial, world = api.session_identity()
+	if serial == session_serial and world == world_generation then return end
+	session_serial, world_generation = serial, world
+	reset_joins()
+	was_on = false
+	need_push = next(aud) ~= nil
+	for _, rec in pairs(aud) do rec.pending = true end
+end
+
+local function observe_join(peer, generation)
+	local rec = joins[peer]
+	if not rec then
+		join_dropped = join_dropped + 1
+		if join_dropped == 1 then log("! native join resend refused: #%d is outside the %d player slots", peer, JOIN_MAX) end
+		return nil
+	end
+	if rec.generation ~= generation then rec.generation, rec.sent, rec.refresh = generation, false, false end
+	return rec
+end
+
+local function advance_join(peer, rec)
+	if rec.sent and not rec.refresh then return true end
+	if not was_on or need_push then return false end
+	if not rec.sent then
+		local character = api.avatar_of(peer)
+		if type(character) ~= "number" or character <= 0 then return nil end
+		if not judge_new(character) then return false end
+	end
+	local ok, sent = pcall(api.story_resend_tasks, peer)
+	if not ok or sent ~= true then
+		join_failed = join_failed + 1
+		if join_failed == 1 then log("! native join resend for #%d deferred: %s", peer, tostring(sent)) end
+		return false
+	end
+	rec.sent = true
+	if rec.refresh then
+		rec.refresh = false
+		coop_tasks_mirror.audience_resync(peer)
+	end
+	return true
+end
+
+function sync_join(peer)
+	if not on() then return true end
+	check_session()
+	local generation = api.join_generation(peer)
+	if generation == 0 then return nil end
+	local rec = observe_join(peer, generation)
+	if not rec then return false end
+	return advance_join(peer, rec)
+end
+
+local function on_character_detached(character, disconnected)
+	if not on() then return end
+	local ct = mod("coop_tasks")
+	local peer = peer_of_char_for_quest(character)
+	local changed = false
+	for id, rec in pairs(aud) do
+		if rec.k == "alpha_party" and not rec.fin and rec.inn[character]
+			and (disconnected or rec.party) then
+			rec.inn[character], rec.out[character] = nil, true
+			changed = true
+			local replacement
+			for c in pairs(rec.inn) do
+				if not replacement or c < replacement then replacement = c end
+			end
+			if replacement then coop_alpha_quests.drop_stash_from(id, character) end
+			local was_taker = rec.t == character
+			if was_taker then rec.t = replacement end
+			rec.pending = not push(id)
+			need_push = need_push or rec.pending
+			if peer and joins[peer] then joins[peer].refresh = true end
+			if not replacement or was_taker then ct.detach_alpha_quest_member(id, replacement) end
+		end
+	end
+	if changed then coop_tasks_mirror.host_scan(false) end
+end
+
+local function on_player_ready(peer, character, generation)
+	if not on() or not coop_mode.seat_plays(peer) or generation == 0 or api.join_generation(peer) ~= generation then return end
+	if api.avatar_of(peer) ~= character then return end
+	check_session()
+	observe_join(peer, generation)
+end
+
+-- More than FINISHED_MAX finished records: the oldest finished go, with their engine entries (those tasks are shown to
+-- everybody from now on), one log line for the batch.
+local function trim()
+	local max = tonumber(FINISHED_MAX) or 2000
+	local fin = {}
+	for id, rec in pairs(aud) do
+		if rec.fin then fin[#fin + 1] = id end
+	end
+	if #fin <= max then return end
+	table_sort(fin, function(a, b) return (aud[a].n or 0) < (aud[b].n or 0) end)
+	local n = #fin - max
+	for i = 1, n do
+		aud[fin[i]] = nil
+		if engine_ok() then push(fin[i]) end
+	end
+	stats.dropped = stats.dropped + n
+	log("%d finished task audiences dropped (more than %d kept): those old finished tasks are shown to everybody", n, max)
+end
+
+-- The task left the task manager's task_info (completed, failed, cancelled, removed). The engine keeps it in its journal for
+-- ever: the record and its engine entry stay, marked finished and numbered (the bound drops the oldest first).
+function drop(id)
+	local rec = aud[id]
+	if rec == nil or rec.fin then return end
+	seq = seq + 1
+	rec.fin, rec.n = true, seq
+	coop_alpha_quests.clear_stash(id)
+	stats.finished = stats.finished + 1
+	trim()
+end
+
+function prune(task_info)
+	if type(task_info) ~= "table" or next(aud) == nil then return end
+	local gone = {}
+	for id, rec in pairs(aud) do
+		if not rec.fin and task_info[id] == nil then gone[#gone + 1] = id end
+	end
+	for _, id in ipairs(gone) do drop(id) end
+end
+
+-- coop_faction_changed: only the storyline tasks are judged again for that character.
+local function on_faction_changed(peer, c, old, new)
+	if type(c) ~= "number" or not on() then return end
+	check_session()
+	local changed = false
+	for id, rec in pairs(aud) do
+		if rec.k == "story" and not rec.fin then -- a finished task stays as it ended
+			local was = rec.inn[c] == true
+			judge(rec, c)
+			if was ~= (rec.inn[c] == true) then
+				changed = true
+				stats.moved = stats.moved + 1
+				rec.pending = true
+				need_push = true
+			end
+		end
+	end
+	if changed and type(peer) == "number" and peer > 0 then
+		local generation = api.join_generation(peer)
+		if generation ~= 0 then
+			local join = observe_join(peer, generation)
+			if join then join.refresh = true end
+		end
+	end
+end
+
+-------------------------------------------------------------------------------
+-- Save, load, the engine after a load
+-------------------------------------------------------------------------------
+local function keys(set)
+	local list = {}
+	for c in pairs(set) do list[#list + 1] = c end
+	table_sort(list)
+	return list
+end
+
+local function save_state(m_data)
+	if not world_server() then return end
+	local kept = {}
+	for id, rec in pairs(aud) do
+		kept[id] = { k = rec.k, gf = rec.gf, sf = rec.sf, t = rec.t, i = keys(rec.inn), o = keys(rec.out),
+			f = rec.fin or nil, n = rec.fin and rec.n or nil, party = rec.party or nil }
+	end
+	m_data[STORE] = next(kept) and kept or nil
+end
+
+local function load_state(m_data)
+	reset_joins()
+	aud = {}
+	seq = 0
+	was_on = false
+	need_push = false
+	local s = m_data[STORE]
+	if type(s) ~= "table" then return end
+	for id, e in pairs(s) do
+		if type(id) == "string" and type(e) == "table" and (e.k == "side" or e.k == "story" or e.k == "cf" or e.k == "alpha_party") then
+			local rec = { k = e.k, gf = e.gf, sf = e.sf, t = tonumber(e.t), inn = {}, out = {}, party = e.party == true }
+			if e.f == true then
+				rec.fin, rec.n = true, tonumber(e.n) or 0
+				if rec.n > seq then seq = rec.n end
+			end
+			if type(e.i) == "table" then
+				rec.order = e.i
+				for _, c in ipairs(e.i) do if type(c) == "number" then rec.inn[c] = true end end
+			end
+			for _, c in ipairs(type(e.o) == "table" and e.o or {}) do if type(c) == "number" then rec.out[c] = true end end
+			if rec.k == "alpha_party" and not rec.fin then
+				for character in pairs(rec.inn) do rec.out[character] = true end
+				rec.inn = {}
+				rec.cancel_on_load = true
+			end
+			rec.pending = true
+			aud[id] = rec
+		end
+	end
+	need_push = next(aud) ~= nil
+end
+
+-- Finish pending native installs before a join or refresh can send a filtered list.
+local function tick()
+	if not on() then
+		if session_serial ~= nil then reset_joins() end
+		session_serial, world_generation = nil, nil
+		was_on = false
+		return
+	end
+	check_session()
+	was_on = true
+
+	for id, rec in pairs(aud) do
+		if rec.cancel_on_load then
+			if coop_tasks.detach_alpha_quest_member(id) then rec.cancel_on_load = nil end
+		elseif rec.k == "alpha_party" and not rec.fin then
+			coop_alpha_quests.retry_stash_drop(id)
+		end
+	end
+	if need_push then
+		local pending = false
+		for id, rec in pairs(aud) do
+			if rec.pending then
+				rec.pending = not push(id)
+				if rec.pending then pending = true end
+			end
+		end
+		need_push = pending
+	end
+	for peer = 1, JOIN_MAX do
+		local generation = api.join_generation(peer)
+		local rec = observe_join(peer, generation)
+		if generation ~= 0 and (not rec.sent or rec.refresh) and not need_push then advance_join(peer, rec) end
+	end
+end
+
+function print_status()
+	local n, f = 0, 0
+	for _, rec in pairs(aud) do
+		n = n + 1
+		if rec.fin then f = f + 1 end
+	end
+	log("%s | %d records (%d finished); made %d, none %d, finished %d, dropped by the bound %d, pushed %d, refused %d, late judged %d, moved %d",
+		on() and "on" or "off", n, f, stats.made, stats.none, stats.finished, stats.dropped, stats.pushed, stats.refused, stats.late,
+		stats.moved)
+	local pending = 0
+	for _, rec in ipairs(joins) do
+		if rec.generation ~= 0 and (not rec.sent or rec.refresh) then pending = pending + 1 end
+	end
+	log("native join resends: pending %d, failed %d, dropped %d", pending, join_failed, join_dropped)
+	log("trimmed audience members %d", members_dropped)
+end
+
+function on_game_start()
+	if not api then return end
+	if not engine_ok() then
+		said_off = true
+		printf("%s %s", TAG, "the engine has no coop.story_task_audience: every task is shown to everybody")
+	end
+	coop_mode.when_srv(function()
+		coop_util.add_status("coop_srv_task_audience", 201)
+		local function listen()
+			if listening then return end
+			listening = true
+			-- coop_route.declare avoids a duplicate warning when coop_faction also declares CHANGED.
+			if not pcall(coop_route.declare, CHANGED) then
+				local add = rawget(_G, "AddScriptCallback") or AddScriptCallback
+				if type(add) == "function" then pcall(add, CHANGED) end
+			end
+			RegisterScriptCallback(CHANGED, on_faction_changed)
+			coop_route.declare("coop_quest_character_detached")
+			RegisterScriptCallback("coop_quest_character_detached", on_character_detached)
+		end
+
+		RegisterScriptCallback("save_state", save_state)
+		RegisterScriptCallback("load_state", load_state)
+		RegisterScriptCallback("coop_player_ready", on_player_ready)
+		-- the world server loads its save before its session starts, and so before this: what that save brought
+		coop_mode.late_load(load_state)
+		coop_route.every(250, tick)
+		-- coop_faction declares its callback in its own on_game_start: listen once the game runs, whatever the order of scripts
+		coop_mode.at_first_update(listen)
+		coop_quests_core.set_part("audience", coop_srv_task_audience)
+	end)
+end

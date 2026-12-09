@@ -1,0 +1,187 @@
+-- Сервер (srv): половина сервера мира без игрока в Lua — новый мир, тестовая карта, мир из файла, проверка сейва (docs/MODES.md)
+--[[ Anomaly Coop: the dedicated host's half in Lua (docs/DEDICATED_HOST.md). The process has a whole game's Lua and a ghost for an actor on the service level fake_start, and no screen
+	 where somebody chooses a new game.
+
+	 A new world: the stock new game reads [character_creation] of axr_options.ltx, which the faction-select screen writes. Without a faction
+	 no storyline is set up; without new_game_story_mode the world gets story_mode_disabled. new_game_map stays out: with it the stock
+	 actor_on_first_update changes the level, and the actor of this process stays where it is. new_game_loadout and new_game_money stay out too:
+	 they are for a character, and this one is nobody.
+
+	 Test map: stock IsTestMode() means "the actor is on fake_start", the empty level of a test or of the moment before a new game moves on. Here
+	 it is where the actor stands for good, and the one-time setup of a new world (game_setup, itms_manager) must not take this for a test.
+
+	 Both run from coop_mode.when_srv. The server layer answers in a -coop_dedicated process from its start, before its
+	 session (coop_srv_mode), so the function runs in axr_main's loop of on_game_start (when coop_srv_mode installs the layer), before the
+	 stock reads [character_creation] or IsTestMode (on_game_load, actor_on_first_update). Elsewhere the srv layer answers (a map server, a
+	 player's machine of a server world) it does nothing; in the co-op it never runs.
+	 Called by the engine by name (coop_dedicated.cpp, layer srv): stage_new_world, load_allowed. The creator's facts of a staged world read the
+	 record only and the Core asks them: coop_game_settings.creator / creator_facts / creator_made.
+]]
+
+local api = rawget(_G, "coop") -- engine namespace, nil on an exe without co-op
+
+local NEW_WORLD = {
+	new_game_difficulty = 1,
+	new_game_economy = 1,
+	new_game_economy_treasure = 1,
+	new_game_story_mode = true,
+	new_game_faction = "stalker",
+	new_game_character_name = "server",
+}
+-- A test map from the debug key, a start map from an earlier run: their stock meaning is the opposite of this world's.
+local NEVER = { "new_game_map", "new_game_test", "new_game_money", "new_game_loadout" }
+
+local function print_dedicated(head, line)
+	local pf = rawget(_G, "printf")
+	if pf then pcall(pf, "%s", head .. " " .. line) end
+end
+
+local log = coop_util.logger("[coop] dedicated:", print_dedicated)
+
+local mod, on = coop_util.module, coop_srv_roles.dedicated
+
+-- The record of the world in force (coop_game_settings): a world staged from coop_new_world.ltx has one, a plain new world none.
+local function record()
+	local gs = mod("coop_game_settings")
+	if not (gs and type(gs.active) == "function") then return nil end
+	local ok, r = pcall(gs.active)
+	return ok and type(r) == "table" and r or nil
+end
+
+-- A world staged from coop_new_world.ltx is the creator's choice, and the record that came with it (the engine
+-- carried it over the restart of Lua at the world start: coop.game.stage_new) says so. Without a record: NEW_WORLD as always.
+local function world_settings()
+	local r = record()
+	local w = r and type(r.world) == "table" and r.world
+	if not (w and type(r.faction) == "string" and r.faction ~= "") then return NEW_WORLD, false end
+	local t = {}
+	for key, value in pairs(NEW_WORLD) do t[key] = value end
+	t.new_game_faction = r.faction
+	if type(w.difficulty) == "number" then t.new_game_difficulty = w.difficulty end
+	if type(w.economy) == "number" then t.new_game_economy, t.new_game_economy_treasure = w.economy, w.economy end
+	t.new_game_story_mode = w.story == true or nil -- the stock screen writes nothing for an unchecked box
+	t.new_game_opened_routes = w.routes == true or nil
+	return t, true
+end
+
+function new_world_settings()
+	local config = axr_main and axr_main.config
+	if not config then return false end
+	local settings, staged = world_settings()
+	if coop_alpha_quests.enabled() then
+		local freeplay = {}
+		for key, value in pairs(settings) do freeplay[key] = value end
+		freeplay.new_game_story_mode = nil
+		settings = freeplay
+		config:w_value("character_creation", "new_game_story_mode")
+	end
+	for key, value in pairs(settings) do config:w_value("character_creation", key, value) end
+	if staged then
+		-- a key whose value is nil above (story off, routes closed) is removed: what an earlier run left must not count
+		for _, key in ipairs({ "new_game_story_mode", "new_game_opened_routes" }) do
+			if settings[key] == nil then config:w_value("character_creation", key) end
+		end
+		log("the new world of the staging file: faction %s, difficulty %s, economy %s, story %s, routes %s", tostring(settings.new_game_faction),
+			tostring(settings.new_game_difficulty), tostring(settings.new_game_economy), tostring(settings.new_game_story_mode == true),
+			tostring(settings.new_game_opened_routes == true))
+	end
+	for _, key in ipairs(NEVER) do config:w_value("character_creation", key) end
+	return true
+end
+
+-------------------------------------------------------------------------------
+-- A new world from coop_new_world.ltx (-coop_stage, xrCoop\coop_world_stage.h)
+-------------------------------------------------------------------------------
+local FACTOR_SOURCES = { g = true, e = true, s = true }
+
+-- A value of the file as the record keeps it: text for o / m / c (the schema's canonical form), a number or a boolean for g / e / s.
+local function record_value(key, raw)
+	local src = key:match("^(%a)|")
+	if FACTOR_SOURCES[src] then
+		if raw == "true" then return true end
+		if raw == "false" then return false end
+		return tonumber(raw)
+	end
+	local sc = mod("coop_game_schema")
+	return sc and type(sc.canon) == "function" and sc.canon(key, raw) or raw
+end
+
+-- Called by the engine (coop_dedicated.cpp first_frame) before the new world starts. `stage` is the file as the engine parsed and checked
+-- it (coop_world_stage.h): { world = { id, name, title, faction, story, routes, difficulty, economy }, values = { [key] = text },
+-- creator = { name, icon, loadout = { sec, ... }, money, map, bare } | nil }; an absent flag or preset is nil. The record is built as the
+-- game's new world screen builds it and handed to the engine (coop_game_settings.stage_new), which keeps it over the restart of Lua and
+-- gives it to before_world_start("new"). true, or false and why: then nothing is staged and the engine starts no world.
+function stage_new_world(path, stage)
+	local w = type(stage) == "table" and type(stage.world) == "table" and stage.world
+	if not w then return false, "no stage" end
+	if type(w.faction) ~= "string" or w.faction == "" then return false, "the stage has no faction" end
+	local r, gs = mod("coop_game_record"), mod("coop_game_settings")
+	if not (r and gs and type(gs.stage_new) == "function") then return false, "no coop_game_record or coop_game_settings" end
+	local values, dropped = {}, 0
+	for key, raw in pairs(type(stage.values) == "table" and stage.values or {}) do
+		local v = type(key) == "string" and type(raw) == "string" and record_value(key, raw)
+		if v == nil or v == false and raw ~= "false" then
+			dropped = dropped + 1
+			log("! the staging file's %s = '%s' is not a value of its kind: dropped", tostring(key), tostring(raw))
+		else
+			values[key] = v
+		end
+	end
+	-- A world a world server stages is a world of split levels by what it is (its maps are its map servers'). The record says so
+	-- whatever the file does (a file without [values] would give a card with "split": false), and the game's card and the launcher's
+	-- send "Continue" of it to a world server again. It is also a world server's world: c|coop_world_server on, so Continue of it
+	-- starts a world server.
+	for _, key in ipairs({ "c|coop_split_levels", "c|coop_world_server" }) do
+		local on = record_value(key, "1")
+		if on == nil or on == false then on = "1" end
+		values[key] = on
+	end
+	local c = type(stage.creator) == "table" and stage.creator or nil
+	local name = type(w.name) == "string" and w.name ~= "" and w.name or (c and type(c.name) == "string" and c.name) or ""
+	local rec = r.new(values, { name = name, title = w.title, faction = w.faction,
+		world = { story = w.story, routes = w.routes, difficulty = w.difficulty, economy = w.economy } })
+	if type(w.id) == "string" and w.id:find("^[%w_%-]+$") and #w.id <= 64 then rec.id = w.id end
+	if c then
+		rec.creator = { name = c.name, icon = c.icon, map = c.map, loadout = c.loadout, money = c.money, bare = c.bare == true, used = false }
+	end
+	local ok, why = gs.stage_new(rec)
+	if not ok then
+		log("! the staging file %s: the record is not staged (%s)", tostring(path), tostring(why))
+		return false, "the record is not staged: " .. tostring(why or "?")
+	end
+	local n = 0
+	for _ in pairs(values) do n = n + 1 end
+	log("staged from %s: world %s, faction %s, %d value(s) (%d dropped), creator: %s", tostring(path), tostring(rec.id), w.faction, n, dropped,
+		c and string.format("%d item(s), %d RU, map '%s'%s", type(c.loadout) == "table" and #c.loadout or 0, tonumber(c.money) or 0,
+			tostring(c.map or ""), c.bare and ", bare" or "") or "none (the window at his first join)")
+	return true
+end
+
+-- May a world server load this save? Not a world of a host who plays in it: that save's actor is the host's own character, and a
+-- world server turns the save's actor into its ghost, so he would lose his character without a word; worlds a playing host made
+-- are not carried over. A world made for a world server says so in its record
+-- (c|coop_world_server, set by stage_new_world). A save without a game record passes: nothing says whose it is (a server's own
+-- world made without a staging file has none). The guard never stops a server by its own error.
+-- -> true | false, why. Called by the engine before it loads a save (coop_dedicated.cpp start_world).
+function load_allowed(stem)
+	local gs = mod("coop_game_settings")
+	if not (gs and type(gs.game_of_save) == "function") then return true end
+	local ok, id, rec = pcall(gs.game_of_save, stem)
+	if not ok or type(rec) ~= "table" then return true end
+	local v = type(rec.values) == "table" and rec.values["c|coop_world_server"] or nil
+	if v == true or tonumber(v) == 1 then return true end
+	log("! the save '%s' is a world of a host who plays in it (game %s): a world server does not load it", tostring(stem), tostring(id))
+	return false, "the save '" .. tostring(stem) .. "' is a world whose host plays in it: a world server cannot run it (he would lose his character)"
+end
+
+-- Everything that writes the stock's globals and the machine's config runs from coop_mode.when_srv: nothing of it in the co-op.
+function on_game_start()
+	if not api then return end
+	coop_mode.when_srv(function()
+		if not on() then return end -- a map server or a player's machine of a server world: their actor and screen are the stock's
+		rawset(_G, "IsTestMode", function() return false end)
+		if api.dedicated_new_world() and not new_world_settings() then
+			printf("! [coop] dedicated: no axr_main.config, the new world starts without its settings")
+		end
+	end)
+end

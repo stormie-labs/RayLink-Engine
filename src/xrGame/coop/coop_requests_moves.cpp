@@ -45,6 +45,34 @@ namespace requests
 {
 namespace
 {
+bool is_reserved_stash_section(const CSE_Abstract* item)
+{
+	if (!item || (!g_coop_dedicated && !is_map_server()))
+		return false;
+	return READ_IF_EXISTS(pSettings, r_bool, item->s_name, "coop_quest_stash_copy", FALSE) ||
+	    item->s_name == "drx_sl_quest_item_1" || item->s_name == "drx_sl_quest_item_2" ||
+	    item->s_name == "drx_sl_quest_item_3";
+}
+
+bool stash_move_allowed(u16 item, u16 source, u16 destination)
+{
+	if (!is_reserved_stash_section(world::server_entity(item)))
+		return true;
+	bool allowed = false;
+	std::string error;
+	const auto result = luafn::call_named(ai().script_engine().lua(), "coop_alpha_quests", "stash_move_allowed",
+	    &luafn::traceback,
+	    [&](lua_State* L)
+	    {
+		    lua_pushinteger(L, item);
+		    lua_pushinteger(L, source);
+		    lua_pushinteger(L, destination);
+		    return 3;
+	    },
+	    1, [&](lua_State* L) { allowed = lua_type(L, -1) == LUA_TBOOLEAN && lua_toboolean(L, -1); }, error);
+	return result == luafn::Fail::None && allowed;
+}
+
 constexpr float kDropPosRange = 100.f;
 constexpr float kReachRange = 15.f; // player character <-> item/container, with lag slack
 
@@ -340,6 +368,8 @@ Reason player_move(u16 item, u16 src, u16 dst, const Fvector* drop_pos, xr_strin
 // when they refused it (else left empty).
 Reason admitted_move(u16 item, u16 src, u16 dst, const Fvector* drop_pos, xr_string& refused)
 {
+	if (!stash_move_allowed(item, src, dst))
+		return Reason::NotAllowed;
 	switch (admission::route_of(dst, dst != kNoId && is_player(events::root_of(dst))))
 	{
 	case admission::Route::Stock: return apply_move(item, src, dst, drop_pos);
@@ -587,7 +617,7 @@ Reason host_destroy(const Req& q, u16 item)
 	CSE_Abstract* e = world::server_entity(item);
 	if (!e)
 		return Reason::Missing;
-	if (smart_cast<CSE_ALifeCreatureAbstract*>(e))
+	if (smart_cast<CSE_ALifeCreatureAbstract*>(e) || !stash_move_allowed(item, kNoId, kNoId))
 		return Reason::NotAllowed;
 	const u16 root = events::root_of(item);
 	const bool mine = root == q.proxy || (e->ID_Parent == kNoId && events::host_last_holder(item) == q.proxy);
@@ -637,6 +667,49 @@ ScriptMoveCounters g_script_moves;
 // ruck. False lets CScriptGameObject::TransferItem send that very pair on this process
 // (no move rule: it stays in one inventory); the server hooks relay nothing (back where it was), the creature's snapshot carries
 // its empty hands to the copies.
+int lua_bind_reserved_stash(lua_State* L)
+{
+	u16 item = kNoId;
+	u16 box = kNoId;
+	bool bound = false;
+	if (g_coop_dedicated && mode().decides_world() && lua_api::arg_object_id(L, 1, item) &&
+	    lua_api::arg_object_id(L, 2, box) && lua_type(L, 3) == LUA_TSTRING)
+	{
+		auto* entity = world::server_entity(item);
+		size_t length = 0;
+		const char* identity = lua_tolstring(L, 3, &length);
+		if (entity && entity->ID_Parent == box &&
+		    READ_IF_EXISTS(pSettings, r_bool, entity->s_name, "coop_quest_stash_copy", FALSE) &&
+		    length < 64 && std::string_view(identity, length).find_first_not_of("abcdefghijklmnopqrstuvwxyz_0123456789") ==
+		        std::string_view::npos && std::string_view(identity, length).rfind("coop_dq_simulation_task_", 0) == 0)
+		{
+			entity->set_name_replace(identity);
+			bound = true;
+		}
+	}
+	lua_pushboolean(L, bound);
+	return 1;
+}
+
+int lua_drop_reserved_stash(lua_State* L)
+{
+	u16 item = kNoId;
+	u16 owner = kNoId;
+	bool dropped = false;
+	if (g_coop_dedicated && mode().decides_world() && lua_api::arg_object_id(L, 1, item) &&
+	    lua_api::arg_object_id(L, 2, owner))
+	{
+		const auto* entity = world::server_entity(item);
+		if (is_reserved_stash_section(entity) && entity->ID_Parent == owner)
+		{
+			const Fvector position = position_of(owner);
+			dropped = apply_move(item, owner, kNoId, &position) == Reason::Ok;
+		}
+	}
+	lua_pushboolean(L, dropped);
+	return 1;
+}
+
 bool host_transfer_item(u16 item, u16 from, u16 to)
 {
 	if (!mode().decides_here())
