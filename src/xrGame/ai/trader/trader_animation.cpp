@@ -3,6 +3,7 @@
 #include "ai_trader.h"
 #include "../../script_callback_ex.h"
 #include "../../game_object_space.h"
+#include "../../coop/coop_sound.h"
 
 
 /////////////////////////////////////////////////////////////////////////////////////////
@@ -70,6 +71,7 @@ void CTraderAnimation::set_sound(LPCSTR sound, LPCSTR anim)
 	m_sound = xr_new<ref_sound>();
 	m_sound->create(sound, st_Effect, SOUND_TYPE_WORLD);
 	m_sound->play(m_trader);
+	coop::sound::on_trader_sound(m_trader, *m_sound); // coop: the other players hear it
 }
 
 void CTraderAnimation::remove_sound()
@@ -125,12 +127,14 @@ void CTraderAnimation::external_sound_start(LPCSTR phrase)
 	m_sound = xr_new<ref_sound>();
 	m_sound->create(phrase, st_Effect, SOUND_TYPE_WORLD);
 	m_sound->play(m_trader);
+	coop::sound::on_trader_sound(m_trader, *m_sound); // coop: the other players hear it
 
 	m_motion_head.invalidate();
 }
 
 void CTraderAnimation::external_sound_stop()
 {
+	coop::sound::on_trader_sound_stop(m_trader, m_sound); // coop: the other players' copy ends too
 	if (m_sound) remove_sound();
 }
 

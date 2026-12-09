@@ -54,6 +54,8 @@ constexpr u64 kGroundCacheMs = 400;
 constexpr float kGroundCacheMove = 0.3f;
 constexpr float kGroundRay = 2.f;
 constexpr u32 kLogBurst = 20;
+// A trader's line (CTraderAnimation): its one sound slot. A newer line cuts the older one, a stop ends it.
+constexpr u32 kTraderLineMask = u32(-1);
 
 int g_npc_sounds = 1; // console coop_npc_sounds 0/1
 float g_sound_dist = 100.f; // console coop_npc_sound_dist: hearing range of a sound that does not tell its own
@@ -949,6 +951,30 @@ void on_ability_sound(CObject* owner, ref_sound& snd, const Fvector& at, const C
 	s.offset[1] = off.y;
 	s.offset[2] = off.z;
 	record(go, s, radius_of(snd), matters(snd, go), skip ? skip->ID() : kNoId);
+}
+
+void on_trader_sound(CObject* trader, ref_sound& snd)
+{
+	if (!host_recording())
+		return;
+	CGameObject* go = relay_source(trader);
+	LPCSTR path = go ? relay_path(snd) : nullptr;
+	if (!path)
+		return;
+	NpcSound s;
+	s.object = go->ID();
+	s.path = path;
+	s.flags = u8(NpcSound::Follow | NpcSound::Mask);
+	s.mask = kTraderLineMask;
+	record(go, s, radius_of(snd), matters(snd, go));
+}
+
+void on_trader_sound_stop(CObject* trader, ref_sound* snd)
+{
+	if (!snd || !snd->_feedback() || !host_recording())
+		return;
+	if (CGameObject* go = relay_source(trader))
+		record_stop(go, kTraderLineMask);
 }
 
 SGameMtlPair* step_pair(CEntityAlive* creature, SGameMtlPair* engine_pair)

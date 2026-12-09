@@ -8,7 +8,9 @@
 //   - CScriptSound play / play_at_pos / play_no_feedback on a creature (Lua sound_object): played once where it
 //     started (3D only, never 2D or looped sounds);
 //   - the abilities that play a ref_sound of their own (a burer's wave, telekinesis, a giant's threat and stomp),
-//     from one line at each site: played once where they started.
+//     from one line at each site: played once where they started;
+//   - a trader's lines (CTraderAnimation: scripted phrases of its logic, dialog lines): follow the trader, a newer line cuts
+//     the older one and external_sound_stop ends it, as the trader's one sound slot does on the host.
 // Player characters (the host's actor, client proxies, avatars) are never relayed. On a client, CSoundPlayer::play
 // on a host-driven creature is muted (the host is authoritative for creature sounds, no doubles from local paths
 // such as Die() or Lua relays); avatars keep their own sounds.
@@ -78,6 +80,11 @@ void on_script_sound(CObject* owner, ref_sound& sound, const Fvector* at, u32 fl
 // An ability of `owner` played `sound` at `at`, on neither path above. Host: as a script sound. `skip`: a player's character
 // whose own machine plays it (the target of a burer's wave).
 void on_ability_sound(CObject* owner, ref_sound& sound, const Fvector& at, const CObject* skip = nullptr);
+// CTraderAnimation::set_sound / external_sound_start after the line started (a trader's scripted phrase, a dialog line).
+// Host: records it on the trader, with the mask of the trader's one sound slot, so a newer line cuts the older one.
+void on_trader_sound(CObject* trader, ref_sound& sound);
+// CTraderAnimation::external_sound_stop, first line. Host: a line still playing ends on the clients as well.
+void on_trader_sound_stop(CObject* trader, ref_sound* sound);
 // CStepManager::update: the material pair for the current step. Puppet stalkers and avatars get the ground under
 // their feet from a ray; everything else keeps `engine_pair`.
 SGameMtlPair* step_pair(CEntityAlive* creature, SGameMtlPair* engine_pair);
