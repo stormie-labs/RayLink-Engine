@@ -179,7 +179,7 @@ void XRay::Engine::GameThread()
         do
         {
             Device.LuaGCCount++;
-            if (Device.LuaGC() == 1) // 1 informs that GC cycle is complete
+            if (RL_LUA_STEP(Device.LuaGC()) == 1) // 1 informs that GC cycle is complete
             {
                 Device.LuaGCDone = true;
                 break;
@@ -188,10 +188,7 @@ void XRay::Engine::GameThread()
         } while (Device.isRendering && Device.LuaGCCount < psLua_ParallelGC_CallAmount);
     };
     if (psLua_ParallelGC && Device.LuaGC)
-    {
-        RL_FRAME_QUEUE(LuaGC);
-        Device.secondary_tasks.run(LuaGC);
-    }
+        frame_trace::RunLuaGC(Device.secondary_tasks, LuaGC);
 
 	{
 		PROF_EVENT("seqFrameMT");

@@ -38,7 +38,17 @@ private:
     const native::ShaderBindings bindings_;
 };
 
-class VertexShader final : public Shader { friend class Programs; using Shader::Shader; };
+class VertexShader final : public Shader
+{
+public:
+    bool AcceptsPositionOnlyMesh() const { return acceptsPositionOnlyMesh; }
+
+private:
+    friend class Programs;
+    VertexShader(const BYTE* data, SIZE_T size, native::ShaderBindings bindings, bool positionOnly)
+        : Shader(data, size, std::move(bindings)), acceptsPositionOnlyMesh(positionOnly) {}
+    const bool acceptsPositionOnlyMesh;
+};
 class PixelShader final : public Shader { friend class Programs; using Shader::Shader; };
 class GeometryShader final : public Shader { friend class Programs; using Shader::Shader; };
 class HullShader final : public Shader { friend class Programs; using Shader::Shader; };

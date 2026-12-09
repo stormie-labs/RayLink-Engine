@@ -2,6 +2,7 @@
 #pragma hdrstop
 
 #include "xrXMLParser.h"
+#include "XmlExpansion.h"
 
 extern void XMLLuaCallback(CXml &m_xml, LPCSTR xml_string);
 
@@ -26,6 +27,7 @@ void CXml::ClearInternal()
 
 void ParseFile(LPCSTR path, CMemoryWriter& W, IReader* F, CXml* xml)
 {
+	xml_load::Expansion expansion(W, *F, xml->m_xml_file_name); // coop: time expansion before parsing and Lua.
 	string4096 str;
 
 	while (!F->eof())
@@ -134,8 +136,7 @@ void CXml::Load(LPCSTR path, LPCSTR xml_filename)
 	W.w_stringZ("");
 	FS.r_close(F);
 
-	// Parse appends to existing children. Only a fresh document represents these bytes alone.
-	m_canReuseParse = !m_Doc.FirstChild();
+	m_canReuseParse = !m_Doc.FirstChild(); // Parse appends to existing children.
 	m_Doc.Parse(&m_Doc, (LPCSTR)W.pointer());
 	if (m_Doc.Error())
 	{
@@ -146,8 +147,7 @@ void CXml::Load(LPCSTR path, LPCSTR xml_filename)
 
 	m_root = m_Doc.FirstChildElement();
 	XMLLuaCallback(*this, (LPCSTR)W.pointer());
-	// A nested load on this object also disables reuse for the outer callback.
-	m_canReuseParse = false;
+	m_canReuseParse = false; // A nested load also invalidates reuse by the outer callback.
 }
 
 void CXml::LoadFromString(LPCSTR xml_string, LPCSTR parsed_source)

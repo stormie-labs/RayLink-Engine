@@ -25,10 +25,8 @@ void CRender::level_Load(IReader* fs)
 {
 	R_ASSERT(0!=g_pGameLevel);
 	R_ASSERT(!b_loaded);
-#ifdef RAYLINK_DX12
-	Target->lighting.RequestSunReset();
-	dx12::LevelLoadTimings timings;
-#endif
+	RL_LEVEL_LOAD(Target->lighting.RequestSunReset());
+	RL_LEVEL_LOAD(dx12::LevelLoadTimings timings); // coop: bind load marks to the original level.
 
 	// Begin
 	pApp->LoadBegin();
@@ -54,11 +52,11 @@ void CRender::level_Load(IReader* fs)
 			LPSTR delim = strchr(n_sh, '/');
 			*delim = 0;
 			xr_strcpy(n_tlist, delim + 1);
+			RL_LEVEL_LOAD(dx12::LevelLoadTimings::MaterialSlot material(timings, i));
 			Shaders[i] = dxRenderDeviceRender::Instance().Resources->Create(n_sh, n_tlist);
 		}
 		chunk->close();
 	}
-
 	RL_LEVEL_LOAD(timings.EndShaders());
 
 	// Components

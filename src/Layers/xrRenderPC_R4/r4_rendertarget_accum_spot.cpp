@@ -160,6 +160,10 @@ void CRenderTarget::accum_spot(light* L)
 		// Constants
 		float att_R = L->range * .95f;
 		float att_factor = 1.f / (att_R * att_R);
+#ifdef RAYLINK_DX12
+		lighting.localConstants.Apply(RCache, L_pos, att_factor, L_clr, L_spec, m_Texgen, m_Texgen_J,
+			m_Shadow, m_Lmap, Device.m_SecondViewport.IsSVPFrame() ? -1 : L->sss_id);
+#else
 		RCache.set_c("Ldynamic_pos", L_pos.x, L_pos.y, L_pos.z, att_factor);
 		RCache.set_c("Ldynamic_color", L_clr.x, L_clr.y, L_clr.z, L_spec);
 		RCache.set_c("m_texgen", m_Texgen);
@@ -172,6 +176,7 @@ void CRenderTarget::accum_spot(light* L)
 			RCache.set_c("sss_id", L->sss_id);
 		else
 			RCache.set_c("sss_id", -1);
+#endif
 
 		// Fetch4 : enable
 		//		if (RImplementation.o.HW_smap_FETCH4)	{

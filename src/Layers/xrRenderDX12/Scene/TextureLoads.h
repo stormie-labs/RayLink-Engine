@@ -125,7 +125,12 @@ public:
         auto pin = std::make_shared<Ref>(owner);
         auto request = std::make_shared<Request>(pin);
         pending.push_back(pin);
-        if (!owner->load.Reserve(preloaded)) return true;
+        if (!owner->load.Reserve(preloaded))
+        {
+            // No worker received this pin. The caller still holds owner.
+            pending.pop_back();
+            return true;
+        }
         request->reserved = true;
 
         // This caller builds without C++ unwinding. Explicitly release the

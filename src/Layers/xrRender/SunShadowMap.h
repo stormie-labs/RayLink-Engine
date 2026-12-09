@@ -37,6 +37,7 @@ inline void draw_shadow_map(CRender& render, u32 index, light& source)
     source.X.D.combine = current.cull_xform;
 
 #ifdef RAYLINK_DX12
+    dx12::sun_work::Queued(index, queues);
     ShadowPass history(*render.Target);
     if (history.restore(render, index, source, opaque, forward))
     {
@@ -69,5 +70,35 @@ inline void draw_shadow_map(CRender& render, u32 index, light& source)
 #ifdef RAYLINK_DX12
     history.save(current);
 #endif
+}
+
+inline void accumulate_cascade(CRender& render, u32 index)
+{
+    RL_SUN_ACCUM(index);
+    auto& target = *render.Target;
+    auto& cascades = render.m_sun_cascades;
+    auto& current = cascades[index];
+    target.phase_accumulator();
+
+#if defined(USE_DX10) || defined(USE_DX11)
+    if (target.use_minmax_sm_this_frame())
+    {
+        PIX_EVENT(SE_SUN_NEAR_MINMAX_GENERATE);
+        target.create_minmax_SM();
+    }
+    PIX_EVENT(SE_SUN_NEAR);
+#endif
+
+    if (index == 0)
+        target.accum_direct_cascade(SE_SUN_NEAR, current.xform, current.xform, current.bias);
+    else if (index < cascades.size() - 1)
+        target.accum_direct_cascade(SE_SUN_MIDDLE, current.xform, cascades[index - 1].xform, current.bias);
+    else
+        RL_SUN_MEASURE(farDirect, target.accum_direct_cascade(
+            SE_SUN_FAR, current.xform, cascades[index - 1].xform, current.bias));
+
+    RCache.set_xform_world(Fidentity);
+    RCache.set_xform_view(Device.mView);
+    RCache.set_xform_project(Device.mProject);
 }
 }

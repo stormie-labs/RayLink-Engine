@@ -32,6 +32,9 @@ inline void Save()
           ",opaque_sort_waits,opaque_sort_wait_us,opaque_pso_creates,opaque_pso_create_us,opaque_pso_max_us"
           ",opaque_draw_commands,opaque_target_prepares,opaque_target_binds,opaque_pso_selects,opaque_pso_binds", file);
     sun_work::Header(file);
+    fputs(",lua_gc_steps,lua_gc_steps_us,lua_gc_step_max_us", file);
+    sun_work::PacketHeader(file);
+    fputs(",move_client_receive_us,move_game_events_us,move_spawn_events_us,move_level_inherited_us,move_spawn_sort_wait_us,move_spawn_sort_us", file);
     fputc('\n', file);
     for (unsigned i = 0; i < capacity; ++i)
     {
@@ -53,6 +56,11 @@ inline void Save()
         fprintf(file, ",%lld,%lld,%lld,%lld,%lld", count(work.drawCommands), count(work.targetPrepares),
             count(work.targetBinds), count(work.psoSelects), count(work.psoBinds));
         sun_work::Write(file, row.sun);
+        const double tickUs = 1000000. / frequency.QuadPart;
+        fprintf(file, ",%llu,%.0f,%.0f", row.luaSteps, row.luaTicks * tickUs, row.luaLongest * tickUs);
+        sun_work::WritePackets(file, row.sun);
+        for (const auto& part : row.move)
+            fprintf(file, ",%.0f", part.measured ? part.ticks * tickUs : -1.);
         fputc('\n', file);
     }
     const bool failed = ferror(file) != 0;

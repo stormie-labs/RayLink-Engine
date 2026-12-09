@@ -24,6 +24,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <thread>
 
 string64 g_coop_nick = "";
 
@@ -53,25 +54,71 @@ constexpr u32 kLoadHoldMs = link_hold::kLoadHoldMs;
 // while loading stays "connected", his character in the world, until the load hold runs out (kLoadHoldMs), and his
 // restarted game cannot take his place before. Installed while a session runs (only a session holds the link), in front
 // of the handler that was there (the console's cvar dump).
-crashhandler* g_next_crash_handler = nullptr;
-bool g_crash_hook_exit_registered = false;
+std::atomic<crashhandler*> g_next_crash_handler{nullptr};
 // Set by on_crash (any thread), never cleared: no frame and no load stage holds the link after a crash
 // (link_hold::FrameState::crashed). The flag only spares the work: the guarantee is the sealed hold
-// (Session::seal_connection_hold), since a caller that read the flag just before on_crash still arms.
+// (Session::seal_transport_hold), since a caller may already have read the flag before on_crash.
 std::atomic<bool> g_crashed{false};
+
+// Both physical sessions are members of Manager. A phase change can stop their
+// transports but cannot destroy either hold word. Keep the last target for a
+// crash hook already fetched before detach. Only an active session may arm a hold.
+struct WorldHold
+{
+	static_assert(std::atomic<Session*>::is_always_lock_free && std::atomic<u32>::is_always_lock_free);
+	std::atomic<Session*> active{nullptr}, last{nullptr};
+	std::atomic<u32> readers{0};
+
+	void select(Session* world)
+	{
+		if (world) last.store(world);
+		active.store(world);
+		// A crash can race a change of role. Either it sees this publication
+		// or the owner sees the crash and seals the new transport here.
+		if (world && g_crashed.load()) world->seal_transport_hold();
+	}
+
+	void arm()
+	{
+		++readers;
+		Session* world = active.load();
+		if (const u32 ms = link_hold::blocking_work_hold_ms(world != nullptr, g_crashed.load()))
+			world->hold_transport(ms);
+		--readers;
+	}
+
+	void seal()
+	{
+		++readers;
+		if (Session* world = last.load())
+			world->seal_transport_hold();
+		--readers;
+	}
+
+	// Final exit only. With sequentially consistent operations a reader that
+	// saw either pointer is counted until its last transport access. Neither
+	// reader calls game code or the next crash hook while counted.
+	void retire()
+	{
+		active.store(nullptr);
+		last.store(nullptr);
+		while (readers.load()) std::this_thread::yield();
+	}
+};
+WorldHold g_world_hold;
 
 // Every crash path of xrDebug runs it: FATAL / R_ASSERT (backend, before the crash save), an access violation
 // (UnhandledFilter), CHECK_OR_EXIT (do_exit).
 void on_crash()
 {
 	g_crashed.store(true);
-	Manager::get().world_session().seal_connection_hold(); // atomics only: fine from any thread, also mid-crash
-	if (g_next_crash_handler)
-		g_next_crash_handler();
+	g_world_hold.seal();
+	if (const auto next = g_next_crash_handler.load())
+		next();
 }
 
 // Main thread. Idempotent; leaves alone a handler someone installed after ours.
-void set_crash_hook(bool on)
+void install_crash_hook(bool on)
 {
 	if (on == (Debug.get_crashhandler() == &on_crash))
 		return;
@@ -82,13 +129,28 @@ void set_crash_hook(bool on)
 	}
 	else
 	{
-		Debug.set_crashhandler(g_next_crash_handler);
+		Debug.set_crashhandler(g_next_crash_handler.load());
 		g_next_crash_handler = nullptr;
 	}
 }
 
-// At exit with a session still running: off before Manager (and its Session) is destroyed.
-void remove_crash_hook() { set_crash_hook(false); }
+void set_crash_hook(bool on)
+{
+	Session* world = on ? &Manager::get().world_session() : nullptr;
+	// Constructed from Manager::set_phase after Manager exists, hence destroyed
+	// before its sessions. Late snapshots can still call the hook after detach.
+	struct BeforeManagerExit
+	{
+		~BeforeManagerExit()
+		{
+			install_crash_hook(false);
+			g_world_hold.retire();
+		}
+	};
+	static BeforeManagerExit atExit;
+	g_world_hold.select(world);
+	install_crash_hook(on);
+}
 
 // "-key value" from the command line (the key as a whole word, ascii::find_key); false if absent. Value is empty if the
 // key has none. Core.Params is lower-cased: the value keeps the letters of the raw command line (a nick, an address).
@@ -269,6 +331,7 @@ void Manager::set_phase(Phase p)
 		return;
 	::Msg("[coop] phase %s -> %s", phase_name(m_phase), phase_name(p));
 	m_phase = p;
+	set_crash_hook(p != Phase::Off); // publish before any reentrant mode callbacks
 	if (p == Phase::Live)
 		m_live_since_ms = now_ms(); // the first stretch of play holds the link (link_hold::kSettleMs)
 	if (p == Phase::Off)
@@ -280,12 +343,6 @@ void Manager::set_phase(Phase p)
 	}
 	m_roles = roles_of(p);
 	g_mode_stamp.bump(); // the session's phase and this process's roles (and at Off its mode)
-	set_crash_hook(p != Phase::Off); // a crash releases the link hold
-	if (p != Phase::Off && !g_crash_hook_exit_registered)
-	{
-		g_crash_hook_exit_registered = true;
-		std::atexit(&remove_crash_hook); // registered after Manager's construction: runs before its destructor
-	}
 	// A session world never stands still. A pause from before the session (new game, menu) is lifted
 	// when this machine starts hosting or enters the world; in the session CanBePaused() refuses new ones.
 	if ((p == Phase::Hosting || p == Phase::Live) && Device.Paused())
@@ -1044,9 +1101,7 @@ void on_app_end()
 
 void on_blocking_work()
 {
-	Manager& m = Manager::get();
-	if (const u32 ms = link_hold::blocking_work_hold_ms(m.active(), g_crashed.load()))
-		m.world_session().hold_connection(ms); // atomics only: fine from a loader thread; refused after a crash
+	g_world_hold.arm();
 }
 
 // In a session no screen waits for a key after a load, whoever decides the world: the group's screens come off together

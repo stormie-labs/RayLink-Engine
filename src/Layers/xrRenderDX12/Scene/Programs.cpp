@@ -2,7 +2,9 @@
 #include "../ShaderLoadTimings.h"
 #include <d3d12shader.h>
 #include <d3dcompiler.h>
+#include <cstring>
 #include <new>
+#include <type_traits>
 
 namespace dx12::scene
 {
@@ -10,6 +12,27 @@ using Microsoft::WRL::ComPtr;
 namespace
 {
 std::atomic<UINT64> nextId{1};
+
+// The reduced shadow mesh supplies float3 POSITION0 (the input assembler fills w).
+// PSO validation requires even declared inputs whose ReadWriteMask is zero.
+bool acceptsPositionOnlyMesh(ID3D12ShaderReflection& reflection, UINT count)
+{
+    bool position = false;
+    for (UINT i = 0; i < count; ++i)
+    {
+        D3D12_SIGNATURE_PARAMETER_DESC input{};
+        if (FAILED(reflection.GetInputParameterDesc(i, &input))) return false;
+        // The reduced mesh changes vertex numbering, so SV_VertexID also needs the full mesh.
+        if (input.SystemValueType == D3D_NAME_INSTANCE_ID)
+            continue;
+        if (input.SystemValueType != D3D_NAME_UNDEFINED || !input.SemanticName ||
+            _stricmp(input.SemanticName, "POSITION") != 0 || input.SemanticIndex != 0 ||
+            input.ComponentType != D3D_REGISTER_COMPONENT_FLOAT32)
+            return false;
+        position = true;
+    }
+    return position;
+}
 
 // The shared enumerators have the same SDK values. Check their domains before
 // conversion. Disabled fields may be zero in the source but need legal PSO defaults.
@@ -73,7 +96,11 @@ try
         return E_INVALIDARG;
     native::ShaderBindings bindings(*reflection.Get(), desc);
     RL_SHADER_STOP(validation);
-    *out = new T(static_cast<const BYTE*>(data), size, std::move(bindings));
+    if constexpr (std::is_same_v<T, VertexShader>)
+        *out = new T(static_cast<const BYTE*>(data), size, std::move(bindings),
+            acceptsPositionOnlyMesh(*reflection.Get(), desc.InputParameters));
+    else
+        *out = new T(static_cast<const BYTE*>(data), size, std::move(bindings));
     return S_OK;
 }
 catch (const std::bad_alloc&) { return E_OUTOFMEMORY; }

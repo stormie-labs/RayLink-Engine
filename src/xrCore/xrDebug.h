@@ -1,6 +1,7 @@
 #ifndef xrDebugH
 #define xrDebugH
 #pragma once
+#include <atomic>
 
 typedef void crashhandler(void);
 typedef void on_dialog(bool before);
@@ -12,7 +13,8 @@ typedef bool device_lost_note(long code, char* out, unsigned int out_size);
 class XRCORE_API xrDebug
 {
 private:
-	crashhandler* handler;
+	// coop: a worker can take a crash callback while the main thread detaches a session.
+	std::atomic<crashhandler*> handler{nullptr};
 	on_dialog* m_on_dialog;
 	bool m_silent_fatal; // Anomaly Coop: set_silent_fatal
 
@@ -28,12 +30,12 @@ public:
 public:
 	crashhandler* get_crashhandler()
 	{
-		return handler;
+		return handler.load();
 	};
 
 	void set_crashhandler(crashhandler* _handler)
 	{
-		handler = _handler;
+		handler.store(_handler);
 	};
 
 	on_dialog* get_on_dialog()

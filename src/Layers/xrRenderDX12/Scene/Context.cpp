@@ -125,6 +125,14 @@ void Context::IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY topology)
     c.topology = topology;
     c.prepared.fixedState = 0;
 }
+bool Context::CanUsePositionOnlyMesh() const
+{
+    const auto& stages = state->current.stages;
+    const auto* vertex = static_cast<const VertexShader*>(stages[D3D12_SHADER_VISIBILITY_VERTEX].shader.Get());
+    return vertex && vertex->AcceptsPositionOnlyMesh() &&
+        !stages[D3D12_SHADER_VISIBILITY_HULL].shader && !stages[D3D12_SHADER_VISIBILITY_DOMAIN].shader;
+}
+
 void Context::IASetInputLayout(InputLayout* value)
 {
     auto& c = state->current;

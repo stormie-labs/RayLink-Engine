@@ -62,7 +62,10 @@
 #include "alife_simulator.h"
 #include "alife_object_registry.h"
 
-#include "xrCoop/coop_prefetch_life.h" // coop: SPAWN_ANTIFREEZE prefetch thread life
+#include "../xrEngine/frame_move_trace.h"
+#include "coop/coop_level_prefetch.h" // coop: SPAWN_ANTIFREEZE prefetch thread life
+#include "xrCoop/coop_ids.h"
+#include "xrCoop/coop_spawn_order.h"
 #include "coop/coop_spawn_commit.h" // coop: a discarded local packet has a terminal outcome
 #include "coop/coop_events.h" // coop: an ownership event to an object on its way out runs at a next frame
 #include "xrCoop/srv/coop_operator.h" // coop: op::redact, the command line in the log
@@ -85,101 +88,6 @@ u32 lvInterpSteps = 0;
 #ifdef SPAWN_ANTIFREEZE
 BOOL spawn_antifreeze = TRUE;
 BOOL spawn_antifreeze_debug = FALSE;
-
-// coop: the thread's life is per level and outlives nothing (xrCoop/coop_prefetch_life.h). The stock code had
-// one static event for every level, a stop flag and a lock inside the CLevel, and ~CLevel freed the containers before it
-// signalled the thread, without waiting: a batch in flight wrote into freed memory (0xC0000374 at level change).
-struct PrefetchLock // xrSRWLock with the names of std::shared_mutex
-{
-	xrSRWLock raw;
-	void lock() { raw.AcquireExclusive(); }
-	void unlock() { raw.ReleaseExclusive(); }
-	void lock_shared() { raw.AcquireShared(); }
-	void unlock_shared() { raw.ReleaseShared(); }
-};
-
-class PrefetchEvent // a manual-reset Win32 event, closed by its owner
-{
-public:
-	PrefetchEvent() : h(CreateEvent(nullptr, TRUE, FALSE, nullptr)) {}
-	~PrefetchEvent()
-	{
-		if (h)
-			CloseHandle(h);
-	}
-	PrefetchEvent(const PrefetchEvent&) = delete;
-	PrefetchEvent& operator=(const PrefetchEvent&) = delete;
-	void set() { SetEvent(h); }
-	void reset() { ResetEvent(h); }
-	bool wait(u32 ms) { return WaitForSingleObject(h, ms) == WAIT_OBJECT_0; }
-
-private:
-	HANDLE h;
-};
-static_assert(coop::prefetch::kForever == INFINITE, "coop::prefetch::kForever is passed to WaitForSingleObject");
-
-struct LevelPrefetchLife : coop::prefetch::Life<PrefetchLock, PrefetchEvent>
-{
-};
-
-struct spawn_and_prefetch_events
-{
-	NET_Queue_Event* spawn_events = nullptr;
-    spawn_events_data_map* spawn_events_data = nullptr;
-    prefetch_event_queue* prefetch_events = nullptr;
-    models_set* prefetched_models = nullptr;
-    LevelPrefetchLife* life = nullptr;
-};
-
-// The level's containers as the prefetch thread sees them; coop::prefetch::run calls these under the level's lock.
-struct PrefetchWork
-{
-	using Batch = prefetch_event_queue;
-
-	NET_Queue_Event* spawn_events;
-	spawn_events_data_map* spawn_events_data;
-	prefetch_event_queue* prefetch_events;
-	models_set* prefetched_models;
-
-	bool empty_locked() const
-	{
-		if (!prefetch_events->empty())
-			return false;
-		if (spawn_antifreeze_debug) Msg("[ProcessPrefetchEvents] called, but prefetch_events queue is empty");
-		return true;
-	}
-	void take_locked(Batch& batch)
-	{
-		if (spawn_antifreeze_debug) Msg("[ProcessPrefetchEvents] started, queue size %d", prefetch_events->size());
-		batch.swap(*prefetch_events); // move the events to temp queue, so we can continue processing prefetch_events in the main thread
-	}
-	bool known_locked(const xr_string& model) const { return prefetched_models->find(model) != prefetched_models->end(); }
-	void prefetch(const xr_string& model)
-	{
-		PROF_EVENT("ProcessPrefetchEvents");
-		if (spawn_antifreeze_debug) Msg("[ProcessPrefetchEvents] Prefetching model '%s' for spawn event", model.c_str());
-		::Render->models_PrefetchOne(model.c_str(), false);
-	}
-	void remember_locked(const xr_string& model)
-	{
-		prefetched_models->insert(model); // add model to prefetched models set to avoid double prefetching
-	}
-	void deliver_locked(Batch& batch)
-	{
-		for (auto& E : batch)
-		{
-			spawn_events->insert(E.p); // reinsert the event to spawn_events queue for further processing
-			spawn_events_data->emplace(E.id, E); // store the prefetch event data for later use in ProcessSpawnEvents
-		}
-		if (spawn_antifreeze_debug) Msg("[ProcessPrefetchEvents] finished, spawn_events queue size %d", spawn_events->queue.size());
-	}
-	void leaving(size_t dropped)
-	{
-		if (spawn_antifreeze_debug && dropped)
-			Msg("[ProcessPrefetchEvents] level closing: a batch of %u spawn events in flight dropped", u32(dropped));
-		if (spawn_antifreeze_debug) Msg("[ProcessPrefetchEvents] closeSignal received, destroying thread");
-	}
-};
 
 u16	GetSpawnInfo(NET_Packet& P, u16& parent_id, shared_str& section)
 {
@@ -340,7 +248,7 @@ CLevel::CLevel() :
     if (spawn_antifreeze_debug) Msg("prefetch_thread_signal CreateEvent");
     prefetch_life = xr_new<LevelPrefetchLife>(); // this level's own lock and events: no static handle shared between levels
     prefetch_lock = &prefetch_life->lock.raw;
-    auto events = new spawn_and_prefetch_events({ spawn_events, spawn_events_data, prefetch_events, prefetched_models, prefetch_life });
+    auto events = new PrefetchWork{ spawn_events, spawn_events_data, prefetch_events, prefetched_models, prefetch_life };
     thread_spawn(ProcessPrefetchEvents, "Pre-Spawn Prefetcher Thread", 0, events);
     Msg("CLevel::CLevel() Spawn Antifreeze initialized");
 #endif
@@ -616,51 +524,39 @@ bool CLevel::PostponedSpawn(u16 id)
     return it != queue->end() || it2 != queue2.end();
 }
 
-int CLevel::GetSpawnEventPriority(const NET_Event& e) const
-{
-    if (e.ID == M_EVENT)
-        return 0;
-
-    if (e.ID == M_SPAWN) {
-        auto data = make_intrusive<ProcessNetPacket>();
-        NET_Packet& P = data->P;
-        e.implication(P);
-
-        u16 parent_id = 0;
-        shared_str section;
-        GetSpawnInfo(P, parent_id, section);
-        if (parent_id < 0xFFFF)
-            return 1;
-
-        return 2;
-    }
-
-    return 0;
-}
-
-bool CLevel::SpawnEventCompare(const NET_Event& a, const NET_Event& b) const
-{
-    return GetSpawnEventPriority(a) > GetSpawnEventPriority(b);
-}
-
-// demonized: If called manually, be aware of ProcessPrefetchEvents thread, which may modify spawn_events queue at the same time, maybe fix later
 void CLevel::SortSpawnEventsQueue()
 {
-    xrSRWLockGuard g(prefetch_lock);
-    auto& queue = spawn_events->queue;
-    std::stable_sort(queue.begin(), queue.end(), [this](const NET_Event& a, const NET_Event& b) { return SpawnEventCompare(a, b); });
+    using coop::spawn_order::Rank;
+    using namespace dx12::trace;
+    MoveCall wait(MovePart::SpawnSortWait);
+    xrSRWLockGuard guard(prefetch_lock);
+    wait.Stop();
+    MoveCall sorting(MovePart::SpawnSort);
+
+    // Keep the original lock boundary. A later delivery stays at the tail until ProcessSpawnEvents.
+    intrusive_ptr<ProcessNetPacket> scratch;
+    coop::spawn_order::sort(spawn_events->queue, [&](const NET_Event& event) {
+        if (event.ID != M_SPAWN)
+            return Rank::other;
+        if (!scratch)
+            scratch = make_intrusive<ProcessNetPacket>();
+        event.implication(scratch->P);
+        u16 parent = 0;
+        shared_str section;
+        GetSpawnInfo(scratch->P, parent, section);
+        return parent == coop::kNoId ? Rank::root : Rank::child;
+    });
 }
 
 void CLevel::ProcessPrefetchEvents(void* args)
 {
-    auto events = reinterpret_cast<spawn_and_prefetch_events*>(args);
-    PrefetchWork work{ events->spawn_events, events->spawn_events_data, events->prefetch_events, events->prefetched_models };
-    LevelPrefetchLife* life = events->life;
+    auto* events = static_cast<PrefetchWork*>(args);
+    PrefetchWork work = *events;
     delete events;
 
     // coop: the stock loop, with the stop protocol of coop_prefetch_life.h (stop flag and signal resets under the
     // level's lock, early stop between models, no write once closing, `exited` set as the very last action)
-    coop::prefetch::run(*life, work);
+    coop::prefetch::run(*work.life, work);
 }
 
 // demonized: If called manually, be aware of ProcessPrefetchEvents thread, which may modify spawn_events queue at the same time, maybe fix later
@@ -1057,11 +953,11 @@ void CLevel::OnFrame()
 	else
 	{
 		Device.Statistic->netClient1.Begin();
-		ClientReceive();
+		RL_MOVE_CALL(ClientReceive, ClientReceive());
 		Device.Statistic->netClient1.End();
 	}
 	
-	ProcessGameEvents();
+	RL_MOVE_CALL(GameEvents, ProcessGameEvents());
 #ifdef SPAWN_ANTIFREEZE
 	{
 		bool queueEmpty = false;
@@ -1072,7 +968,7 @@ void CLevel::OnFrame()
 		if (!queueEmpty)
 		{
 			SortSpawnEventsQueue();
-			ProcessSpawnEvents();
+			RL_MOVE_CALL(SpawnEvents, ProcessSpawnEvents());
 		}
 	}
 #endif
@@ -1088,7 +984,7 @@ void CLevel::OnFrame()
         GameTaskManager().UpdateTasks();
 
 	// Inherited update
-	inherited::OnFrame();
+	RL_MOVE_CALL(LevelInherited, inherited::OnFrame());
 	// Draw client/server stats
 	if (!g_dedicated_server && psDeviceFlags.test(rsStatistic))
 	{

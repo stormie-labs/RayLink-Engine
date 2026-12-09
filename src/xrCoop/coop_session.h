@@ -313,11 +313,15 @@ public:
 	// The owner thread is about to block for long (a level load does not call update() for tens of seconds):
 	// keep the connection alive from a helper thread for up to `ms` from now; 0 releases. Without a hold a
 	// silent process is dropped by its peers after peer_timeout_ms (a crash dialog must not look alive).
-	// Thread-safe (the only Session calls that are: this and seal_connection_hold).
+	// Owner thread only. Both calls follow the current carrier, which can change during shutdown.
 	void hold_connection(uint32_t ms);
-	// This process crashed: the hold goes at once and no hold_connection takes any more, for the life of this Session
-	// (atomic with hold_connection: one racing with it cannot re-arm). Thread-safe, also mid-crash.
+	// Release and permanently seal the selected transport. A racing arm cannot undo the seal.
 	void seal_connection_hold();
+
+	// Any thread, including a crash callback, while this Session lives. The owner
+	// must select the physical session first. Neither call reads mutable routing.
+	void hold_transport(uint32_t ms);
+	void seal_transport_hold();
 	uint64_t keepalive_services() const; // helper services so far (diagnostics)
 	// A client: ms since anything (an acknowledgement too) came from the host; 0 when not a connected client.
 	uint32_t ms_since_host_heard() const;

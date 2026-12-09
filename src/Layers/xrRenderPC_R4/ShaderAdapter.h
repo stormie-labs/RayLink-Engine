@@ -6,6 +6,7 @@
 #include "ImplMotion.h"
 #include "DetailMotion.h"
 #include "SurfacePayload.h"
+#include "TessSurface.h"
 #include <bcrypt.h>
 #include <utility>
 #include <string>
@@ -213,7 +214,8 @@ ShaderReplacement SelectShader(Files& files, const char* base, std::string_view 
     std::string_view extension, int sample, std::string_view source)
 {
     const bool vertex = extension == "vs";
-    if (!vertex && extension != "ps") return {};
+    const bool tess = extension == "hs" || extension == "ds";
+    if (!vertex && extension != "ps" && !tess) return {};
 
     bool opened = false;
     bool surfaceRule = false;
@@ -234,6 +236,15 @@ ShaderReplacement SelectShader(Files& files, const char* base, std::string_view 
         if (size <= 0) return std::string{};
         return std::string(static_cast<const char*>(input->pointer()), size_t(size));
     };
+
+    if (tess)
+    {
+        const auto stem = name.substr(0, name.find('('));
+        if (stem != "DX11\\tess" && stem != "dx11\\tess") return {};
+        const auto rule = read("tess.dx12");
+        if (!opened) return {};
+        return {AdaptTessSurface(extension == "hs", source, rule, read), "tess.dx12"};
+    }
 
     auto exists = [&](const char* file) {
         const auto path = std::string(base) + file;

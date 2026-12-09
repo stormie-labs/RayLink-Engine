@@ -271,10 +271,8 @@ public:
 	void SortSpawnEventsQueue();
 private:
 	LevelPrefetchLife* prefetch_life = nullptr; // this level's own, created with the thread, freed after it left
-	int GetSpawnEventPriority(const NET_Event& e) const;
 	bool PostponedSpawnFind(u16 id, const NET_Event& E) const;
 	bool PostponedSpawnFind(u16 id, NET_Packet& P) const;
-	bool SpawnEventCompare(const NET_Event& a, const NET_Event& b) const;
 #endif	
 
 public:

@@ -1,5 +1,6 @@
 #pragma once
 #include "Native/Frames.h"
+#include "../../xrEngine/frame_move_trace.h"
 #include "OpaqueWork.h"
 #include "SunWork.h"
 #include <atomic>
@@ -33,6 +34,8 @@ struct Row
     DWORD frame{}, thread{};
     Interval parts[unsigned(Part::Count)]{};
     Interval passes[unsigned(native::Pass::Count)]{};
+    MoveTime move[unsigned(MovePart::Count)]{};
+    UINT64 luaSteps{}, luaTicks{}, luaLongest{};
     native::PassTimings gpu;
     opaque::Work opaque;
     sun_work::Work sun;
@@ -110,18 +113,41 @@ public:
 inline constexpr unsigned capacity = 3600;
 inline Capture<capacity> capture;
 
+// Only the parallel GC worker writes these fields before the frame join.
+class LuaStep
+{
+    Row* row = capture.Current();
+    UINT64 start = row ? Now() : 0;
+public:
+    ~LuaStep()
+    {
+        if (!row) return;
+        const auto elapsed = Now() - start;
+        ++row->luaSteps;
+        row->luaTicks += elapsed;
+        if (elapsed > row->luaLongest) row->luaLongest = elapsed;
+    }
+};
+
 class Span
 {
     Interval* interval;
+    bool bindsMove;
 public:
-    Span(Row* row, Part part) : interval(row ? &row->parts[unsigned(part)] : nullptr)
+    Span(Row* row, Part part) : interval(row ? &row->parts[unsigned(part)] : nullptr),
+        bindsMove(row && part == Part::Move)
     {
+        if (bindsMove) activeMove = row->move;
         if (interval) interval->Start();
     }
     explicit Span(Part part) : Span(capture.Current(), part) {}
     Span(const Span&) = delete;
     Span& operator=(const Span&) = delete;
-    ~Span() { if (interval) interval->end = Now(); }
+    ~Span()
+    {
+        if (interval) interval->end = Now();
+        if (bindsMove) activeMove = nullptr;
+    }
 };
 
 inline void Queue(Part part)

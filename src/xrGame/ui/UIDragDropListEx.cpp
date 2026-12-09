@@ -1,5 +1,6 @@
 #include "stdafx.h"
 #include "UIDragDropListEx.h"
+#include "../coop/coop_inventory_grid.h"
 #include "UIScrollBar.h"
 #include "object_broker.h"
 #include "UICellItem.h"
@@ -618,13 +619,9 @@ CUICellItem* CUICellContainer::FindSimilar(CUICellItem* itm)
 #else
 		CUICellItem* i = (CUICellItem*)(*it);
 #endif
-		if (i == itm)
+		// coop: skip self and mismatched stacks before the per-pair ini lookups.
+		if (i == itm || !i->EqualTo(itm))
 			continue;
-		// coop: the cheap section/condition compare first; the ini lookups below ran for every pair of cells,
-		// O(n^2) per list fill of a large trader stock.
-		if (!i->EqualTo(itm))
-			continue;
-
 		//Alundaio: Don't stack equipped items
 		PIItem iitem = (PIItem)i->m_pData;
 		if (iitem && iitem->m_pInventory)
@@ -724,33 +721,12 @@ CUICellItem* CUICellContainer::RemoveItem(CUICellItem* itm, bool force_root)
 
 Ivector2 CUICellContainer::FindFreeCell(const Ivector2& _size)
 {
-	Ivector2 tmp;
 	Ivector2 size = _size;
 
 	if (m_pParentDragDropList->GetVerticalPlacement())
 		std::swap(size.x, size.y);
 
-	for (tmp.y = 0; tmp.y <= m_cellsCapacity.y - size.y; ++tmp.y)
-		for (tmp.x = 0; tmp.x <= m_cellsCapacity.x - size.x; ++tmp.x)
-			if (IsRoomFree(tmp, _size))
-				return tmp;
-
-	if (m_pParentDragDropList->IsAutoGrow())
-	{
-		Grow();
-		return FindFreeCell(size);
-	}
-	else
-	{
-		m_pParentDragDropList->Compact();
-		for (tmp.y = 0; tmp.y <= m_cellsCapacity.y - size.y; ++tmp.y)
-			for (tmp.x = 0; tmp.x <= m_cellsCapacity.x - size.x; ++tmp.x)
-				if (IsRoomFree(tmp, _size))
-					return tmp;
-
-		R_ASSERT2(0, "there are no free room to place item");
-	}
-	return tmp;
+	return coop::PlaceGridItem(m_cells, m_cellsCapacity, size, *m_pParentDragDropList, [this] { Grow(); });
 }
 
 bool CUICellContainer::HasFreeSpace(const Ivector2& _size)
@@ -761,12 +737,7 @@ bool CUICellContainer::HasFreeSpace(const Ivector2& _size)
 	if (m_pParentDragDropList->GetVerticalPlacement())
 		std::swap(size.x, size.y);
 
-	for (tmp.y = 0; tmp.y <= m_cellsCapacity.y - size.y; ++tmp.y)
-		for (tmp.x = 0; tmp.x <= m_cellsCapacity.x - size.x; ++tmp.x)
-			if (IsRoomFree(tmp, _size))
-				return true;
-
-	return false;
+	return coop::FindGridSpace(m_cells, m_cellsCapacity, size, tmp);
 }
 
 bool CUICellContainer::IsRoomFree(const Ivector2& pos, const Ivector2& _size)
@@ -860,7 +831,6 @@ u32 CUICellContainer::GetCellsInRange(const Irect& rect, UI_CELLS_VEC& res)
 		for (int y = rect.y1; y <= rect.y2; ++y)
 			res.push_back(GetCellAt(Ivector2().set(x, y)));
 
-	std::unique(res.begin(), res.end());
 	return res.size();
 }
 
@@ -994,10 +964,7 @@ void CUICellContainer::Draw()
 			Fvector2 rect_offset;
 			rect_offset.set((drawLT.x + f_len.x * x + sp_len.x * x), (drawLT.y + f_len.y * y + sp_len.y * y));
 
-			Ivector2 cpos;
-			cpos.set(x, y);
-			cpos.add(TopVisibleCell());
-			CUICell& ui_cell = GetCellAt(cpos);
+			CUICell& ui_cell = m_cells_to_draw[x * (tgt_cells.height() + 1) + y]; // Same column order as GetCellsInRange.
 
 			u8 select_mode = 0;
 			if (!ui_cell.Empty())

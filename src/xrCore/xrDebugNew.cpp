@@ -4,7 +4,7 @@
 #include "xrdebug.h"
 #include "os_clipboard.h"
 #include "raylink_version.h" // the crash dialogs name the engine and its build
-#include "gpu_device_lost.h" // RayLink: why a D3D device was lost (xrDebug::set_device_lost_note)
+#include "gpu_device_note.h"
 
 #include <sal.h>
 #include <dxerr.h>
@@ -90,6 +90,7 @@ namespace crash_saving
 #include <psapi.h> // Anomaly Coop: GetProcessMemoryInfo (K32GetProcessMemoryInfo in kernel32, _WIN32_WINNT is Windows 7)
 #include <chrono>
 #include <mutex>
+#include "WorkerFailureReport.h"
 
 // Anomaly Coop: "<module file name>+0x<offset>" of an address, "0x<address>" outside any module.
 // Fixed buffers, no allocation: the unhandled exception filter calls it too. GetModuleFileNameA may wait for the loader lock
@@ -160,7 +161,7 @@ extern void printLuaStack();
 // Anomaly Coop: DbgHelp is single-threaded, so one walk runs at a time, under the one lock of this function. It is recursive and
 // bounded because the crash handler calls this too: on the thread whose walk failed inside DbgHelp (re-entry), or while the
 // thread that holds it waits for something the crashing thread holds (the log). After the bound the walk goes on without it.
-void LogStackTrace(LPCSTR header, bool printStack)
+static void LogStackTraceImpl(LPCSTR header, bool printStack, bool includeLua)
 {
 	if (!shared_str_initialized)
 		return;
@@ -173,11 +174,16 @@ void LogStackTrace(LPCSTR header, bool printStack)
 	    Msg("%s", header);
 
     if (printStack) {
-        printLuaStack();
+        if (includeLua) printLuaStack();
         Msg("\n");
         auto s = xr_StackWalker();
         s.ShowCallstack();
     }
+}
+
+void LogStackTrace(LPCSTR header, bool printStack)
+{
+    LogStackTraceImpl(header, printStack, true);
 }
 
 void xrDebug::gather_info(const char* expression, const char* description, const char* argument0, const char* argument1,
@@ -335,8 +341,7 @@ void xrDebug::do_exit(const std::string& message)
 	silent_fatal_begin();
 	// Anomaly Coop: CHECK_OR_EXIT is a crash too (a broken save, a missing level file): the crash handlers run as on
 	// every other crash path (a co-op session lets its link go at once, the console dumps its variables).
-	if (handler)
-		handler();
+	if (const auto hook = get_crashhandler()) hook();
 	if (m_silent_fatal && shared_str_initialized)
 		Msg("! FATAL: %s", message.c_str());
 	else if (shared_str_initialized) // with the dialog too: the log is the only record a process stopped from outside leaves
@@ -356,8 +361,7 @@ void xrDebug::backend(const char* expression, const char* description, const cha
 
 	// Anomaly Coop: the crash handlers before the crash save. That save is a level save, and its hook armed the co-op
 	// link hold again (coop::on_blocking_work) while the handler that releases the hold for good had not run yet.
-	if (handler)
-		handler();
+	if (const auto hook = get_crashhandler()) hook();
 
     // we save first
     if (!m_silent_fatal) // Anomaly Coop: the world is the host's, a map server saves nothing
@@ -432,8 +436,7 @@ void xrDebug::backend(const char* expression, const char* description, const cha
     buffer += xr_sprintf(buffer, sizeof(assertion_info) - u32(buffer - &assertion_info[0]), "Press CONTINUE to continue execution and ignore all the errors of this type%s%s", endline, endline);
 #endif // USE_OWN_ERROR_MESSAGE_WINDOW
 
-    if (handler)
-        handler();
+    if (const auto hook = get_crashhandler()) hook();
 
     if (get_on_dialog())
         get_on_dialog() (true);
@@ -498,6 +501,9 @@ void xrDebug::backend(const char* expression, const char* description, const cha
 }
 #endif
 
+// coop: The renderer publishes its callback to crash handlers in this module.
+static xr_gpu::DeviceNote device_note;
+
 LPCSTR xrDebug::error2string(long code)
 {
 	char* result = 0;
@@ -513,54 +519,19 @@ LPCSTR xrDebug::error2string(long code)
 	{
 		const DWORD written = FormatMessage(FORMAT_MESSAGE_FROM_SYSTEM, 0, code, 0, desc_storage, sizeof(desc_storage) - 1, 0);
 		result = desc_storage;
-		// RayLink: a lost D3D device says why, on the description's own line (the renderer's note,
-		// set_device_lost_note). Every other code, and a lost device with no note to ask, keeps the system's text as it was.
-		char note[256];
-		if (device_lost_note_of(code, note, sizeof(note)))
-		{
-			if (0 == written) // no system text: the code's name, not what the buffer held before
-				xr_gpu::reason_text(code, desc_storage, sizeof(desc_storage));
-			xr_gpu::append_before_line_end(desc_storage, sizeof(desc_storage), note);
-		}
+		device_note.describe(code, written != 0, desc_storage, sizeof(desc_storage));
 	}
 	return result;
 }
 
-// RayLink: xrDebug::set_device_lost_note. The renderer's thread sets and clears it, a crash on any
-// thread reads it: a pointer-sized store, volatile so every read goes to memory.
-static device_lost_note* volatile s_device_lost_note = nullptr;
-
 void xrDebug::set_device_lost_note(device_lost_note* note)
 {
-	s_device_lost_note = note;
-}
-
-// SEH only, no C++ object in this function: a driver that faults on its lost device costs the note, not the FATAL that asked.
-static bool call_device_lost_note(device_lost_note* note, long code, char* out, unsigned int out_size)
-{
-	__try
-	{
-		return note(code, out, out_size);
-	}
-	__except (EXCEPTION_EXECUTE_HANDLER)
-	{
-		return false;
-	}
+	device_note.set(note);
 }
 
 bool xrDebug::device_lost_note_of(long code, char* out, unsigned int out_size)
 {
-	if (!out || !out_size)
-		return false;
-	out[0] = 0;
-	device_lost_note* const note = s_device_lost_note;
-	if (!note || !xr_gpu::is_device_lost(code))
-		return false;
-	const bool written = call_device_lost_note(note, code, out, out_size);
-	out[out_size - 1] = 0;
-	if (!written)
-		out[0] = 0;
-	return written && out[0] != 0;
+	return device_note.read(code, out, out_size);
 }
 
 void xrDebug::error(long hr, const char* expr, const char* file, int line, const char* function, bool& ignore_always)
@@ -1019,25 +990,26 @@ static void log_crash_header(const _EXCEPTION_POINTERS* pExceptionInfo)
 }
 
 //AVO: simplify function
-LONG WINAPI UnhandledFilter(_EXCEPTION_POINTERS* pExceptionInfo)
+static LONG ReportFailure(_EXCEPTION_POINTERS* pExceptionInfo, const char* description)
 {
 	silent_fatal_begin();
     xrLogger::SetImmediateMode(true);
-	string256 error_message;
-	format_message(error_message, sizeof(error_message));
+	string256 error_message{};
+	if (!description) format_message(error_message, sizeof(error_message));
 	log_crash_header(pExceptionInfo); // Anomaly Coop: after format_message (it reads GetLastError), before anything else
+	if (description) Msg("! FATAL: %s", description);
 
 	CONTEXT save = *pExceptionInfo->ContextRecord;
 	//    BuildStackTrace(pExceptionInfo);
 	*pExceptionInfo->ContextRecord = save;
 
-    if (Debug.get_crashhandler())
-        Debug.get_crashhandler()();
+    if (const auto hook = Debug.get_crashhandler()) hook();
 
 	if (shared_str_initialized)
 		Msg("stack trace:\n");
 
-    LogStackTrace(nullptr, true);
+    // coop: Only an explicit worker report skips Lua. Ordinary SEH codes carry no ownership information.
+    LogStackTraceImpl(nullptr, true, description == nullptr);
 
 	if (!IsDebuggerPresent() && !Debug.silent_fatal()) // Anomaly Coop: the player's clipboard
 	{
@@ -1101,10 +1073,11 @@ LONG WINAPI UnhandledFilter(_EXCEPTION_POINTERS* pExceptionInfo)
 
 //-AVO
 #else
-LONG WINAPI UnhandledFilter(_EXCEPTION_POINTERS* pExceptionInfo)
+static LONG ReportFailure(_EXCEPTION_POINTERS* pExceptionInfo, const char* description)
 {
-    string256 error_message;
-    format_message(error_message, sizeof(error_message));
+    string256 error_message{};
+    if (description) Msg("! FATAL: %s", description);
+    else format_message(error_message, sizeof(error_message));
 
     if (!error_after_dialog && !strstr(GetCommandLine(), "-no_call_stack_assert"))
     {
@@ -1192,6 +1165,16 @@ LONG WINAPI UnhandledFilter(_EXCEPTION_POINTERS* pExceptionInfo)
 #endif //-NO_BUG_TRAP
 
 //////////////////////////////////////////////////////////////////////
+LONG WINAPI UnhandledFilter(_EXCEPTION_POINTERS* info)
+{
+    return ReportFailure(info, nullptr);
+}
+
+[[noreturn]] void worker_failure::Stop(unsigned code, const char* description)
+{
+    Report(code, description, ReportFailure);
+}
+
 #ifdef M_BORLAND
 namespace std
 {
@@ -1205,7 +1188,7 @@ static void __cdecl def_new_handler()
 
 void xrDebug::_initialize (const bool& dedicated)
 {
-    handler = 0;
+    handler = nullptr;
     m_on_dialog = 0;
     std::set_new_handler (def_new_handler); // exception-handler for 'out of memory' condition
     // ::SetUnhandledExceptionFilter (UnhandledFilter); // exception handler to all "unhandled" exceptions

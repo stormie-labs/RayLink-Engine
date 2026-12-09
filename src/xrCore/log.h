@@ -83,7 +83,9 @@ private:
 	bool bFastDebugLog;
 
 	std::atomic_bool bFlushRequested;
-	bool bImmediateMode;
+	// coop: A crash on a worker enables immediate output while the logger is reading this flag.
+	static_assert(sizeof(std::atomic_bool) == sizeof(bool) && alignof(std::atomic_bool) == alignof(bool));
+	std::atomic_bool bImmediateMode;
 
 	//LogCallback onLogMsg;
 	xr_list<LogCallback> logCallbackList;

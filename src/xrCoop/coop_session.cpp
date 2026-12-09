@@ -11,6 +11,7 @@
 #include <bcrypt.h>
 
 #include "coop_session.h"
+#include "coop_session_text.h"
 #include "coop_bucket.h"
 #include "coop_hash.h" // fnv1a32: player_key_hash
 #include "coop_limits.h"
@@ -39,8 +40,6 @@ constexpr size_t kBlobChunkSize = 64 * 1024; // payload bytes per BlobChunk
 constexpr size_t kBulkQueueBytes = 512 * 1024; // max Bulk-lane bytes alive (queued + unacked) per peer
 constexpr uint64_t kMaxBlobBytes = 256ull * 1024 * 1024;
 constexpr size_t kMaxIncomingBlobsPerPeer = 4;
-constexpr size_t kMaxChatBytes = 1024;
-constexpr size_t kMaxNickBytes = 48;
 constexpr size_t kMaxPacketBytes = 16 * 1024 * 1024; // sanity limit for one game message
 static_assert(LocalLink::kMaxPayloadBytes == kMaxPacketBytes, "F3a T4 R1 4: the LocalLink takes what send() takes");
 constexpr uint32_t kPendingPeerSlots = 16; // transport slots beyond max_players so rejects can be delivered
@@ -91,52 +90,6 @@ struct Rng
 	double unit() { return double(next() >> 11) * (1.0 / 9007199254740992.0); }
 	uint32_t below(uint32_t n) { return n ? uint32_t(next() % n) : 0; }
 };
-
-void utf8_truncate(std::string& s, size_t max_bytes)
-{
-	if (s.size() <= max_bytes)
-		return;
-	size_t cut = max_bytes;
-	while (cut > 0 && (static_cast<unsigned char>(s[cut]) & 0xC0) == 0x80)
-		--cut;
-	s.resize(cut);
-}
-
-std::string sanitize_nick(const std::string& in, const char* fallback)
-{
-	std::string s;
-	s.reserve(in.size());
-	// '"' goes too: the nick is written unquoted into ini texts (the proxy's custom data, [coop] nick = ...), and an odd
-	// quote leaves CInifile reading to the end of the text - an R_ASSERT at the proxy's net_Spawn (L-1 report)
-	for (unsigned char ch : in)
-		if (ch >= 0x20 && ch != 0x7F && ch != '"')
-			s.push_back(char(ch));
-	utf8_truncate(s, kMaxNickBytes);
-	return s.empty() ? std::string(fallback) : s;
-}
-
-// F2 T3c (T3b review I-2): a chat line reaches the log, the HUD and the console as it came, so a line break in it forged a
-// line of the log and an escape or a bell went with it. A tab and the line breaks become a space, the other control
-// characters (below 0x20, DEL) go; everything else, UTF-8 included, stays.
-void sanitize_chat(std::string& s)
-{
-	std::string out;
-	out.reserve(s.size());
-	for (unsigned char ch : s)
-	{
-		if (ch == '\t' || ch == '\n' || ch == '\r')
-			out.push_back(' ');
-		else if (ch >= 0x20 && ch != 0x7F)
-			out.push_back(char(ch));
-	}
-	s.swap(out);
-}
-
-// A line with nothing in it to read (empty, or blanks only after the cleaning) is no line: it is not relayed.
-bool chat_blank(const std::string& s)
-{
-	return s.find_first_not_of(' ') == std::string::npos;
-}
 
 struct OutBlob
 {
@@ -424,7 +377,7 @@ struct Session::Impl final : SessionPart::Owner
 	bool host_carried(const SessionConfig& cfg, Session& carrier)
 	{
 		m_cfg = cfg;
-		m_cfg.nick = sanitize_nick(cfg.nick, "Host");
+		m_cfg.nick = session_text::sanitize_nick(cfg.nick, "Host");
 		m_max_players = kMaxPlayers;
 		m_carrier = &carrier;
 		m_role = Role::Host;
@@ -1536,7 +1489,7 @@ struct Session::Impl final : SessionPart::Owner
 		c.info.id = slot;
 		c.info.state = PeerState::Joined;
 		c.info.key = h.key;
-		c.info.nick = sanitize_nick(h.nick, ("Player" + std::to_string(slot)).c_str());
+		c.info.nick = session_text::sanitize_nick(h.nick, ("Player" + std::to_string(slot)).c_str());
 		c.info.host_rights = m_part && m_part->rights_of(c.info, h); // protocol 31; the Welcome is the same whatever it says
 		c.epoch = m_epoch; // R2 I1: a newcomer is in the world the host serves now
 		m_joined[slot] = &c;
@@ -1588,7 +1541,7 @@ struct Session::Impl final : SessionPart::Owner
 		c.info.id = id;
 		c.info.state = PeerState::Joined;
 		c.info.key = h.key;
-		c.info.nick = sanitize_nick(h.nick, a.nick.c_str());
+		c.info.nick = session_text::sanitize_nick(h.nick, a.nick.c_str());
 		c.epoch = m_epoch;
 		c.trunk = true;
 		m_trunks[id] = &c;
@@ -1645,7 +1598,7 @@ struct Session::Impl final : SessionPart::Owner
 		if (m_lines_refused != 1 && m_lines_refused % 100 != 0)
 			return; // one line for the first refusal and for every 100th: a player cannot fill the log with them
 		std::string shown = msg.line.substr(0, 64);
-		sanitize_chat(shown);
+		session_text::clean_line(shown);
 		logf("host: operator command from peer %u '%s' refused (not_operator): '%s'%s", unsigned(c.info.id), c.info.nick.c_str(),
 			shown.c_str(), msg.line.size() > 64 ? "..." : "");
 	}
@@ -1934,9 +1887,9 @@ struct Session::Impl final : SessionPart::Owner
 			// client's row (kClientRateRules Chat) goes no further: no copy to the others, no log line, no Lua on_chat.
 			if (!within_rate(c, uint16_t(Msg::Chat)))
 				return;
-			sanitize_chat(text);
-			utf8_truncate(text, kMaxChatBytes);
-			if (chat_blank(text))
+			session_text::clean_line(text);
+			session_text::limit_chat(text);
+			if (session_text::chat_blank(text))
 				return; // nothing but control characters and blanks
 			const PeerId from = c.info.id;
 			Writer w;
@@ -1960,8 +1913,8 @@ struct Session::Impl final : SessionPart::Owner
 			malformed(c, "Chat");
 			return;
 		}
-		sanitize_chat(text); // F2 T3c: the host cleans what it relays, a client does not rely on that
-		if (chat_blank(text))
+		session_text::clean_line(text); // F2 T3c: the host cleans what it relays, a client does not rely on that
+		if (session_text::chat_blank(text))
 			return;
 		emit([this, from, text] {
 			if (m_self.on_chat)
@@ -2445,7 +2398,7 @@ bool Session::host(const SessionConfig& cfg, std::string* err)
 		{
 			return false;
 		}
-		s.m_cfg.nick = sanitize_nick(cfg.nick, "Host");
+		s.m_cfg.nick = session_text::sanitize_nick(cfg.nick, "Host");
 		if (!s.m_cfg.connect_timeout_ms)
 			s.m_cfg.connect_timeout_ms = kDefaultConnectTimeoutMs;
 		if (!s.m_cfg.peer_timeout_ms)
@@ -2496,7 +2449,7 @@ bool Session::connect(const SessionConfig& cfg, const std::string& address, uint
 		{
 			return false;
 		}
-		s.m_cfg.nick = sanitize_nick(cfg.nick, ""); // empty is fine: the host names the player after the slot
+		s.m_cfg.nick = session_text::sanitize_nick(cfg.nick, ""); // empty is fine: the host names the player after the slot
 		if (!s.m_cfg.connect_timeout_ms)
 			s.m_cfg.connect_timeout_ms = kDefaultConnectTimeoutMs;
 		if (!s.m_cfg.peer_timeout_ms)
@@ -3032,7 +2985,7 @@ void Session::send_chat(const std::string& text)
 	try
 	{
 		std::string t = text;
-		utf8_truncate(t, kMaxChatBytes);
+		session_text::limit_chat(t);
 		if (s.m_role == Role::Host)
 		{
 			Writer w;
@@ -3059,7 +3012,7 @@ void Session::hold_connection(uint32_t ms)
 	if (Session* world = m->m_carrier)
 		world->hold_connection(ms);
 	else
-		m->m_tp.hold(ms);
+		hold_transport(ms);
 }
 
 void Session::seal_connection_hold()
@@ -3067,7 +3020,17 @@ void Session::seal_connection_hold()
 	if (Session* world = m->m_carrier)
 		world->seal_connection_hold();
 	else
-		m->m_tp.seal_hold();
+		seal_transport_hold();
+}
+
+void Session::hold_transport(uint32_t ms)
+{
+	m->m_tp.hold(ms);
+}
+
+void Session::seal_transport_hold()
+{
+	m->m_tp.seal_hold();
 }
 
 uint64_t Session::keepalive_services() const

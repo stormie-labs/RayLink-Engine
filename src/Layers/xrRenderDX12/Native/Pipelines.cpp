@@ -1,6 +1,7 @@
 #include "Pipelines.h"
 #include "../PipelineTimings.h"
 #include "../OpaqueWork.h"
+#include "../SunWork.h"
 #include <unordered_set>
 
 #include <wrl/client.h>
@@ -283,6 +284,7 @@ namespace dx12::native
             return E_UNEXPECTED;
         return Lookup(cache->graphics, desc, out, false, [&](ID3D12PipelineState** state)
         {
+            sun_work::Span creation(sun_work::farGraphics);
             return cache->device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(state));
         });
     }

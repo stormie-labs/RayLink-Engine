@@ -88,7 +88,7 @@ void xrDebug::backend(const char* reason, const char* expression, const char* ar
 	xr_sprintf(tmp, "***STOP*** file '%s', line %d.\n***Reason***: %s\n %s", file, line, reason, expression);
 	Msg(tmp);
 	xrLogger::FlushLog();
-	if (handler) handler();
+	if (const auto hook = get_crashhandler()) hook();
 
 	if (IsDebuggerPresent())
 		DebugBreak();
@@ -358,7 +358,7 @@ _CRTIMP _PNH __cdecl _set_new_handler(_PNH);
 void xrDebug::_initialize(const bool& dedicated)
 {
 	PROF_EVENT("xrDebug::_initialize");
-	handler = 0;
+	handler = nullptr;
 	_set_new_mode(1); // gen exception if can't allocate memory
 	_set_new_handler(_out_of_memory); // exception-handler for 'out of memory' condition
 	std::set_terminate(_terminate);

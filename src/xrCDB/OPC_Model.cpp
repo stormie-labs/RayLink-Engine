@@ -135,6 +135,8 @@ namespace Opcode
 #	include "OPC_TreeBuilders.h"
 } // namespace Opcode
 
+#include "CollisionOpcode.inl"
+
 using namespace Opcode;
 
 OPCODECREATE::OPCODECREATE()
@@ -171,7 +173,7 @@ OPCODE_Model::OPCODE_Model() : mSource(null), mTree(null), mNoLeaf(false), mQuan
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 OPCODE_Model::~OPCODE_Model()
 {
-	CDELETE(mSource);
+	collision_load::ReleaseSource(mSource);
 	CDELETE(mTree);
 #ifdef __MESHMERIZER_H__	// Collision hulls only supported within ICE !
 	CDELETE		(mHull);
@@ -185,7 +187,7 @@ OPCODE_Model::~OPCODE_Model()
  *	\return		true if success
  */
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-bool OPCODE_Model::Build(const OPCODECREATE& create)
+bool OPCODE_Model::BuildWithContext(const OPCODECREATE& create, LevelBuild* level)
 {
 	// 1) Checkings
 	if (!create.NbTris || !create.Tris || !create.Verts) return false;
@@ -208,17 +210,9 @@ bool OPCODE_Model::Build(const OPCODECREATE& create)
 	// We continue nonetheless.... 
 
 	// 2) Build a generic AABB Tree.
-	mSource = CNEW(AABBTree)();
-	CHECKALLOC(mSource);
-
-	// 2-1) Setup a builder. Our primitives here are triangles from input mesh,
-	// so we use an AABBTreeOfTrianglesBuilder.....
-	AABBTreeOfTrianglesBuilder TB;
-	TB.mTriList = Tris;
-	TB.mVerts = create.Verts;
-	TB.mRules = create.Rules;
-	TB.mNbPrimitives = create.NbTris;
-	if (!mSource->Build(&TB)) return false;
+	// coop: Retain the node pool only when the caller keeps the source tree.
+	collision_load::SourceBuild builder(mSource, mTree);
+	if (!builder.Split(create, level)) return false;
 
 	// 3) Create an optimized tree according to user-settings
 	// 3-1) Create the correct class
@@ -237,14 +231,7 @@ bool OPCODE_Model::Build(const OPCODECREATE& create)
 	}
 
 	// 3-2) Create optimized tree
-	if (!mTree->Build(mSource)) return false;
-
-	// 3-3) Delete generic tree if needed
-	if (!create.KeepOriginal)
-	{
-		mSource->destroy(&TB);
-		CDELETE(mSource);
-	}
+	if (!builder.Pack()) return false;
 
 #ifdef __MESHMERIZER_H__
 	// 4) Convex hull

@@ -2,10 +2,10 @@
 
 #include "../../../xrCoop/coop_device_rules.h"
 #ifdef USE_DX11
-#include "../../../xrCore/gpu_device_lost.h"
+#include "device_note_snapshot.h"
 #endif
 
-// Private to dx10HW.cpp. The crash callback reads the live HW device even during teardown.
+// Private to dx10HW.cpp.
 namespace coop_render
 {
 #if defined(USE_DX11)
@@ -18,54 +18,41 @@ static_assert(xr_gpu::code_device_reset == DXGI_ERROR_DEVICE_RESET, "xr_gpu::cod
 static_assert(xr_gpu::code_driver_internal_error == DXGI_ERROR_DRIVER_INTERNAL_ERROR, "xr_gpu::code_driver_internal_error");
 static_assert(xr_gpu::code_out_of_memory == E_OUTOFMEMORY, "xr_gpu::code_out_of_memory");
 
-// Report the removal reason in the log and fatal error dialog
-// (xrDebug::set_device_lost_note). Set only for the hardware device of CreateDevice, cleared in DestroyDevice before the
-// device goes. The adapter is the device's own (the selected output may use another adapter), asked once at
-// creation: the crash path only reads it. IDXGIAdapter3 needs Windows 10; without it the note has no memory part.
-static IDXGIAdapter3* s_device_lost_adapter = nullptr;
+#ifdef RAYLINK_DX12
+static DeviceNoteSnapshot<ID3D12Device, IDXGIAdapter3> device_notes;
+#else
+static DeviceNoteSnapshot<ID3D11Device, IDXGIAdapter3> device_notes;
+#endif
 
 static bool renderer_device_lost_note(long /*code*/, char* out, unsigned int out_size)
 {
-    auto* const device = HW.pDevice;
-    if (!device)
-        return false;
-    const HRESULT reason = device->GetDeviceRemovedReason();
-    DXGI_QUERY_VIDEO_MEMORY_INFO memory = {};
-    IDXGIAdapter3* const adapter = s_device_lost_adapter;
-    const bool have_memory =
-        adapter && SUCCEEDED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &memory));
-    xr_gpu::format_note(out, out_size, reason, have_memory, memory.CurrentUsage, memory.Budget);
-    return true;
+    return device_notes.read(out, out_size);
 }
 
 static void install_device_lost_note(r4gpu::Device* device)
 {
-    _RELEASE(s_device_lost_adapter);
+    Microsoft::WRL::ComPtr<IDXGIAdapter3> memory_adapter;
 #ifdef RAYLINK_DX12
+    // Keep the native device available for a failed shutdown drain, independent of the scene context.
     if (device && HW.m_pAdapter)
-        HW.m_pAdapter->QueryInterface(IID_PPV_ARGS(&s_device_lost_adapter));
+        HW.m_pAdapter->QueryInterface(IID_PPV_ARGS(memory_adapter.GetAddressOf()));
+    device_notes.set(device ? dx12::Device() : nullptr, memory_adapter.Get());
 #else
-    IDXGIDevice* dxgi_device = nullptr;
-    if (SUCCEEDED(device->QueryInterface(__uuidof(IDXGIDevice), (void**)&dxgi_device)))
-    {
-        IDXGIAdapter* adapter = nullptr;
-        if (SUCCEEDED(dxgi_device->GetAdapter(&adapter)))
-        {
-            if (FAILED(adapter->QueryInterface(__uuidof(IDXGIAdapter3), (void**)&s_device_lost_adapter)))
-                s_device_lost_adapter = nullptr;
-            adapter->Release();
-        }
-        dxgi_device->Release();
-    }
+    // The device can belong to a different adapter than the selected output.
+    Microsoft::WRL::ComPtr<IDXGIDevice> dxgi_device;
+    Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
+    if (device && SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(dxgi_device.GetAddressOf()))) &&
+        SUCCEEDED(dxgi_device->GetAdapter(adapter.GetAddressOf())))
+        adapter.As(&memory_adapter);
+    device_notes.set(device, memory_adapter.Get());
 #endif
     Debug.set_device_lost_note(renderer_device_lost_note);
 }
 
-// Only the hook goes: the adapter stays until the next install (or the process end), so a crash on another thread while
-// the device goes cannot reach a released adapter.
 static void remove_device_lost_note()
 {
     Debug.set_device_lost_note(nullptr);
+    device_notes.set(nullptr, nullptr);
 }
 #endif // USE_DX11
 

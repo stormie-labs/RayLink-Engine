@@ -25,6 +25,7 @@ public:
     void ClearState();
     void Flush();
     void IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY);
+    bool CanUsePositionOnlyMesh() const;
     void IASetInputLayout(InputLayout*);
     void IASetIndexBuffer(Buffer*, DXGI_FORMAT, UINT offset);
     void IASetVertexBuffers(UINT first, UINT count, Buffer* const*, const UINT* strides, const UINT* offsets);

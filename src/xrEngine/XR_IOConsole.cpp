@@ -41,9 +41,12 @@ ENGINE_API CConsole* Console = NULL;
 
 static thread_local string256 s_script_caller;
 
+// coop: Only the thread that registered the console can walk its mutable command table.
+static thread_local bool s_console_owner = false;
+
 static void DumpConsoleVariablesOnCrash()
 {
-	if (Console)
+	if (s_console_owner && Console)
 		Console->Execute("dump_cvar");
 }
 
@@ -235,6 +238,7 @@ void CConsole::Initialize()
 	// Commands
 	extern void CCC_Register();
 	CCC_Register();
+	s_console_owner = true;
 	Debug.set_crashhandler(&DumpConsoleVariablesOnCrash);
 }
 
@@ -250,6 +254,7 @@ CConsole::~CConsole()
 
 void CConsole::Destroy()
 {
+	s_console_owner = false;
 	if (Debug.get_crashhandler() == &DumpConsoleVariablesOnCrash)
 		Debug.set_crashhandler(nullptr);
 

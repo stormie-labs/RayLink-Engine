@@ -28,7 +28,8 @@
 #include "../Include/xrRender/FactoryPtr.h"
 #include "../Include/xrRender/RenderDeviceRender.h"
 #include "imgui_base.h"
-#include <atomic> // Anomaly Coop: CRenderDevice::m_ui_cursor_visible
+#include "frame_work.h"
+#include <atomic>
 
 #ifdef INGAME_EDITOR
 # include "../Include/editor/interfaces.hpp"
@@ -258,23 +259,11 @@ public:
 	xr_delegate<void()> ParticleWorkerCallback;
 	xr_delegate<void()> ModelDefferClear;
 
-	bool isRendering;
+	// coop: The collector checks this flag between steps. The task join publishes its results.
+	std::atomic<bool> isRendering{false};
 
-	// Anomaly Coop: the frames since the last coop_mapserver_stats: their work, without a map server's sleep to its frame rate
-	struct FrameWork
-	{
-		u32 frames = 0;
-		u32 total_ms = 0;
-		u32 worst_ms = 0;
-
-		void add(u32 ms)
-		{
-			++frames;
-			total_ms += ms;
-			if (ms > worst_ms)
-				worst_ms = ms;
-		}
-	} frame_work;
+	using FrameWork = frame_measurements::FrameWork;
+	FrameWork frame_work;
 
 	// LuaGC
 	int LuaGCCount;

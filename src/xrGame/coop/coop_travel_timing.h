@@ -1,4 +1,5 @@
 #pragma once
+#include "../../xrCDB/CollisionTravel.h"
 
 // These callbacks run on the same game thread as the join board and the load screen.
 // Keep the attempt across a world replacement. A server move can keep its epoch,
@@ -16,6 +17,12 @@ inline bool enabled()
 	return value;
 }
 
+struct LoadSamples
+{
+	u64 collision = 0, geometry = 0, visuals = 0;
+	CDB::ShaderTableTimes shaders;
+};
+
 struct Attempt
 {
 	u64 seq = 0, prepared_qpc = 0;
@@ -24,7 +31,7 @@ struct Attempt
 	bool active = false, accepted = false, going = false, waiting = false, up = false;
 	bool held = false, finished = false, host_started = false, pending_move = false;
 
-	u64 emit(const char* event, const char* reason) const
+	u64 emit(const char* event, const char* reason, LoadSamples samples = {}) const
 	{
 		LARGE_INTEGER tick;
 		QueryPerformanceCounter(&tick);
@@ -33,9 +40,12 @@ struct Attempt
 			QueryPerformanceFrequency(&hz);
 			return u64(hz.QuadPart);
 		}();
-		::Msg("[travel] pid=%u seq=%llu qpc=%llu freq=%llu mode=%s role=%s epoch=%u event=%s reason=%s",
+		::Msg("[travel] pid=%u seq=%llu qpc=%llu freq=%llu mode=%s role=%s epoch=%u event=%s reason=%s "
+		    "collision_ready_qpc=%llu geometry_files_qpc=%llu visuals_chunk_qpc=%llu "
+		    "shader_table_begin_qpc=%llu shader_table_end_qpc=%llu",
 		    u32(GetCurrentProcessId()), seq, u64(tick.QuadPart), frequency, group ? "coop" : "server",
-		    host ? "host" : "client", epoch, event, reason);
+		    host ? "host" : "client", epoch, event, reason, samples.collision, samples.geometry, samples.visuals,
+		    samples.shaders.begin, samples.shaders.end);
 		return u64(tick.QuadPart);
 	}
 };
@@ -179,20 +189,27 @@ inline void reset_world(u32 epoch)
 	else wait(epoch, "session_reset");
 }
 
-inline void world_up(const char* reason)
+inline void world_up(const char* reason, LoadSamples samples = {})
 {
 	if (!current.active || current.finished || current.up) return;
 	current.up = true;
-	current.emit("world_up", reason);
+	current.emit("world_up", reason, samples);
 }
 
 // Only the load screen checks that this level belongs to a newer world.
+// Sample its own model without waiting. Keep the log in observation order.
 template<class Level>
 inline void screen_world_up(const char* reason, u32 epoch, Level* level)
 {
 	if (!current.active || current.finished || current.up) return;
 	if (!current.prepared_qpc || current.epoch != epoch || !level) return;
-	world_up(reason);
+	const auto& model = *level->ObjectSpace.GetStaticModel();
+	LoadSamples samples;
+	samples.shaders = CDB::TravelShaderTable(model, current.prepared_qpc);
+	samples.collision = CDB::TravelCollisionReady(model, current.prepared_qpc);
+	samples.geometry = CDB::TravelGeometryFiles(model, current.prepared_qpc);
+	samples.visuals = CDB::TravelVisualsChunk(model, current.prepared_qpc);
+	world_up(reason, samples);
 }
 
 inline void enter(const char* reason)

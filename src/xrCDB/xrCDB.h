@@ -27,6 +27,7 @@ class CFrustum;
 namespace Opcode
 {
 	class OPCODE_Model;
+	struct LevelBuild;
 	class AABBNoLeafNode;
 };
 
@@ -61,18 +62,23 @@ namespace CDB
 	class XRCDB_API MODEL
 	{
 		friend class COLLIDER;
+		friend struct LevelLoader;
 
 		enum
 		{
 			S_READY = 0,
 			S_INIT = 1,
 			S_BUILD = 2,
+			S_TIMED_READY = 3,
 			S_forcedword = u32(-1)
 		};
 
 	private:
 		Opcode::OPCODE_Model* tree;
-		xr_atomic_u32 status; // 0=ready, 1=init, 2=building
+		xr_atomic_u32 status;
+		void BuildTree(Opcode::LevelBuild* level);
+		void ReleaseTree();
+		void WaitForTree(u32 observed, bool teardown);
 
 		// tris
 		TRI* tris;
@@ -92,11 +98,8 @@ namespace CDB
 		xr_task_group async_cform_load;
 		IC void syncronize()
 		{
-			if (S_READY != status)
-			{
-				Log ("! WARNING: syncronized CDB::query");
-				async_cform_load.wait();
-			}
+			const auto observed = status.load();
+			if (observed != S_READY) WaitForTree(observed, false);
 		}
 
 		static void build_thread(void*);

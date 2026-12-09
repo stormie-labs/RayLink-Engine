@@ -2,6 +2,7 @@
 #include "../xrRender/FarSun.h"
 #include "ContactHistory.h"
 #include "FarSunTimings.h"
+#include "LocalLightConstants.h"
 #include <atomic>
 
 namespace dx12
@@ -11,6 +12,7 @@ class LightingState
 {
 public:
     sun::FarSun farSun;
+    LocalLightConstants localConstants;
     ContactHistory contactHistory;
     shared_str treeShadowRows{"rl_tree_rows"};
 
