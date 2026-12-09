@@ -35,6 +35,7 @@
 #include "xrCoop/srv/coop_levels_logic.h"
 #include "xrCoop/srv/coop_levels_root_gen.h" // the gen at a root, one rule with the map servers (held_gen_of)
 
+#include "Level.h"
 #include "ai_space.h"
 #include "game_graph.h"
 #include "alife_simulator.h"
@@ -94,7 +95,12 @@ void set_money(CSE_ALifeDynamicObject* e, u32 money)
 
 void write_one(Writer& w, CSE_ALifeDynamicObject* e)
 {
-	float pos[3] = {e->o_Position.x, e->o_Position.y, e->o_Position.z};
+	// Task 1 (RL-015): report the live stalker's position when this map controls it.
+	const CObject* body = e->m_bOnline && mode().level() && smart_cast<const CSE_ALifeHumanStalker*>(e)
+	    ? Level().Objects.net_Find(e->ID)
+	    : nullptr;
+	const Fvector& at = body && !body->getDestroy() ? body->Position() : e->o_Position;
+	float pos[3] = {at.x, at.y, at.z};
 	float ang[3] = {e->o_Angle.x, e->o_Angle.y, e->o_Angle.z};
 	w.vec3(pos);
 	w.vec3(ang);
@@ -153,6 +159,10 @@ void set_fields(CSE_ALifeDynamicObject* e, const Placed& at, NET_Packet& update)
 	e->m_tGraphID = at.graph;
 	set_money(e, at.money);
 	read_update(e, update);
+	// Task 1 (RL-015): keep the sampled position after reading the serialized update.
+	// A stalker's update also carries a position. The placement above was sampled from the live body.
+	if (e->m_bOnline && smart_cast<const CSE_ALifeHumanStalker*>(e))
+		e->o_Position = at.pos;
 }
 
 CSE_ALifeDynamicObject* object_of(u16 id)

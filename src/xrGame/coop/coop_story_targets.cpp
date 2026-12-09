@@ -64,12 +64,19 @@ const char* take_name(task_target::Take t)
 	return "?";
 }
 
+Fvector target_position(const CSE_ALifeDynamicObject& e)
+{
+	// Task 1 (RL-015): use the position reported by the map server for the quest marker.
+	// A map server moves this target. Its report supplies the position used by the world.
+	return mode().online_elsewhere(e.ID) ? e.o_Position : e.draw_level_position();
+}
+
 bool target_place(u16 local_id, TargetPlace& out)
 {
 	const CSE_ALifeDynamicObject* e = ai().get_alife() ? ai().alife().objects().object(local_id, true) : nullptr;
 	if (!e)
 		return false;
-	const Fvector p = e->draw_level_position(); // a monster's offline path too, as the host's own map draws it
+	const Fvector p = target_position(*e);
 	out.id = host_id_of(local_id);
 	out.pos[0] = p.x;
 	out.pos[1] = p.y;
@@ -291,7 +298,7 @@ void print_task_targets()
 		string128 where = "no place";
 		if (e)
 		{
-			const Fvector p = e->draw_level_position();
+			const Fvector p = target_position(*e);
 			xr_sprintf(where, "at %.1f %.1f %.1f gv %u", p.x, p.y, p.z, u32(e->m_tGraphID));
 		}
 		string128 sync = "";
