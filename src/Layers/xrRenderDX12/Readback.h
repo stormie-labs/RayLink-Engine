@@ -1,23 +1,62 @@
 #pragma once
 
-#include "Capture.h"
+#include <new>
+#include <vector>
+
 extern float ps_r4_hdr10_whitepoint_nits;
 
-static bool ReadCapture(dx12::scene::Image* texture, bool preserveAlpha,
-    D3D11_TEXTURE2D_DESC& desc, xr_vector<unsigned>& pixels)
+namespace dx12::screenshot
 {
-    texture->GetDesc(&desc);
-    pixels.resize(size_t(desc.Width) * desc.Height);
-    D3D11_MAPPED_SUBRESOURCE mapped{};
-    const bool resume = HW.pContext->Recording().List() != nullptr;
-    const HRESULT result = HW.pContext->Map(texture, 0, D3D11_MAP_READ, 0, &mapped);
-    if (FAILED(result))
+inline bool Check(HRESULT result, LPCSTR operation)
+{
+    if (SUCCEEDED(result)) return true;
+    Msg("! Cannot %s screenshot (0x%08X)", operation, unsigned(result));
+    return false;
+}
+
+// Owned, tightly packed BGRA8. A deferred capture reads the retained staging
+// image, never the current back buffer. ReadColor packs in place and resumes
+// an active recording, avoiding the separate full-frame CPU copy kept by Map.
+struct Frame
+{
+    UINT width = 0, height = 0;
+    std::vector<UINT> pixels;
+
+    bool Read(scene::Resource* source, bool preserveAlpha)
     {
-        Msg("! Screenshot readback failed 0x%08X", unsigned(result));
-        return false;
+        auto* image = static_cast<scene::Image*>(source);
+        if (!image || !image->Native()) return Check(E_INVALIDARG, "read");
+        const auto desc = image->Native()->GetDesc();
+        if (!Check(scene::ReadColor(HW.pContext->Recording(), *image, preserveAlpha,
+                ps_r4_hdr10_whitepoint_nits, pixels), "read"))
+            return false;
+        width = UINT(desc.Width);
+        height = desc.Height;
+        return true;
     }
-    dx12::PackCapture(mapped.pData, mapped.RowPitch, desc.Width, desc.Height,
-        desc.Format == DXGI_FORMAT_R10G10B10A2_UNORM, ps_r4_hdr10_whitepoint_nits, preserveAlpha, pixels.data());
-    if (FAILED(HW.pContext->Unmap(texture, 0))) return false;
-    return !resume || SUCCEEDED(HW.pContext->Recording().Begin());
+
+    bool Resample(UINT w, UINT h)
+    try
+    {
+        std::vector<UINT> resized(size_t(w) * h);
+        imf_Process(resized.data(), w, h, pixels.data(), width, height, imf_lanczos3);
+        pixels.swap(resized);
+        width = w;
+        height = h;
+        return true;
+    }
+    catch (const std::bad_alloc&)
+    {
+        return Check(E_OUTOFMEMORY, "resize");
+    }
+};
+
+inline void WriteAsync(scene::Image* staged, CMemoryWriter& memory)
+{
+    Frame frame;
+    if (!frame.Read(staged, false)) return;
+    memory.w(&frame.width, sizeof(frame.width));
+    memory.w(&frame.height, sizeof(frame.height));
+    memory.w(frame.pixels.data(), u32(frame.pixels.size() * sizeof(UINT)));
+}
 }

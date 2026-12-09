@@ -23,7 +23,9 @@ struct Cost
 // Creation includes reflection. Cache reads stop before creation.
 struct Stats
 {
-    Cost variants, cache, create, reflect, compile, textures, bumpWait;
+    Cost sourceLookup, variants, cache, create, reflect, validate, compile, textures, bumpWait;
+    uint32_t generatedHits{}, packageHits{}, absent{}, truncated{}, sourceMismatch{}, bytecodeMismatch{};
+    uint32_t rejected{}, compileFailures{}, compiledRejected{};
     uint32_t requests{}, misses{}, earlyReads{};
 };
 

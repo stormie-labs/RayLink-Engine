@@ -184,6 +184,11 @@ void CDetailManager::hw_Render_dump(const Fvector4& consts, const Fvector4& wave
 	u32 iOffset = 0;
 
 	vis_list& list = m_visibles[var_id];
+#ifdef RAYLINK_DX12
+	// coop: traversal has finished for this view and light. Keep the usual list cleanup even when hidden.
+	const bool outdoor = dx12::GrassVisible(RImplementation.GMBase, RImplementation.pOutdoorSector,
+		RImplementation.phase == CRender::PHASE_SMAP, L);
+#endif
 
 	CEnvDescriptor& desc = *g_pGamePersistent->Environment().CurrentEnv;
 	Fvector c_sun, c_ambient, c_hemi;
@@ -264,13 +269,12 @@ void CDetailManager::hw_Render_dump(const Fvector4& consts, const Fvector4& wave
 				}
 
 #ifdef RAYLINK_DX12
-				const dx12::GrassArray matrices(RCache.get_c(strArray), dx12::GrassArray::InstanceRows);
-				const dx12::GrassArray extra(RCache.get_c(strExData));
-				const u32 batchSize = matrices.BatchSize(hw_BatchSize, extra);
-				if (!batchSize)
-					continue;
-				Fvector4* c_storage = nullptr;
-				Fvector4* c_ExData = nullptr;
+				if (!outdoor) continue;
+				dx12::GrassBatch<dx12::GrassArray, Fvector4> batch(
+					dx12::GrassArray(RCache.get_c(strArray), dx12::GrassArray::InstanceRows),
+					dx12::GrassArray(RCache.get_c(strExData)), hw_BatchSize);
+				const u32 batchSize = batch.limit;
+				if (!batchSize) continue;
 #else
 				const u32 batchSize = hw_BatchSize;
 				Fvector4* c_ExData = 0;
@@ -300,11 +304,6 @@ void CDetailManager::hw_Render_dump(const Fvector4& consts, const Fvector4& wave
 
 				u32 dwBatch = 0;
 
-#ifdef RAYLINK_DX12
-				if (!dx12::GrassVisible(RImplementation.GMBase, RImplementation.pOutdoorSector,
-					RImplementation.phase == CRender::PHASE_SMAP, L))
-					continue;
-#endif
 				xr_vector<SlotItemVec*>::iterator _vI = vis.begin();
 				xr_vector<SlotItemVec*>::iterator _vE = vis.end();
 				for (; _vI != _vE; _vI++)
@@ -332,8 +331,6 @@ void CDetailManager::hw_Render_dump(const Fvector4& consts, const Fvector4& wave
 								continue;
 						}
 
-						u32 base = dwBatch * 4;
-
 						Instance.alpha += GoToValue(Instance.alpha, Instance.alpha_target);
 
 						float scale = 1.f;
@@ -349,17 +346,9 @@ void CDetailManager::hw_Render_dump(const Fvector4& consts, const Fvector4& wave
 							break;
 
 #ifdef RAYLINK_DX12
-						// Mark both buffers dirty for each nonempty batch, even when
-						// the shader stores the optional normals in a separate buffer.
-						if (!dwBatch)
-						{
-							c_storage = matrices.Map(batchSize * 4);
-							c_ExData = extra.Map(batchSize);
-							if (!c_storage)
-								break;
-						}
-						dx12::PackGrass(Instance, scale, c_storage + base, c_ExData ? c_ExData + dwBatch : nullptr);
+						if (!batch.Write(dwBatch, Instance, scale)) break;
 #else
+						u32 base = dwBatch * 4;
 						// Build matrix ( 3x4 matrix, last row - color )
 						Fmatrix& M = Instance.mRotY_calculated;
 						c_storage[base + 0].set(M._11 * scale, M._21 * scale, M._31 * scale, M._41);

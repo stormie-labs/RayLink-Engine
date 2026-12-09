@@ -2,6 +2,7 @@
 #include <d3d12.h>
 #include <dxgi1_4.h>
 #include "Native/Frames.h"
+#include "FarSunTimings.h"
 
 namespace dx12
 {
@@ -24,7 +25,6 @@ struct OutputTimings
     double waitUs{}, submitUs{}, presentUs{}, gpuBatchUs{};
 };
 OutputTimings GetOutputTimings(); // Recording thread only, including standalone Submit.
-struct FarSunTimings { unsigned frames{}, saved{}, reused{}, failures{}; };
 struct FrameReport
 {
     OutputTimings output;
@@ -36,7 +36,6 @@ struct FrameReport
     bool available{};
 };
 FrameReport RequestFrameReport(); // Safe on console workers.
-void SetFarSunTimings(unsigned frames, unsigned saved, unsigned reused, unsigned failures);
 void RecordTreeShadowDraw(unsigned instances);
 void RecordCanopyDraw(unsigned instances);
 void MarkPass(native::Pass, bool begin);

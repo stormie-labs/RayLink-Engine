@@ -1,6 +1,10 @@
 #include "stdafx.h"
 #include "ScreenQuad.h"
 #include "../RayLinkFsr/Scene.h"
+#include "coop/blur.h"
+#if defined(USE_DX11)
+#include "coop/contact_blur.h"
+#endif
 
 
 IC bool SortLights(light* i, light* j)
@@ -10,180 +14,8 @@ IC bool SortLights(light* i, light* j)
 
 void CRenderTarget::phase_blur()
 {
-	//Get common data
-	u32 Offset = 0;
-	float d_Z = EPS_S;
-	float d_W = 1.0f;
-	u32 C = color_rgba(0, 0, 0, 255);
-
-	//Full resolution
-	float w = float(RayLinkFsr::SceneWidth());
-	float h = float(RayLinkFsr::SceneHeight());
-
-	Fvector2 p0, p1;
-#if defined(USE_DX10) || defined(USE_DX11)
-	p0.set(0.0f, 0.0f);
-	p1.set(1.0f, 1.0f);
-#else
-	p0.set(0.5f / w, 0.5f / h);
-	p1.set((w + 0.5f) / w, (h + 0.5f) / h);
-#endif
-
-	///////////////////////////////////////////////////////////////////////////////////
-	////Horizontal blur
-	///////////////////////////////////////////////////////////////////////////////////
-	w = float(RayLinkFsr::SceneWidth()) * 0.5f;
-	h = float(RayLinkFsr::SceneHeight()) * 0.5f;
-
-#if defined(USE_DX10) || defined(USE_DX11)
-	u_setrt(rt_blur_h_2, 0, 0, 0);
-#else
-	u_setrt(rt_blur_h_2, 0, 0, rt_blur_2_zb);
-#endif
-	RCache.set_CullMode(CULL_NONE);
-	RCache.set_Stencil(FALSE);
-
-	// Fill vertex buffer
-	FVF::TL* pv = (FVF::TL*)RCache.Vertex.Lock(4, g_combine->vb_stride, Offset);
-	pv->set(0, float(h), d_Z, d_W, C, p0.x, p1.y); pv++;
-	pv->set(0, 0, d_Z, d_W, C, p0.x, p0.y); pv++;
-	pv->set(float(w), float(h), d_Z, d_W, C, p1.x, p1.y); pv++;
-	pv->set(float(w), 0, d_Z, d_W, C, p1.x, p0.y); pv++;
-	RCache.Vertex.Unlock(4, g_combine->vb_stride);
-
-	// Draw COLOR
-	RCache.set_Element(s_blur->E[0]);
-	RCache.set_c("blur_params", 1.0, 0.0, w, h);
-	RCache.set_Geometry(g_combine);
-	RCache.Render(D3DPT_TRIANGLELIST, Offset, 0, 4, 0, 2);
-	///////////////////////////////////////////////////////////////////////////////////
-	////Final blur
-	///////////////////////////////////////////////////////////////////////////////////
-#if defined(USE_DX10) || defined(USE_DX11)
-	u_setrt(rt_blur_2, 0, 0, 0);
-#else
-	u_setrt(rt_blur_2, 0, 0, rt_blur_2_zb);
-#endif
-	RCache.set_CullMode(CULL_NONE);
-	RCache.set_Stencil(FALSE);
-
-	// Fill vertex buffer
-	pv = (FVF::TL*)RCache.Vertex.Lock(4, g_combine->vb_stride, Offset);
-	pv->set(0, float(h), d_Z, d_W, C, p0.x, p1.y); pv++;
-	pv->set(0, 0, d_Z, d_W, C, p0.x, p0.y); pv++;
-	pv->set(float(w), float(h), d_Z, d_W, C, p1.x, p1.y); pv++;
-	pv->set(float(w), 0, d_Z, d_W, C, p1.x, p0.y); pv++;
-	RCache.Vertex.Unlock(4, g_combine->vb_stride);
-
-	// Draw COLOR
-	RCache.set_Element(s_blur->E[1]);
-	RCache.set_c("blur_params", 0.0, 1.0, w, h);
-	RCache.set_Geometry(g_combine);
-	RCache.Render(D3DPT_TRIANGLELIST, Offset, 0, 4, 0, 2);
-	///////////////////////////////////////////////////////////////////////////////////
-	////Horizontal blur / Half res
-	///////////////////////////////////////////////////////////////////////////////////
-	w = float(RayLinkFsr::SceneWidth()) * 0.25f;
-	h = float(RayLinkFsr::SceneHeight()) * 0.25f;
-
-#if defined(USE_DX10) || defined(USE_DX11)
-	u_setrt(rt_blur_h_4, 0, 0, 0);
-#else
-	u_setrt(rt_blur_h_4, 0, 0, rt_blur_4_zb);
-#endif
-	RCache.set_CullMode(CULL_NONE);
-	RCache.set_Stencil(FALSE);
-
-	// Fill vertex buffer
-	pv = (FVF::TL*)RCache.Vertex.Lock(4, g_combine->vb_stride, Offset);
-	pv->set(0, float(h), d_Z, d_W, C, p0.x, p1.y); pv++;
-	pv->set(0, 0, d_Z, d_W, C, p0.x, p0.y); pv++;
-	pv->set(float(w), float(h), d_Z, d_W, C, p1.x, p1.y); pv++;
-	pv->set(float(w), 0, d_Z, d_W, C, p1.x, p0.y); pv++;
-	RCache.Vertex.Unlock(4, g_combine->vb_stride);
-
-	// Draw COLOR
-	RCache.set_Element(s_blur->E[2]);
-	RCache.set_c("blur_params", 1.0, 0.0, w, h);
-	RCache.set_Geometry(g_combine);
-	RCache.Render(D3DPT_TRIANGLELIST, Offset, 0, 4, 0, 2);
-	///////////////////////////////////////////////////////////////////////////////////
-	////Final blur
-	///////////////////////////////////////////////////////////////////////////////////
-#if defined(USE_DX10) || defined(USE_DX11)
-	u_setrt(rt_blur_4, 0, 0, 0);
-#else
-	u_setrt(rt_blur_4, 0, 0, rt_blur_4_zb);
-#endif
-	RCache.set_CullMode(CULL_NONE);
-	RCache.set_Stencil(FALSE);
-
-	// Fill vertex buffer
-	pv = (FVF::TL*)RCache.Vertex.Lock(4, g_combine->vb_stride, Offset);
-	pv->set(0, float(h), d_Z, d_W, C, p0.x, p1.y); pv++;
-	pv->set(0, 0, d_Z, d_W, C, p0.x, p0.y); pv++;
-	pv->set(float(w), float(h), d_Z, d_W, C, p1.x, p1.y); pv++;
-	pv->set(float(w), 0, d_Z, d_W, C, p1.x, p0.y); pv++;
-	RCache.Vertex.Unlock(4, g_combine->vb_stride);
-
-	// Draw COLOR
-	RCache.set_Element(s_blur->E[3]);
-	RCache.set_c("blur_params", 0.0, 1.0, w, h);
-	RCache.set_Geometry(g_combine);
-	RCache.Render(D3DPT_TRIANGLELIST, Offset, 0, 4, 0, 2);
-	///////////////////////////////////////////////////////////////////////////////////
-	////Horizontal blur
-	///////////////////////////////////////////////////////////////////////////////////
-	w = float(RayLinkFsr::SceneWidth()) * 0.125f;
-	h = float(RayLinkFsr::SceneHeight()) * 0.125f;
-
-#if defined(USE_DX10) || defined(USE_DX11)
-	u_setrt(rt_blur_h_8, 0, 0, 0);
-#else
-	u_setrt(rt_blur_h_8, 0, 0, rt_blur_8_zb);
-#endif
-	RCache.set_CullMode(CULL_NONE);
-	RCache.set_Stencil(FALSE);
-
-	// Fill vertex buffer
-	pv = (FVF::TL*)RCache.Vertex.Lock(4, g_combine->vb_stride, Offset);
-	pv->set(0, float(h), d_Z, d_W, C, p0.x, p1.y); pv++;
-	pv->set(0, 0, d_Z, d_W, C, p0.x, p0.y); pv++;
-	pv->set(float(w), float(h), d_Z, d_W, C, p1.x, p1.y); pv++;
-	pv->set(float(w), 0, d_Z, d_W, C, p1.x, p0.y); pv++;
-	RCache.Vertex.Unlock(4, g_combine->vb_stride);
-
-	// Draw COLOR
-	RCache.set_Element(s_blur->E[4]);
-	RCache.set_c("blur_params", 1.0, 0.0, w, h);
-	RCache.set_Geometry(g_combine);
-	RCache.Render(D3DPT_TRIANGLELIST, Offset, 0, 4, 0, 2);
-	///////////////////////////////////////////////////////////////////////////////////
-	////Final blur
-	///////////////////////////////////////////////////////////////////////////////////
-#if defined(USE_DX10) || defined(USE_DX11)
-	u_setrt(rt_blur_8, 0, 0, 0);
-#else
-	u_setrt(rt_blur_8, 0, 0, rt_blur_8_zb);
-#endif
-	RCache.set_CullMode(CULL_NONE);
-	RCache.set_Stencil(FALSE);
-
-	// Fill vertex buffer
-	pv = (FVF::TL*)RCache.Vertex.Lock(4, g_combine->vb_stride, Offset);
-	pv->set(0, float(h), d_Z, d_W, C, p0.x, p1.y); pv++;
-	pv->set(0, 0, d_Z, d_W, C, p0.x, p0.y); pv++;
-	pv->set(float(w), float(h), d_Z, d_W, C, p1.x, p1.y); pv++;
-	pv->set(float(w), 0, d_Z, d_W, C, p1.x, p0.y); pv++;
-	RCache.Vertex.Unlock(4, g_combine->vb_stride);
-
-	// Draw COLOR
-	RCache.set_Element(s_blur->E[5]);
-	RCache.set_c("blur_params", 0.0, 1.0, w, h);
-	RCache.set_Geometry(g_combine);
-	RCache.Render(D3DPT_TRIANGLELIST, Offset, 0, 4, 0, 2);
-	///////////////////////////////////////////////////////////////////////////////////
-};
+	coop_render::blur(*this, s_blur, g_combine); // coop: reuse vertices within one blur scale.
+}
 
 #if defined(USE_DX11)
 
@@ -544,63 +376,7 @@ void CRenderTarget::phase_ssfx_water_waves()
 
 void CRenderTarget::phase_ssfx_sss()
 {
-	ScreenQuad quad(float(RayLinkFsr::SceneWidth()), float(RayLinkFsr::SceneHeight()),
-		color_rgba(255, 255, 255, 255), g_combine->vb_stride);
-
-	u_setrt(rt_ssfx, nullptr, nullptr, nullptr);
-
-	RCache.set_CullMode(CULL_NONE);
-	RCache.set_Stencil(FALSE);
-
-	// Draw COLOR
-	RCache.set_Element(s_ssfx_sss->E[0]);
-
-	RCache.set_c("m_current", Matrix_current);
-	RCache.set_c("m_previous", Matrix_previous);
-	RCache.set_c("ssfx_sss", ps_ssfx_sss);
-
-	RCache.set_Geometry(g_combine);
-	RCache.Render(D3DPT_TRIANGLELIST, quad.Upload(), 0, 4, 0, 2);
-
-
-	// BLUR
-	u_setrt(rt_ssfx_temp, nullptr, nullptr, nullptr);
-
-	RCache.set_CullMode(CULL_NONE);
-	RCache.set_Stencil(FALSE);
-
-	// Draw COLOR
-	RCache.set_Element(s_ssfx_sss->E[1]);
-
-	RCache.set_c("blur_setup", 0, 1, 0, 0);
-
-	RCache.set_Geometry(g_combine);
-	RCache.Render(D3DPT_TRIANGLELIST, quad.Upload(), 0, 4, 0, 2);
-
-
-	// BLUR
-#ifdef RAYLINK_DX12
-	// The last blur samples only rt_ssfx_temp. The old history was consumed
-	// by the first draw, so the full-screen result can replace it directly.
-	u_setrt(rt_ssfx_sss, nullptr, nullptr, nullptr);
-#else
-	u_setrt(rt_ssfx_temp2, nullptr, nullptr, nullptr);
-#endif
-
-	RCache.set_CullMode(CULL_NONE);
-	RCache.set_Stencil(FALSE);
-
-	// Draw COLOR
-	RCache.set_Element(s_ssfx_sss->E[2]);
-
-	RCache.set_c("blur_setup", 1, 0, 2, 0);
-
-	RCache.set_Geometry(g_combine);
-	RCache.Render(D3DPT_TRIANGLELIST, quad.Upload(), 0, 4, 0, 2);
-
-#ifndef RAYLINK_DX12
-	HW.pContext->CopyResource(rt_ssfx_sss->pTexture->surface_borrow(), rt_ssfx_temp2->pTexture->surface_borrow());
-#endif
+	coop_render::contact_blur(*this, s_ssfx_sss, g_combine); // coop: preserve contact history across blur passes.
 }
 
 void CRenderTarget::phase_ssfx_sss_ext(light_Package& LP)
@@ -630,6 +406,9 @@ void CRenderTarget::phase_ssfx_sss_ext(light_Package& LP)
 
 	// Draw COLOR
 	RCache.set_Element(s_ssfx_sss_ext->E[0]);
+#ifdef RAYLINK_DX12
+	RayLinkFsr::BindContactHistory(lighting.contactHistory, 1);
+#endif
 
 	RCache.set_c("m_current", Matrix_current);
 	RCache.set_c("m_previous", Matrix_previous);
@@ -830,6 +609,9 @@ void CRenderTarget::phase_ssfx_sss_ext(light_Package& LP)
 
 	// Draw COLOR
 	RCache.set_Element(s_ssfx_sss_ext->E[1]);
+#ifdef RAYLINK_DX12
+	RayLinkFsr::BindContactHistory(lighting.contactHistory, 2);
+#endif
 
 	RCache.set_c("m_current", Matrix_current);
 	RCache.set_c("m_previous", Matrix_previous);

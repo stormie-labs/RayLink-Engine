@@ -39,16 +39,19 @@ bool ValidUsage(D3D11_USAGE usage, UINT bind, UINT access, bool initialized)
     }
 }
 
-HRESULT AllocateStream(ID3D12Device* device, const D3D11_BUFFER_DESC& d, ID3D12Resource** out)
+}
+
+HRESULT Buffer::Allocation::Create(ID3D12Device* device, const D3D11_BUFFER_DESC& d)
 {
-    UINT64 size = d.ByteWidth;
+    size = d.ByteWidth;
     constexpr UINT64 alignment = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT;
     if (d.BindFlags & D3D11_BIND_CONSTANT_BUFFER) size = (size + alignment - 1) & ~(alignment - 1);
     const auto flags = d.BindFlags & D3D11_BIND_UNORDERED_ACCESS ?
         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE;
-    return detail::AllocateBuffer(device, size, d.Usage == D3D11_USAGE_DYNAMIC ?
-        D3D12_HEAP_TYPE_UPLOAD : D3D12_HEAP_TYPE_DEFAULT, flags, out);
-}
+    RESOURCE_TRY(detail::AllocateBuffer(device, size, d.Usage == D3D11_USAGE_DYNAMIC ?
+        D3D12_HEAP_TYPE_UPLOAD : D3D12_HEAP_TYPE_DEFAULT, flags, &storage));
+    address = storage->GetGPUVirtualAddress();
+    return S_OK;
 }
 
 HRESULT Buffer::Transition(Recorder& rec, D3D12_RESOURCE_STATES target)
@@ -61,9 +64,8 @@ HRESULT Buffer::Transition(Recorder& rec, D3D12_RESOURCE_STATES target)
     {
         RESOURCE_TRY(rec.Frames().KeepAlive(Native()));
         batch = rec.Generation();
-        // D3D12 buffers decay to COMMON after ExecuteCommandLists. Discard also
-        // starts a new generation without executing any of the abandoned barriers.
-        access = {};
+        // A discard also starts a new generation without executing its barriers.
+        access.Begin(upload);
         if (upload && active.busyUntil != UINT64_MAX)
             active.busyUntil = (std::max)(rec.Frames().LastSubmission(), rec.Frames().CompletedSubmission()) + 1;
     }
@@ -113,7 +115,7 @@ try
     else
     {
         Allocation next;
-        RESOURCE_TRY(AllocateStream(rec.Device(), desc, &next.storage));
+        RESOURCE_TRY(next.Create(rec.Device(), desc));
         // Bound retained idle storage after a burst. Frames still owns every in-flight allocation.
         constexpr size_t maxCachedVersions = 8;
         if (active.busyUntil != UINT64_MAX && spare.size() < maxCachedVersions) spare.push_back(std::move(active));
@@ -136,7 +138,7 @@ HRESULT Resources::CreateBuffer(const D3D11_BUFFER_DESC* d, const D3D11_SUBRESOU
     ComPtr<Buffer> next;
     next.Attach(new (std::nothrow) Buffer(*d));
     if (!next) return E_OUTOFMEMORY;
-    RESOURCE_TRY(AllocateStream(recording.Device(), *d, &next->active.storage));
+    RESOURCE_TRY(next->active.Create(recording.Device(), *d));
     if (data && d->Usage == D3D11_USAGE_DYNAMIC)
     {
         void* dst{};

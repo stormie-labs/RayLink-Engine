@@ -33,4 +33,33 @@ inline void PackGrass(const Item& item, float scale, Row* rows, Row* extra)
     if (extra)
         extra->set(item.normal.x, item.normal.y, item.normal.z, item.alpha);
 }
+
+// Each draw consumes its own constant snapshot. Open both reflected ranges
+// on the first accepted item, including after a flush. Empty batches stay clean.
+template<class Array, class Row>
+class GrassBatch
+{
+    Array matrices, normals;
+    Row* rows = nullptr;
+    Row* extra = nullptr;
+
+public:
+    const unsigned limit;
+
+    GrassBatch(Array transforms, Array attributes, unsigned maximum)
+        : matrices(transforms), normals(attributes), limit(matrices.BatchSize(maximum, normals)) {}
+
+    template<class Item>
+    bool Write(unsigned index, const Item& item, float scale)
+    {
+        if (!index)
+        {
+            rows = matrices.Map(limit * 4);
+            if (!rows) return false;
+            extra = normals.Map(limit);
+        }
+        PackGrass(item, scale, rows + index * 4, extra ? extra + index : nullptr);
+        return true;
+    }
+};
 }

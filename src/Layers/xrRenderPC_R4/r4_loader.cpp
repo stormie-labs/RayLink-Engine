@@ -26,8 +26,7 @@ void CRender::level_Load(IReader* fs)
 	R_ASSERT(0!=g_pGameLevel);
 	R_ASSERT(!b_loaded);
 #ifdef RAYLINK_DX12
-	Target->resetFarSun.store(true);
-	// coop: Keep title updates outside individual phase timings.
+	Target->lighting.RequestSunReset();
 	dx12::LevelLoadTimings timings;
 #endif
 
@@ -134,7 +133,7 @@ void CRender::level_Load(IReader* fs)
 void CRender::level_Unload()
 {
 #ifdef RAYLINK_DX12
-	if (Target) Target->resetFarSun.store(true);
+	if (Target) Target->lighting.RequestSunReset();
 #endif
 	if (0 == g_pGameLevel) return;
 	if (!b_loaded) return;

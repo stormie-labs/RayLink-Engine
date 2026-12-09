@@ -233,10 +233,7 @@ namespace luabind { namespace detail {
 
     class_rep* class_registry::find_class(LUABIND_TYPE_INFO info) const
     {
-        map_class<LUABIND_TYPE_INFO, class_rep*, cmp>::const_iterator i(
-            m_classes.find(info));
-
-        return (i == m_classes.end()) ? nullptr /* the type is not registered */ : i->second /* else */;
+        return m_lookup.find(m_classes, info); // coop: reuse exact RTTI hits within this registry.
     }
 
 }} // namespace luabind::detail

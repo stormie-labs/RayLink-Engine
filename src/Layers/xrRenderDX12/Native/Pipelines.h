@@ -2,6 +2,7 @@
 
 #include <d3d12.h>
 #include <memory>
+#include <chrono>
 
 namespace dx12::native
 {
@@ -15,6 +16,9 @@ namespace dx12::native
         HRESULT Initialize(ID3D12Device* device);
         HRESULT Graphics(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc, ID3D12PipelineState** out);
         HRESULT Compute(const D3D12_COMPUTE_PIPELINE_STATE_DESC& desc, ID3D12PipelineState** out);
+
+        // Diagnostic only. Call after recording a nonempty scene draw with a cached PSO.
+        void RecordDraw(ID3D12PipelineState* state, std::chrono::steady_clock::time_point start);
 
     private:
         struct Cache;

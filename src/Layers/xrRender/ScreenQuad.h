@@ -5,8 +5,8 @@
 class ScreenQuad
 {
 public:
-	ScreenQuad(float w, float h, u32 color, u32 stride)
-		: width_(w), height_(h), color_(color), stride_(stride)
+	ScreenQuad(float w, float h, u32 color, u32 stride, float left = 0.f, float top = 0.f)
+		: width_(w), height_(h), color_(color), stride_(stride), left_(left), top_(top)
 	{
 	}
 
@@ -18,10 +18,10 @@ public:
 #endif
 		u32 base = 0;
 		auto* vertices = static_cast<FVF::TL*>(RCache.Vertex.Lock(4, stride_, base));
-		vertices[0].set(0, height_, EPS_S, 1.f, color_, 0, v);
-		vertices[1].set(0, 0, EPS_S, 1.f, color_, 0, 0);
+		vertices[0].set(0, height_, EPS_S, 1.f, color_, left_, v);
+		vertices[1].set(0, 0, EPS_S, 1.f, color_, left_, top_);
 		vertices[2].set(width_, height_, EPS_S, 1.f, color_, u, v);
-		vertices[3].set(width_, 0, EPS_S, 1.f, color_, u, 0);
+		vertices[3].set(width_, 0, EPS_S, 1.f, color_, u, top_);
 		RCache.Vertex.Unlock(4, stride_);
 #ifdef RAYLINK_DX12
 		generation_ = RCache.Vertex.DiscardID();
@@ -36,6 +36,7 @@ public:
 private:
 	const float width_, height_;
 	const u32 color_, stride_;
+	const float left_, top_;
 #ifdef RAYLINK_DX12
 	bool valid_ = false;
 	u32 generation_ = 0, offset_ = 0;

@@ -17,9 +17,10 @@
 
 #include "../../xrCore/profiler.h"
 #include "../../xrCore/ShaderSourceCRC.h"
-#include "../xrRenderDX12/ShaderLoadTimings.h"
+#include "ShaderCache.h"
 #ifdef RAYLINK_DX12
 #include "ShaderAdapter.h"
+#include "../xrRenderDX12/PipelineLog.h"
 #endif
 
 #include "D3DX10Core.h"
@@ -2013,38 +2014,17 @@ HRESULT CRender::shader_compile(
 	xr_strcat(folder, extension);
 
 #ifdef RAYLINK_DX12
-    std::string corrected;
-    const bool pixel = extension[0] == 'p' && extension[1] == 's';
-    const bool vertex = extension[0] == 'v' && extension[1] == 's';
-    if (pixel || vertex)
+    const auto replacement = dx12::SelectShader(FS, getShaderPath(), name, extension, m_MSAASample,
+        std::string_view(reinterpret_cast<const char*>(pSrcData), SrcDataLen));
+    const bool adapted = !replacement.source.empty();
+    if (adapted)
     {
-        bool foundRule = false;
-        auto read = [&](const std::string& file) {
-            std::string contents;
-            const auto path = getShaderPath() + file;
-            if (IReader* input = FS.r_open("$game_shaders$", path.c_str()))
-            {
-                foundRule = true;
-                if (input->length())
-                    contents.assign(static_cast<const char*>(input->pointer()), size_t(input->length()));
-                FS.r_close(input);
-            }
-            return contents;
-        };
-        const std::string_view source(reinterpret_cast<const char*>(pSrcData), SrcDataLen);
-        const auto file = vertex ? std::string(std::string_view(name).substr(0, std::string_view(name).find('('))) + ".vs" :
-            dx12::PixelRuleName(name, m_MSAASample);
-        corrected = vertex ? dx12::AdaptVertexShader(file, source, read) : dx12::AdaptPixelShader(source, read(file));
-        if (!corrected.empty())
-        {
-            pSrcData = reinterpret_cast<const DWORD*>(corrected.data());
-            SrcDataLen = UINT(corrected.size());
-            Msg("* [DX12] Applied shader rule '%s%s'", file.c_str(), vertex ? ".dx12" : "");
-        }
-        else if (foundRule)
-            Msg("~ [DX12] Shader rule '%s%s' did not match, keeping original source", file.c_str(), vertex ? ".dx12" : "");
+        pSrcData = reinterpret_cast<const DWORD*>(replacement.source.data());
+        SrcDataLen = UINT(replacement.source.size());
+        Msg("* [DX12] Applied shader rule '%s'", replacement.rule.c_str());
     }
-    const bool adapted = !corrected.empty();
+    else if (!replacement.rule.empty())
+        Msg("~ [DX12] Shader rule '%s' did not match, keeping original source", replacement.rule.c_str());
 #else
     constexpr bool adapted = false;
 #endif
@@ -2082,47 +2062,8 @@ HRESULT CRender::shader_compile(
 	if (useGeneratedShaderCache)
 		source_crc = getShaderSourceCrc32(pSrcData, SrcDataLen, ::Render->getShaderPath());
 
-	if (FS.exist(file_name))
-	{
-		RL_SHADER_TIME(cacheTime, cache);
-		IReader* file = FS.r_open(file_name);
-		if (useGeneratedShaderCache)
-		{
-			if (file->length() > 8)
-			{
-				u32 const saved_source_crc = file->r_u32();
-				if (saved_source_crc == source_crc)
-				{
-					u32 const crc = file->r_u32();
-					u32 const real_crc = crc32(file->pointer(), file->elapsed());
-
-					if (real_crc == crc)
-					{
-						RL_SHADER_STOP(cacheTime);
-						_result = create_shader(pTarget, (DWORD*)file->pointer(), file->elapsed(), file_name, result, o.disasm);
-					}
-				}
-				else
-				{
-					Msg("~Shader cache source CRC mismatch for '%s': cached=0x%08x current=0x%08x, recompiling",
-						name, saved_source_crc, source_crc);
-				}
-			}
-		}
-		else if (file->length() > 4)
-		{
-			u32 const crc = file->r_u32();
-
-			u32 const real_crc = crc32(file->pointer(), file->elapsed());
-
-			if (real_crc == crc)
-			{
-				RL_SHADER_STOP(cacheTime);
-				_result = create_shader(pTarget, (DWORD*)file->pointer(), file->elapsed(), file_name, result, o.disasm);
-			}
-		}
-		file->close();
-	}
+	_result = shader_cache::Read(file_name, name, useGeneratedShaderCache, source_crc,
+		[&](DWORD* bytes, u32 size) { return create_shader(pTarget, bytes, size, file_name, result, o.disasm); });
 
 	if (FAILED(_result))
 	{
@@ -2158,9 +2099,11 @@ HRESULT CRender::shader_compile(
 
 			_result = create_shader(pTarget, (DWORD*)pShaderBuf->GetBufferPointer(), (u32)pShaderBuf->GetBufferSize(),
 			                        file_name, result, o.disasm);
+			if (FAILED(_result)) RL_SHADER_COUNT(compiledRejected);
 		}
 		else
 		{
+			RL_SHADER_COUNT(compileFailures);
 			//			Msg						( "! shader compilation failed" );
 			Log("! ", file_name);
 			if (pErrorBuf)

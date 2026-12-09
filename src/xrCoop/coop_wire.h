@@ -11,6 +11,9 @@
 
 namespace coop
 {
+// IEEE CRC32 of blob bytes. Pass the previous result as seed to continue across chunks.
+uint32_t crc32(const void* data, size_t size, uint32_t seed = 0);
+
 // Appends values to a growable byte buffer.
 class Writer
 {

@@ -10,6 +10,7 @@
 #include "coop_survival.h"
 #include "xrCoop/coop_shapes.h"
 #include "xrCoop/coop_mode.h"
+#include "coop_travel_timing.h"
 
 #include "../../xrEngine/CameraBase.h"
 #include "ai_space.h"
@@ -383,7 +384,7 @@ void host_board_step(u64 now)
 		if (now - g_board.going_at >= transition::kGoFadeMs)
 		{
 			g_board.going = false;
-			host_release(g_board.going_goal);
+			if (!host_release(g_board.going_goal)) travel::stop("release_failed");
 		}
 		else
 			host_board_send(g_board.going_status, now); // the Going state again (every kStateEveryMs): a lost one is no darkening
@@ -443,6 +444,7 @@ void host_board_step(u64 now)
 	const transition::Status st = g_board.board.tick(members, dist, now);
 	g_board.board_lead_known = st.state != transition::State::Idle;
 	g_board.board_lead = st.goal;
+	if (st.expired || st.called_off) travel::withdraw(st.expired ? "expired" : "withdrawn");
 	if (st.expired)
 		::Msg("[coop] transition: the guide trip lapsed, not everybody said yes in %u s", transition::kGuideLifeMs / 1000);
 	if (st.called_off)
@@ -451,6 +453,7 @@ void host_board_step(u64 now)
 		g_board.guide.set = false;
 	if (st.go)
 	{
+		travel::board_go(st.goal);
 		g_board.board_sent_at = 0; // the Going state goes out now, whatever went out a moment ago
 		g_board.going = true;
 		g_board.going_at = now;
@@ -496,6 +499,7 @@ void transition_step(u64 now)
 	if (!mode().decides_world() && g_load.move_changer == kNoId && g_load.move_sent_at != 0 && now - g_load.move_sent_at >= kTripAnswerMs)
 	{
 		g_load.move_sent_at = 0;
+		if (travel::take_move()) travel::stop("timeout");
 		::Msg("! [coop] a trip: no answer from the host in %u s", u32(kTripAnswerMs / 1000));
 		client_stays_on_level();
 		hud_text::say("st_coop_levels_refused_invalid", "This exit cannot be used right now.");
@@ -526,6 +530,10 @@ void transition_step(u64 now)
 		goal = transition::kGuideGoal;
 		op = transition::VoteReady;
 	}
+	if (want && (!g_board.want || g_board.want_goal != goal))
+		travel::request(goal, transition::is_guide(goal) ? "guide" : "exit");
+	else if (!want && g_board.want)
+		travel::left(g_board.want_goal);
 	if (want && !g_board.want)
 		g_board.held_note = false;
 	g_board.want = want;
@@ -880,6 +888,12 @@ void client_on_transition_state(PeerId from, Reader& r)
 			::Msg("! [coop] an unreadable TransitionState from the host: ignored");
 		return;
 	}
+	if (m.state == transition::State::Going)
+		travel::going(m.kind == 1 ? transition::kGuideGoal : u32(m.changer));
+	else if (g_board.view.state == transition::State::Going)
+		travel::board_left_going();
+	else if (m.state == transition::State::Idle && g_board.view.state != transition::State::Idle)
+		travel::withdraw("board_idle");
 	g_board.view = m;
 	g_board.view_at = mgr().now_ms();
 	if (m.state == transition::State::Idle || m.kind != 1)
@@ -898,6 +912,7 @@ bool accept_transition()
 		::Msg("! [coop] no pending transition: nobody waits at a level exit");
 		return false;
 	}
+	travel::request(g_board.board_lead, "force");
 	g_board.board.force(g_board.board_lead);
 	g_board.board_ticked = 0; // the board runs on the next frame
 	::Msg("[coop] the host moves the group now (exit %u)", g_board.board_lead);
@@ -920,6 +935,7 @@ bool transition_consent()
 		::Msg("! [coop] transition: 'go with the group' refused: %s", why);
 		return false;
 	}
+	travel::request(u32(g_board.view.changer), "consent");
 	g_board.consent = true;
 	g_board.consent_goal = u32(g_board.view.changer);
 	g_board.intent.reset(); // it goes out at the next frame (the host player's over the local link too)
@@ -935,6 +951,7 @@ bool transition_cancel()
 	g_board.consent = false;
 	if (g_board.zone_in)
 		g_board.withdrawn_from = g_board.zone_changer; // no claim until he leaves this zone
+	travel::withdraw("withdrawn");
 	g_board.intent.reset(); // the cancel goes out at the next frame (the host player's over the local link too)
 	return true;
 }
@@ -943,6 +960,7 @@ bool transition_confirm()
 {
 	if (g_board.view.state == transition::State::Idle || g_board.view.kind != 1)
 		return false;
+	travel::request(transition::kGuideGoal, "confirm");
 	g_board.guide_yes = true;
 	return true;
 }
@@ -974,6 +992,7 @@ bool host_gate_level_change(NET_Packet& P)
 	if (changer != kNoId)
 	{
 		// The host's game went through an exit (a dialog opened before somebody joined, a script): the group waits at it.
+		travel::request(changer, "exit");
 		g_board.board.claim(0, changer, now);
 		g_board.board_ticked = 0;
 		::Msg("[coop] transition: the host asks to go through level exit %u: the group waits for its players", changer);
@@ -999,9 +1018,13 @@ bool host_gate_level_change(NET_Packet& P)
 	{
 		g_board.guide_yes = ask == transition::TripAsk::Joins;
 		if (ask == transition::TripAsk::Busy)
+		{
+			travel::local_refusal("busy");
 			hud_text::say("st_coop_levels_refused_invalid", "This exit cannot be used right now.");
+		}
 		return true;
 	}
+	travel::request(transition::kGuideGoal, "guide");
 	g_board.guide.graph = graph;
 	g_board.guide.node = node;
 	g_board.guide.position = position;
@@ -1043,6 +1066,7 @@ void client_level_trip(NET_Packet& P)
 	const CActor* me = g_actor ? Actor() : nullptr;
 	if (!me || !me->g_Alive() || survival::life_of(0) != survival::Life::Alive)
 	{
+		travel::local_refusal("not_standing");
 		::Msg("! [coop] a trip: not asked, I am %s (a level is left standing)",
 		    !me ? "without an actor" : !me->g_Alive() ? "dead" : survival::life_name(survival::life_of(0)));
 		client_stays_on_level();
@@ -1093,6 +1117,7 @@ void client_request_level_change(NET_Packet& P)
 		// leads where this player's game asked to go (a fast travel, a guide, a story ChangeLevel). The co-op's scripts refuse such a
 		// trip before it costs; one that still gets here is refused in the open: one line in the log a session, the
 		// stock route's fade taken away (client_stays_on_level, as after a refusal of the host) and the line on the HUD each time.
+		travel::local_refusal("host_only");
 		if (g_board.trips_refused++ == 0)
 			::Msg("[coop] level exit: no level changer of this level leads there, the host is not asked (only the host moves the "
 			      "group; the next ones are counted in coop_status)");
@@ -1110,6 +1135,7 @@ void client_request_level_change(NET_Packet& P)
 	v.changer = to_host(changer);
 	Writer w(4);
 	v.write(w);
+	travel::request(v.changer, "exit");
 	net::client_send(Msg::TransitionVote, w);
 	::Msg("[coop] level exit %u: asked the host to move the group", changer);
 }

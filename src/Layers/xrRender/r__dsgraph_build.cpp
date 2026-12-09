@@ -8,6 +8,7 @@
 #include "flod.h"
 #include "particlegroup.h"
 #include "FTreeVisual.h"
+#include "PortalVisibility.h"
 #ifdef RAYLINK_DX12
 #include "../xrRenderDX12/StaticVisibility.h"
 #endif
@@ -580,8 +581,8 @@ void CDSGraphManager::add_StaticNode(IRenderVisual* piVisual, CFrustum& frustum,
 		if (fcvPartial == VIS)
 		{
 #ifdef RAYLINK_DX12
-			// coop: only the single-frustum sector root may schedule a batch.
-			if (root && dx12::static_view::TryChildren(*this, pV->children, frustum, planes))
+			// coop: only the single-frustum root may schedule workers. Shadow prefetch stays in visit order.
+			if (dx12::static_view::VisitChildren(*this, pV->children, frustum, planes, root))
 				return;
 #endif
 			const bool single = root && pV->children.size() == 1;
@@ -627,98 +628,10 @@ void CDSGraphManager::add_StaticNode(IRenderVisual* piVisual, CFrustum& frustum,
 	}
 }
 
-// A leaf (including LOD) only needs membership in the union. A hierarchy
-// needs the surviving planes of every partial hit, unless one view covers it.
-static EFC_Visible staticVisibility(vis_data& vis, const xr_vector<CFrustum>& frustums,
-	const xr_vector<u32>& masks, xr_vector<u32>* children)
-{
-	for (u32 i = 0; i < masks.size(); ++i)
-	{
-		u32 planes = masks[i];
-		if (!planes)
-			continue;
-		if (planes == u32(-1))
-			return fcvFully;
-		const auto hit = frustums[i].testSAABB(vis.sphere.P, vis.sphere.R, vis.box.data(), planes);
-		if (hit == fcvNone)
-			continue;
-		if (!children || hit == fcvFully)
-			return hit;
-		if (children->empty())
-			children->resize(masks.size(), 0);
-		(*children)[i] = planes;
-	}
-	return children && !children->empty() ? fcvPartial : fcvNone;
-}
-
 void CDSGraphManager::add_Static_MultiFrustum(IRenderVisual* piVisual, const xr_vector<CFrustum>& frustums, const xr_vector<u32>& masks)
 {
-	dxRender_Visual* pVisual = (dxRender_Visual*)piVisual;
-	if (!pVisual) return;
-
-	Flags16& flags = piVisual->flags;
-	if (!i_mask[CDSGraphManager::fl_normal] && !!flags.test(IRenderVisualFlags::eNoShadow))
-		return;
-
-	vis_data& vis = pVisual->vis;
-	xr_vector<u32> childMasks;
-	const auto visibility = staticVisibility(vis, frustums, masks,
-		pVisual->Type == MT_HIERRARHY ? &childMasks : nullptr);
-	if (visibility == fcvNone)
-		return;
-
-#if RENDER!=R_R1
-	if (i_mask[CDSGraphManager::fl_normal])//phase normal
-#endif
-		if (!RImplementation.HOM.visible(vis))
-			return;
-
-	// If we get here visual is visible in at least one frustum
-	switch (pVisual->Type)
-	{
-	case MT_HIERRARHY:
-	{
-		FHierrarhyVisual* pV = (FHierrarhyVisual*)pVisual;
-		if (visibility == fcvFully)
-			add_leafs_Static(pV->children);
-		else
-		{
-			for (auto V : pV->children)
-				add_Static_MultiFrustum(V, frustums, childMasks);
-		}
-	}break;
-
-	case MT_LOD:
-	{
-		FLOD* pV = (FLOD*)pVisual;
-		float D;
-		float ssa = CalcSSA(D, pV->vis.sphere.P, pV) * pV->lod_factor;
-
-		if (ssa < r_ssaLOD_A)
-		{
-			if (ssa < r_ssaDISCARD)
-				return;
-
-			RGraph.mapLOD.emplace_back(D, ssa, nullptr, pVisual, nullptr, nullptr, false);
-		}
-
-#if RENDER!=R_R1
-		if (ssa > r_ssaLOD_B || i_mask[CDSGraphManager::fl_shmap])//phase shmap
-#else
-		if (ssa > r_ssaLOD_B)
-#endif
-		{
-			add_leafs_Static(pV->children);
-		}
-	}break;
-
-	case MT_TREE_ST:
-	case MT_TREE_PM:
-	default:
-	{
-		r_dsgraph_insert_static(pVisual);
-	}return;
-	}
+	// coop: pass only the surviving portal masks to descendants.
+	R_dsgraph::VisitSector(*this, piVisual, frustums, masks);
 }
 
 void CDSGraphManager::add_leaf_Static(dxRender_Visual* pVisual)
@@ -783,6 +696,11 @@ void CDSGraphManager::add_leafs_Static(xr_vector<dxRender_Visual*>& children)
 
 void CDSGraphManager::add_leafs_Static(xr_vector<IRenderVisual*>& children)
 {
+#ifdef RAYLINK_DX12
+	// coop: fully covered shadow subtrees retain the original leaf policy.
+	if (dx12::VisitShadowLeaves(*this, children))
+		return;
+#endif
 	for (IRenderVisual* pVisual : children)
 	{
 		dxRender_Visual* pV = (dxRender_Visual*)pVisual;

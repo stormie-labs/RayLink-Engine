@@ -1,5 +1,6 @@
 #include "Device.h"
 #include "FrameTrace.h"
+#include "FrameComparison.h"
 #include "Scene/Context.h"
 #include "Scene/Recorder.h"
 #include <d3d12sdklayers.h>
@@ -8,6 +9,7 @@
 #include <memory>
 #include <mutex>
 #ifndef RAYLINK_DX12_STANDALONE
+#include "PipelineTimings.h"
 #include "../RayLinkFsr/Fsr.h"
 #include "../RayLinkFsr/Settings.h"
 #ifdef RAYLINK_NVIDIA
@@ -139,6 +141,7 @@ void SetFarSunTimings(unsigned frames, unsigned saved, unsigned reused, unsigned
 
 void RecordCanopyDraw(unsigned instances)
 {
+    compare::Observe(compare::Canopy);
     gpu->canopyInstances += instances;
     ++gpu->canopyDraws;
 }
@@ -155,6 +158,12 @@ void MarkPass(native::Pass pass, bool begin)
     auto* row = trace::capture.Current();
     if (row && UINT(pass) < UINT(native::Pass::Count))
     {
+        if (pass == native::Pass::Sun) sun_work::Mark(&row->sun, begin);
+        if (pass == native::Pass::Opaque)
+        {
+            if (begin) opaque::Begin();
+            else row->opaque = opaque::End();
+        }
         auto& span = row->passes[UINT(pass)];
         if (begin) span.Start();
         else span.end = trace::Now();
@@ -321,6 +330,11 @@ HRESULT Present(IDXGISwapChain1* chain, UINT interval, UINT flags)
 #endif
     const auto start = Clock::now();
     const HRESULT status = chain->Present(interval, flags);
+    if (compare::run)
+    {
+        ++compare::outputs;
+        compare::presented = status == S_OK && !(flags & DXGI_PRESENT_TEST) ? trace::Now() : 0;
+    }
     gpu->timings.presentUs = ElapsedUs(start);
 #ifdef RAYLINK_NVIDIA
     RayLinkNv::PresentEnd();
@@ -345,6 +359,7 @@ HRESULT Present(IDXGISwapChain1* chain, UINT interval, UINT flags)
         gpu->canopyInstances = gpu->canopyDraws = 0;
         report.passes = frames.LastPasses();
 #ifndef RAYLINK_DX12_STANDALONE
+        if (pipeline_time::enabled && !(flags & DXGI_PRESENT_TEST)) pipeline_time::ReportFrame();
         report.temporalGpuUs = RayLinkFsr::temporalGpuUs;
         report.temporalWaitUs = RayLinkFsr::temporalWaitUs;
         report.proxyWaitUs = RayLinkFsr::proxyWaitUs;
@@ -363,6 +378,7 @@ HRESULT WaitIdle()
 
 HRESULT BeforeResize(bool keepSceneViews)
 {
+    compare::Cancel();
     if (!gpu) return S_OK;
     reports.Reset();
     gpu->samplePasses = false;

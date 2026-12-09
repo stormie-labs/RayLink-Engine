@@ -1,28 +1,10 @@
 #include "stdafx.h"
-#include "../RayLinkFsr/Scene.h"
 #include "../../xrEngine/xr_object.h"
 #include "FBasicVisual.h"
 #include "SkeletonCustom.h"
+#include "coop/local_shadows.h"
 
 extern int ps_r2_shadow_omnipart_vischeck;
-
-bool check_grass_shadow(light* L, CFrustum VB)
-{
-	// Grass shadows are allowed?
-	if (ps_ssfx_grass_shadows.x < 3 || !psDeviceFlags2.test(rsGrassShadow))
-		return false;
-
-	// Inside the range?
-	if (L->vis.distance > ps_ssfx_grass_shadows.z)
-		return false;
-
-	// Is in view? L->vis.visible?
-	u32 mask = 0xff;
-	if (!VB.testSphere(L->position, L->range * 0.6f, mask))
-		return false;
-
-	return true;
-}
 
 IC void hud_light_apply(xr_map<light*, std::pair<Fvector, Fvector>>& saved_pos, xr_vector<light*>& source)
 {
@@ -210,15 +192,7 @@ void CRender::render_lights(light_Package& LP)
 						RCache.set_xform_world(Fidentity);
 						RCache.set_xform_view(L->X.S.view);
 						RCache.set_xform_project(L->X.S.project);
-						L->GMLight.r_dsgraph_render_static(0, false);
-						L->GMLight.r_dsgraph_render_dynamic(0, true);
-						if (Details && Details->dtFS && check_grass_shadow(L, ViewBase) && L->flags.bShadow && !decorative_light)
-						{
-							Details->fade_distance = -1; // Use light position to calc "fade"
-							Details->light_position.set(L->position);
-							Details->hw_Render(L);
-						}
-					
+						coop_render::opaque_local_shadow(L, ViewBase, Details, decorative_light); // coop: share the camera frustum.
 						L->X.S.transluent = FALSE;
 						if (bForward_Shadows)
 						{
@@ -248,24 +222,7 @@ void CRender::render_lights(light_Package& LP)
 					render_indirect(L);
 					if (L->flags.bVolumetric && RImplementation.o.advancedpp && ps_r2_ls_flags.is(R2FLAG_VOLUMETRIC_LIGHTS))
 					{
-#ifdef USE_DX11
-						float w = float(RayLinkFsr::SceneWidth());
-						float h = float(RayLinkFsr::SceneHeight());
-
-						if (RImplementation.o.ssfx_volumetric)
-							Target->set_viewport_size(HW.pContext, w / RImplementation.o.volsize, h / RImplementation.o.volsize);
-#endif
-
-						if (ps_pfx_volumetric_mode == 1)
-							Target->accum_volumetric_lv(L);
-						else
-							Target->accum_volumetric(L);
-
-#ifdef USE_DX11
-						// Restore resolution
-						if (RImplementation.o.ssfx_volumetric)
-							Target->set_viewport_size(HW.pContext, w, h);
-#endif
+						coop_render::local_volume(*Target, L); // coop: scale against the active scene.
 					}
 				}
 

@@ -11,6 +11,7 @@
 #include "coop_script.h"
 #include "coop_vehicles.h"
 #include "xrCoop/coop_mode.h"
+#include "coop_travel_timing.h"
 
 #include "../../xrEngine/x_ray.h"
 #include "string_table.h"
@@ -383,6 +384,7 @@ void host_load_watch(u64 now)
 		return;
 	::Msg("! [coop] load: no reload followed the go in %u s: the simultaneous load is off, everybody rejoins this world",
 	    u32(transition::kReloadWatchMs / 1000));
+	travel::stop("reload_timeout");
 	host_load_void("no reload followed the go");
 	g_join.gate.world_replaced();
 	g_join.precache_wait.clear();
@@ -527,21 +529,28 @@ void load_screen_line(bool on)
 
 void set_script_input_disabled(bool off)
 {
+	const bool before = g_bDisableAllInput;
 	g_bDisableAllInput = g_load.screen_input.script_changed(off, g_world_generation);
+	travel::input(before, g_bDisableAllInput, "script", g_load.screen_input.held(), false);
 }
 
 // Release held keys when the screen takes input. When it closes, apply the latest script lock for the current world.
 void load_screen_input(bool held)
 {
+	const bool before = g_bDisableAllInput;
 	if (held)
 	{
 		if (g_load.screen_input.begin(g_bDisableAllInput, g_world_generation) && pInput)
 			pInput->DeactivateSoft();
 		g_bDisableAllInput = true;
+		travel::input(before, true, "screen", true, false);
 		return;
 	}
 	if (g_load.screen_input.held())
+	{
 		g_bDisableAllInput = g_load.screen_input.finish(g_world_generation);
+		travel::input(before, g_bDisableAllInput, "screen", false, true);
+	}
 }
 
 void load_screen_off()
@@ -566,7 +575,9 @@ void send_load_ready()
 // Client: in the host's world: tell the host (its catch-up follows, host_end_join).
 void client_go_live()
 {
+	travel::world_up("join");
 	mgr().set_phase(Phase::Live);
+	travel::finish("live", "phase");
 	mode().on_world_live(); // a map server parks the characters of this world until their players are on its level
 	mgr().session().send(kHostPeer, Lane::Reliable, Msg::WorldLoaded, Writer());
 	sync::on_client_live();
@@ -590,6 +601,7 @@ void player_load_step(u64 now)
 	    (!mirror || (mgr().phase() == Phase::LoadingWorld && g_join.swap_done));
 	if (up && g_load.screen.world_up(now, g_world_generation))
 	{
+		travel::screen_world_up("screen", g_load.screen.epoch, g_pGameLevel);
 		if (mirror)
 			g_join.receive_started = now; // the join's time limit measured his download and load; the held screen starts it again
 		send_load_ready();
@@ -605,12 +617,14 @@ void player_load_step(u64 now)
 	{
 		::Msg("! [coop] load: no Enter from the host %u s after its world came up: entering alone",
 		    u32((transition::kLoadWaitMs + transition::kLoadAloneGraceMs) / 1000));
-		g_load.screen.enter(g_load.screen.epoch, now);
+		if (g_load.screen.enter(g_load.screen.epoch, now)) travel::enter("alone");
 	}
 	if (g_load.screen.stage == transition::Load::Entering && (up || !mirror))
 	{
 		::Msg("[coop] load: in, %.1f s after the go (%.1f s on the held screen)", float(now - g_load.screen.since) / 1000.f,
 		    g_load.screen.up_at ? float(now - g_load.screen.up_at) / 1000.f : 0.f);
+		if (up && g_world_generation != g_load.screen.world)
+			travel::screen_world_up("enter", g_load.screen.epoch, g_pGameLevel);
 		load_screen_off();
 		if (mirror)
 			client_go_live();
@@ -620,6 +634,7 @@ void player_load_step(u64 now)
 	{
 		::Msg("! [coop] load: the host's save stopped coming %u s ago: asking for the world the usual way",
 		    u32(transition::kLoadBlobStallMs / 1000));
+		travel::stop("stalled");
 		load_screen_off();
 		mgr().session().send(kHostPeer, Lane::Reliable, Msg::JoinRequest, Writer());
 		return;
@@ -676,6 +691,7 @@ void client_prepared(const levels::wire::LoadWaitMsg& m, u64 now)
 		    mgr().session().world_epoch());
 		return;
 	}
+	travel::prepared(m.epoch, true);
 	g_load.screen_level = m.level;
 	arrival_begin("group transition", m.level);
 	// Out of his car first, by the normal detach, if its release is here already (the save waits
@@ -746,6 +762,7 @@ bool host_release(u32 goal)
 	const levels::LevelId arrival = levels::level_of_vertex(at.graph);
 	if (!movers.empty())
 		host_place_movers(movers, at);
+	travel::host_started();
 	arrival_begin(transition::is_guide(goal) ? "guide trip (host player)" : "level exit (host player)", arrival);
 	FILETIME before;
 	GetSystemTimeAsFileTime(&before);
@@ -795,6 +812,8 @@ void move_out(const levels::wire::LevelMoveMsg& m, u64 now)
 // sends the move once the release came and the normal detach ran here, or kSeatDetachHoldMs later. True: it went out now.
 bool client_send_move(const levels::wire::LevelMoveMsg& m, u64 now)
 {
+	const bool trip = m.kind == levels::wire::LevelMoveMsg::Trip;
+	travel::request(trip ? transition::kGuideGoal : u32(m.changer), trip ? "trip" : "exit", true);
 	if (g_load.move_hold.step(vehicles::local_seat_attached(), now) == transition::TravelStep::Wait)
 	{
 		g_load.held_move = m;
@@ -870,6 +889,7 @@ void client_on_load_wait(PeerId from, Reader& r)
 			// He is on his way in a join: his world comes as a joiner's, his screen stays until his map server is up
 			if (g_load.screen.prepared(m.epoch, true, now, g_world_generation))
 			{
+				travel::prepared(m.epoch, false);
 				g_load.screen_level = m.level;
 				if (g_join.load_issued)
 					g_load.screen.loading();
@@ -879,6 +899,7 @@ void client_on_load_wait(PeerId from, Reader& r)
 			client_prepared(m, now); // the save follows: this machine loads it
 		else if (g_load.screen.prepared(m.epoch, false, now, g_world_generation)) // the host player: his process reloads by itself
 		{
+			travel::prepared(m.epoch, true);
 			g_load.screen_level = m.level;
 			if (!g_arrival.active())
 				arrival_begin("group transition (host player)", m.level);
@@ -898,11 +919,15 @@ void client_on_load_wait(PeerId from, Reader& r)
 	}
 	case levels::wire::LoadWaitMsg::Enter:
 		if (g_load.screen.enter(m.epoch, now))
+		{
+			travel::enter("host");
 			::Msg("[coop] load: Enter from the host, %.1f s after the go", float(now - g_load.screen.since) / 1000.f);
+		}
 		return;
 	case levels::wire::LoadWaitMsg::Cancel:
 		if (g_load.screen.cancel(m.epoch))
 		{
+			travel::stop("host");
 			load_screen_line(false);
 			::Msg("[coop] load: the host called the simultaneous load of epoch %u off", m.epoch);
 		}
@@ -939,12 +964,18 @@ void client_on_level_move_result(PeerId from, Reader& r)
 	g_load.move_sent_at = 0;
 	switch (m.verdict)
 	{
-	case Result::Go: ::Msg("[coop] level exit: the host lets me go to level %u", u32(m.level)); break;
+	case Result::Go:
+		if (travel::take_move()) travel::accept("move");
+		::Msg("[coop] level exit: the host lets me go to level %u", u32(m.level));
+		break;
 	case Result::Together:
+		travel::take_move();
 		g_load.move_board = true; // this exit is entered together: the board, as where the group travels together
 		::Msg("[coop] level exit: level %u is entered together, the group waits here", u32(m.level));
 		break;
 	case Result::Refused:
+		if (travel::take_move())
+			travel::stop(m.reason == Result::Cap ? "cap" : m.reason == Result::Gate ? "gate" : "invalid", true);
 		g_load.move_refused = g_load.move_changer;
 		g_board.guide_yes = false; // a trip of his that was not taken is no yes to the one that waits
 		::Msg("[coop] level exit: the host refused (reason %u, level %u)", u32(m.reason), u32(m.level));
@@ -993,7 +1024,10 @@ void client_seat_holds(u64 now)
 		{
 			g_load.move_held = false;
 			if (!mgr().is_live_client())
+			{
+				travel::stop("seat_world");
 				::Msg("! [coop] level move: the move held for the detach is void, this player left his world meanwhile");
+			}
 			else
 			{
 				if (step == transition::TravelStep::GoLate)

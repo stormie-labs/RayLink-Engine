@@ -32,6 +32,8 @@ bool sect_pred(const CInifile::Sect& x, LPCSTR val) noexcept
 	return xr_strcmp(x.Name, val) < 0;
 };
 
+#include "xr_ini_lookup.inl"
+
 //------------------------------------------------------------------------------
 //Тело функций Inifile
 //------------------------------------------------------------------------------
@@ -130,71 +132,8 @@ void CInifile::InvalidateCache(LPCSTR path) {
 	}
 };
 
-// Anomaly Coop: the CInifile objects alive now (CInifile::LiveStats). The set and its lock are never freed: an ini that dies
-// while the process exits, after the statics are gone, still finds them.
-namespace
-{
-xrCriticalSection& live_lock()
-{
-	static xrCriticalSection* lock = new xrCriticalSection();
-	return *lock;
-}
-xr_unordered_flat_set<CInifile*>& live_set()
-{
-	static xr_unordered_flat_set<CInifile*>* set = new xr_unordered_flat_set<CInifile*>();
-	return *set;
-}
-} // namespace
-
-// Called at the end of a constructor: the data is loaded, another thread's report reads sizes that do not move under it.
-void CInifile::LiveAdd()
-{
-	xrCriticalSectionGuard g(live_lock());
-	live_set().insert(this);
-}
-
-void CInifile::LiveRemove()
-{
-	xrCriticalSectionGuard g(live_lock());
-	live_set().erase(this);
-}
-
-void CInifile::LiveStats(xr_vector<LiveRow>& rows, u64& instances, u64& sections, u64& items, u64& distinct_items)
-{
-	rows.clear();
-	instances = sections = items = distinct_items = 0;
-	xr_unordered_flat_map<xr_string, LiveRow> by_file;
-	xr_unordered_flat_set<const Root*> seen;
-	{
-		xrCriticalSectionGuard g(live_lock());
-		for (const CInifile* ini : live_set())
-		{
-			xr_string name(ini->m_file_name[0] ? ini->m_file_name : "<from memory>");
-			toLowerCase(name);
-			LiveRow& row = by_file[name];
-			++row.instances;
-			++instances;
-			const Root& root = ini->data();
-			row.sections += root.size();
-			sections += root.size();
-			const bool first = seen.insert(&root).second;
-			for (const Sect& sect : root)
-			{
-				row.items += sect.Data.size();
-				items += sect.Data.size();
-				if (first)
-					distinct_items += sect.Data.size();
-			}
-		}
-	}
-	rows.reserve(by_file.size());
-	for (auto& pair : by_file)
-	{
-		pair.second.file = pair.first;
-		rows.push_back(pair.second);
-	}
-	std::sort(rows.begin(), rows.end(), [](const LiveRow& a, const LiveRow& b) { return a.items != b.items ? a.items > b.items : a.file < b.file; });
-}
+// coop: report shared INI storage once per root.
+#include "xr_ini_stats.inl"
 
 // The object's own data, for a write. An object that shares its root (see m_shared in the header) takes its copy here, once.
 // The readers of this object keep reading the shared root until the copy is whole: m_view moves last.
@@ -1577,16 +1516,16 @@ void CInifile::save_as(IWriter& writer, bool bcheck) const
 
 BOOL CInifile::section_exist(LPCSTR S) const
 {
-	const Root& root = data();
-	RootCIt I = std::lower_bound(root.begin(), root.end(), S, sect_pred);
-	return (I != root.end() && xr_strcmp(*(*I).Name, S) == 0);
+	return ini_lookup::exact(data(), S) != nullptr;
 }
 
 BOOL CInifile::line_exist(LPCSTR S, LPCSTR L) const
 {
-	if (!section_exist(S)) return FALSE;
+	// coop: reuse the exact section when the reader would find the same name.
+	const Sect* section = ini_lookup::for_line(*this, data(), S);
+	if (!section) return FALSE;
 
-	Sect& I = r_section(S);
+	const Sect& I = *section;
 	auto A = std::lower_bound(I.Data.begin(), I.Data.end(), L, item_comparator());
 	return A != I.Data.end() && xr_strcmp(*A->first, L) == 0;
 }
@@ -1621,9 +1560,8 @@ CInifile::Sect& CInifile::r_section(LPCSTR S) const
 	         "Empty section (null\\'') passed into CInifile::r_section(). See info above ^, check your configs and 'call stack'.")
 	; //--#SM+#--
 
-	char section[256];
-	xr_strcpy(section, sizeof(section), S);
-	strlwr(section);
+	ini_lookup::section_name section;
+	ini_lookup::normalize(section, S);
 	const Root& root = data();
 	RootCIt I = std::lower_bound(root.begin(), root.end(), section, sect_pred);
 	if (!(I != root.end() && xr_strcmp(*(*I).Name, section) == 0))

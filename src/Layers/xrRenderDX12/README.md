@@ -97,11 +97,104 @@ command lists containing markers, including unmarked commands on those lists.
 It excludes other lists and idle gaps between lists. Wait deltas span successive
 successful Presents. Use separate runs without the probe to compare FPS.
 
+Add `--rank` to print the three largest median CPU intervals in 20 typical
+iterations and the three largest median increases in the longest 1%. Nested
+intervals count once. Unattributed time stays visible. A dominant episode
+is a consecutive run of sampled iterations where one interval had the largest
+positive increase. Ties have no unique leader. Overlap with a worker during
+the join only establishes timing. Use the QPC ticks to inspect matching stacks
+and GPU work before attributing a delay.
+
+### Level changes
+
+Set `RAYLINK_TRAVEL_TIMINGS=1` before starting each participating game.
+Run `python tests/tools/travel_summary.py host.log client.log` in the package
+checkout. Each file, process and local sequence has its own timeline. Use
+the epoch and handshake to correlate participants. Never subtract their
+clocks. Refused, cancelled and unfinished attempts stay in the report.
+A missing request or incomplete input lock interval has no duration.
+
+`host_arrived` and client `live` describe different local milestones.
+The fade signal can precede a visible fade. Releasing the loading screen
+can precede unlocking input. To measure time to usable play, also capture
+the first visible response to input and the first full-quality frame.
+
+Pass `--observations marks.csv` to attach reviewed capture evidence. The UTF-8
+CSV header is `source,pid,seq,freq,request_qpc,event,qpc,evidence,position`.
+Resolve both file paths relative to the CSV. Copy the process, sequence,
+frequency and request tick from the local log. Use observation ticks aligned
+to that same machine's QPC. Record the first visible scene as `scene`, first
+visible reaction as `input`, first full-quality frame as `quality`, and an
+optional independently confirmed network action as `ack`. Provide the
+capture file and a frame or time reference for each. The reader checks the
+file and timestamps. The reviewer determines what is visible. For successful
+attempts with all three image marks, `usable_ms` measures from the request
+to the later of the response and full quality. Other attempts stay listed.
+
 For isolated comparisons, set `RAYLINK_DX12_NO_DRAW_REUSE=1` in the game
 process to disable reuse of unchanged draw state. Set
 `RAYLINK_DX12_NO_SRV_REUSE=1` to repeat full resource state checks on
 shader resource table hits, or `RAYLINK_DX12_NO_CRC_FAST=1` to restore full
 shader include line scanning in shared preprocessing. Restart between variants.
+
+Set `RAYLINK_DX12_SHARED_TABLES=1` before startup to try sharing descriptor
+tables across graphics materials with identical reflected registers. The
+context compares each layout once and keeps its register descriptions until
+context destruction. Each draw still checks buffer addresses, image leases
+and resource states. Heap rotation and discard invalidate GPU handles.
+This experiment defaults off because checking incompatible materials can
+cost CPU time. With it enabled, `r4_frame_compare draw` includes table sharing
+alongside the other draw optimizations.
+
+### Comparing a renderer change in one session
+
+Load a level, disable frame generation and any frame cap, choose a fixed view,
+then run `r4_frame_compare noise` and close the console. Repeat with the
+feature of interest. Keep the camera still for about 145 seconds per run. Use `r4_frame_compare stop` to cancel. Settings are never
+saved by this command. Loading, opening the menu, moving out of the camera
+tolerance, resizing, losing a real presentation or a long gap cancels the run.
+
+Each pair compares the selected feature disabled (A) with the normal path (B).
+Six pairs alternate AB and BA. Each window settles for two seconds and measures
+ten seconds of intervals between successful real Presents. The log gives FPS,
+the reciprocal of the mean slowest one percent (rounded up), nearest-rank
+frame times (p50/p95/p99/p99.9), and counts over 16.7/25/33.3/50 ms.
+Each window appears twice, with and without its settling period. Phase switches
+are outside both windows. For steady FPS and 1% low the log gives the median and range of paired differences
+and how many pairs improved. A positive difference favours B. A normal
+window must exercise the feature. Run a separate frame probe for attribution.
+Weather, AI and GPU clock changes can still affect the result. Comparing paths
+in the same executable does not reproduce an older release.
+
+| Argument | Work compared | Startup requirement |
+| --- | --- | --- |
+| `noise` | Keep both paths unchanged to estimate variation | Default |
+| `draw` | Reuse unchanged draw state | Default |
+| `images` | Preserve unchanged descriptors across image updates | Default |
+| `constants` | Use root CBVs for eligible single-buffer graphics stages | `RAYLINK_DX12_DIRECT_CBV=1` |
+| `trees` | Group adjacent static trees in the colour pass | `RAYLINK_DX12_CANOPY=1` and matching shader rules |
+| `queue` | Sort a sealed dynamic pass during static draws | `RAYLINK_DX12_QUEUE_SORT=1` |
+
+Both tree windows use the adapted vertex program. Compare against a separate
+default run to include the shader cost. The direct constant path keeps a table
+layout for short or missing buffers. Queue overlap uses the same sequential
+sort for eligible passes and joins before consuming any dynamic packet.
+
+### Additional experiments
+
+`RAYLINK_DX12_STATIC_WORKERS` and `RAYLINK_DX12_SUN_WORKERS` accept one to
+three extra workers for large visibility lists. Set `RAYLINK_DX12_STATIC_VERIFY=1`
+to compare visits while consuming the serial result. Check total process CPU
+and background responsiveness along with frame time.
+
+`RAYLINK_DX12_EARLY_BUMP=1` allows reading preloaded material names while image
+work continues. With `RAYLINK_DX12_SHADER_TIMINGS=1`, compare the complete
+load and first playable frames. Nested stage times overlap. For file indexing,
+`RAYLINK_FS_REUSE_PARENTS=1` reuses verified directory chains during startup.
+`RAYLINK_FS_INDEX_STATS=1` reports index metadata including the game subset.
+A metadata checksum alone cannot verify the contents of loose files.
+
+### Timing reports
 
 `r4_frame_times` prints the most recent CPU waits, submit and Present times,
 and completed GPU samples. Console and network callers read the same snapshot

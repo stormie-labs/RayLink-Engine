@@ -1,4 +1,7 @@
 #include "Pipelines.h"
+#include "../PipelineTimings.h"
+#include "../OpaqueWork.h"
+#include <unordered_set>
 
 #include <wrl/client.h>
 #include <cstring>
@@ -171,11 +174,20 @@ namespace dx12::native
         using Table = std::unordered_multimap<size_t, Entry>;
 
         template<class Desc, class Create>
-        HRESULT Lookup(Table& table, const Desc& desc, ID3D12PipelineState** out, Create create)
+        HRESULT Lookup(Table& table, const Desc& desc, ID3D12PipelineState** out, bool compute, Create create)
         {
             Hash hash;
+            auto& timing = pipeline_time::stats;
+            pipeline_time::Timer lookup{timing.lookup};
             if (!Key(hash, desc))
+            {
+                if (pipeline_time::enabled)
+                {
+                    ++timing.invalid;
+                    pipeline_time::ReportFailure(compute, "key", E_INVALIDARG);
+                }
                 return E_INVALIDARG;
+            }
             const auto range = table.equal_range(hash.value);
             for (auto it = range.first; it != range.second; ++it)
             {
@@ -184,11 +196,25 @@ namespace dx12::native
                     continue;
                 Match match{ entry.key.data(), entry.key.size() };
                 if (Key(match, desc) && match.equal && !match.remaining)
+                {
+                    if (pipeline_time::enabled) ++(compute ? timing.computeHits : timing.graphicsHits);
                     return entry.state.CopyTo(out);
+                }
             }
 
             ComPtr<ID3D12PipelineState> state;
-            const HRESULT hr = create(&state);
+            const auto start = pipeline_time::Start();
+            const HRESULT hr = compute ? create(&state) : opaque::Graphics([&] { return create(&state); });
+            if (pipeline_time::enabled)
+            {
+                (compute ? timing.compute : timing.graphics).Add(start);
+                if (FAILED(hr))
+                {
+                    ++timing.driverFailures;
+                    timing.lastFailure = hr;
+                    pipeline_time::ReportFailure(compute, "driver", hr);
+                }
+            }
             if (FAILED(hr))
                 return hr;
             try
@@ -210,7 +236,23 @@ namespace dx12::native
         ComPtr<ID3D12Device> device;
         Table graphics;
         Table compute;
+        // The tables retain all identities until Initialize replaces this cache.
+        using Drawn = std::unordered_set<ID3D12PipelineState*>;
+        std::unique_ptr<Drawn> drawn;
     };
+
+    void Pipelines::RecordDraw(ID3D12PipelineState* state, pipeline_time::Clock::time_point start)
+    try
+    {
+        const auto end = pipeline_time::Clock::now();
+        ++pipeline_time::stats.draws;
+        if (!cache->drawn) cache->drawn = std::make_unique<Cache::Drawn>();
+        if (cache->drawn->insert(state).second) pipeline_time::stats.firstDraw.Add(start, end);
+    }
+    catch (const std::bad_alloc&)
+    {
+        ++pipeline_time::stats.dropped;
+    }
 
     Pipelines::Pipelines() = default;
     Pipelines::~Pipelines() = default;
@@ -239,7 +281,7 @@ namespace dx12::native
         *out = nullptr;
         if (!cache)
             return E_UNEXPECTED;
-        return Lookup(cache->graphics, desc, out, [&](ID3D12PipelineState** state)
+        return Lookup(cache->graphics, desc, out, false, [&](ID3D12PipelineState** state)
         {
             return cache->device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(state));
         });
@@ -252,7 +294,7 @@ namespace dx12::native
         *out = nullptr;
         if (!cache)
             return E_UNEXPECTED;
-        return Lookup(cache->compute, desc, out, [&](ID3D12PipelineState** state)
+        return Lookup(cache->compute, desc, out, true, [&](ID3D12PipelineState** state)
         {
             return cache->device->CreateComputePipelineState(&desc, IID_PPV_ARGS(state));
         });

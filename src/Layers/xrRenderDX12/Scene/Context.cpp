@@ -1,11 +1,33 @@
 #include "ContextState.h"
+#include "../PipelineTimings.h"
+#include "../OpaqueWork.h"
 #include <algorithm>
+#include <cstring>
 #include <new>
 
 namespace dx12::scene
 {
 namespace
 {
+D3D12_PRIMITIVE_TOPOLOGY_TYPE topologyType(D3D_PRIMITIVE_TOPOLOGY topology)
+{
+    if (topology >= D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST &&
+        topology <= D3D_PRIMITIVE_TOPOLOGY_32_CONTROL_POINT_PATCHLIST)
+        return D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH;
+    switch (topology)
+    {
+    case D3D_PRIMITIVE_TOPOLOGY_POINTLIST: return D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT;
+    case D3D_PRIMITIVE_TOPOLOGY_LINELIST:
+    case D3D_PRIMITIVE_TOPOLOGY_LINESTRIP:
+    case D3D_PRIMITIVE_TOPOLOGY_LINELIST_ADJ:
+    case D3D_PRIMITIVE_TOPOLOGY_LINESTRIP_ADJ: return D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE;
+    case D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST:
+    case D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP:
+    case D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST_ADJ:
+    case D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ: return D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    default: return D3D12_PRIMITIVE_TOPOLOGY_TYPE_UNDEFINED;
+    }
+}
 template<class T, size_t N>
 HRESULT set(std::array<ComPtr<T>, N>& slots, UINT first, UINT count, T* const* values)
 {
@@ -26,12 +48,20 @@ HRESULT Context::Initialize()
     auto* device = s.rec.Device();
     if (!device) return E_UNEXPECTED;
     char flag[2]{};
+    s.shareTables = GetEnvironmentVariableA("RAYLINK_DX12_SHARED_TABLES", flag, 2) == 1 && flag[0] == '1';
+    s.directConstants = GetEnvironmentVariableA("RAYLINK_DX12_DIRECT_CBV", flag, 2) == 1 && flag[0] == '1';
     s.reuseDrawState = !(GetEnvironmentVariableA("RAYLINK_DX12_NO_DRAW_REUSE", flag, 2) == 1 && flag[0] == '1');
     s.reuseImageDescriptors = !(GetEnvironmentVariableA("RAYLINK_DX12_NO_SRV_PATCH", flag, 2) == 1 && flag[0] == '1');
-    D3D12_DESCRIPTOR_HEAP_DESC heap{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 256,
+    D3D12_DESCRIPTOR_HEAP_DESC heap{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, UINT(s.nullImages.size()),
         D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
     HRESULT hr = device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(s.scratch.ReleaseAndGetAddressOf()));
     if (FAILED(hr)) return hr;
+    // A repeated initialization replaces heaps and can change table sharing.
+    // Rebuild desired targets and invalidate all stage handles on the next bind.
+    s.current.prepared = {};
+    s.generation = 0;
+    s.scratchStart = s.scratch->GetCPUDescriptorHandleForHeapStart();
+    s.nullImages.fill({});
     s.stride = device->GetDescriptorHandleIncrementSize(heap.Type);
     // A missing MRT slot still occupies its shader output index. A typed
     // null RTV discards writes without allocating a full-size scratch image.
@@ -87,13 +117,18 @@ void Context::Flush() { state->Fail(state->rec.Submit(false)); }
 void Context::IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY topology)
 {
     auto& c = state->current;
-    if (c.topology != topology) c.prepared.generation = 0;
+    if (c.topology == topology) return;
+    // The command list needs the exact topology. A PSO only selects its class.
+    const auto type = topologyType(topology);
+    if (c.topologyClass != type) c.prepared.pipeline = nullptr;
+    c.topologyClass = type;
     c.topology = topology;
+    c.prepared.fixedState = 0;
 }
 void Context::IASetInputLayout(InputLayout* value)
 {
     auto& c = state->current;
-    if (c.layout.Get() != value) c.prepared.generation = 0;
+    if (c.layout.Get() != value) c.prepared.pipeline = nullptr;
     c.layout = value;
 }
 void Context::IASetIndexBuffer(Buffer* value, DXGI_FORMAT format, UINT offset)
@@ -117,7 +152,11 @@ void Context::IASetVertexBuffers(UINT first, UINT count, Buffer* const* values, 
 void Context::RSSetState(RasterizerState* value)
 {
     auto& c = state->current;
-    if (c.raster.Get() != value) c.prepared.generation = 0;
+    if (c.raster.Get() != value)
+    {
+        c.prepared.pipeline = nullptr;
+        c.prepared.fixedState = 0;
+    }
     c.raster = value;
 }
 void Context::RSSetViewports(UINT count, const D3D11_VIEWPORT* views)
@@ -144,15 +183,20 @@ void Context::RSSetScissorRects(UINT count, const RECT* rects)
 void Context::OMSetBlendState(BlendState* value, const float* factor, UINT mask)
 {
     auto& c = state->current;
-    if (c.blend.Get() != value || c.mask != mask) c.prepared.generation = 0;
+    if (c.blend.Get() != value || c.mask != mask) c.prepared.pipeline = nullptr;
     c.blend = value;
-    c.prepared.fixedState = 0;
     c.mask = mask;
-    for (UINT i = 0; i < 4; ++i) c.factor[i] = factor ? factor[i] : 1.f;
+    static constexpr float white[4] = {1,1,1,1};
+    if (!factor) factor = white;
+    if (std::memcmp(c.factor, factor, sizeof(c.factor)))
+    {
+        std::memcpy(c.factor, factor, sizeof(c.factor));
+        c.prepared.fixedState = 0;
+    }
 }
 void Context::OMSetDepthStencilState(DepthStencilState* value, UINT ref)
 {
-    if (state->current.depthState.Get() != value) state->current.prepared.generation = 0;
+    if (state->current.depthState.Get() != value) state->current.prepared.pipeline = nullptr;
     state->current.depthState = value;
     if (state->current.stencil != ref) state->current.prepared.fixedState = 0;
     state->current.stencil = ref;
@@ -169,7 +213,7 @@ void Context::State::Unbind(View* output)
             if (image && output->ConflictsWithRead(*image.Get()))
             {
                 image.Reset();
-                if (!reuseImageDescriptors) stage.resourceLayout = nullptr;
+                stage.ImagesChanged(PatchImages());
             }
         }
         while (stage.imageCount && !stage.images[stage.imageCount-1]) --stage.imageCount;
@@ -194,7 +238,7 @@ void Context::State::SetImages(Stage& stage, UINT first, UINT count, ShaderResou
         auto& slot = stage.images[first+i];
         auto* image = values[i];
         if (slot.Get() == image) continue;
-        if (!reuseImageDescriptors) stage.resourceLayout = nullptr;
+        stage.ImagesChanged(PatchImages());
         slot = image && conflicts(*image) ? nullptr : image;
         if (slot && first+i >= stage.imageCount) stage.imageCount = first+i+1;
     }
@@ -210,13 +254,13 @@ void Context::OMSetRenderTargets(UINT count, RenderTargetView* const* targets, D
         auto* next = i < count ? targets[i] : nullptr;
         if (next) c.targetCount = i + 1;
         if (c.targets[i].Get() == next) continue;
-        c.prepared.generation = 0;
+        c.prepared.targetGeneration = 0;
         state->Unbind(next);
         c.targets[i] = next;
     }
     if (c.depth.Get() != depth)
     {
-        c.prepared.generation = 0;
+        c.prepared.targetGeneration = 0;
         state->Unbind(depth);
     }
     c.depth = depth;
@@ -306,13 +350,23 @@ STAGE(CS, Compute, D3D12_SHADER_VISIBILITY_ALL)
 
 void Context::Draw(UINT count, UINT first)
 {
+    const auto start = pipeline_time::Start();
     state->Fail(state->Prepare(false, false));
-    if (SUCCEEDED(Status())) state->rec.List()->DrawInstanced(count, 1, first, 0);
+    if (FAILED(Status())) return;
+    state->rec.List()->DrawInstanced(count, 1, first, 0);
+    if (opaque::active) ++opaque::current.drawCommands;
+    if (pipeline_time::enabled && count)
+        state->rec.Pipelines().RecordDraw(state->current.prepared.pipeline, start);
 }
 void Context::DrawIndexed(UINT count, UINT first, INT base, UINT instances)
 {
+    const auto start = pipeline_time::Start();
     state->Fail(state->Prepare(false, true));
-    if (SUCCEEDED(Status())) state->rec.List()->DrawIndexedInstanced(count, instances, first, base, 0);
+    if (FAILED(Status())) return;
+    state->rec.List()->DrawIndexedInstanced(count, instances, first, base, 0);
+    if (opaque::active) ++opaque::current.drawCommands;
+    if (pipeline_time::enabled && count && instances)
+        state->rec.Pipelines().RecordDraw(state->current.prepared.pipeline, start);
 }
 void Context::Dispatch(UINT x, UINT y, UINT z)
 {

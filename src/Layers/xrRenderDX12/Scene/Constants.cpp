@@ -35,10 +35,10 @@ HRESULT Buffer::ConstantView(Recorder& rec, D3D12_CONSTANT_BUFFER_VIEW_DESC& vie
     const UINT size = (desc.ByteWidth + alignment - 1) & ~(alignment - 1);
     if (!constants)
     {
-        if (!Native() || size > Native()->GetDesc().Width) return E_INVALIDARG;
-        const HRESULT hr = Transition(rec, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+        if (!Native() || size > AllocationSize()) return E_INVALIDARG;
+        const HRESULT hr = BindStreamOnList(rec, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
         if (FAILED(hr)) return hr;
-        view = {Native()->GetGPUVirtualAddress(), size};
+        view = {Address(), size};
         return S_OK;
     }
 

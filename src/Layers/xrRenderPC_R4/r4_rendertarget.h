@@ -3,8 +3,7 @@
 #include "../xrRender/ColorMapManager.h"
 #include "../xrRender/light_db.h"
 #ifdef RAYLINK_DX12
-#include "../xrRender/FarSun.h"
-#include <atomic>
+#include "../xrRenderDX12/LightingState.h"
 #endif
 class light;
 
@@ -173,8 +172,7 @@ public:
 	ref_rt rt_smap_depth; // 24(32) bit,	depth
 	ref_rt rt_smap_depth_minmax; //	is used for min/max sm
 #ifdef RAYLINK_DX12
-	sun::FarSun farSun;
-	std::atomic<bool> resetFarSun{false};
+	dx12::LightingState lighting;
 #endif
 	//	TODO: DX10: CHeck if we need old-style SMAP
 	//	IDirect3DSurface9*			rt_smap_ZB;		//

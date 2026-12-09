@@ -1,6 +1,15 @@
 // Included from FTreeVisual.cpp after the engine tree setup definitions.
 #include "CanopyBatch.h"
 
+// Instance zero keeps the ordinary transform and all shared wind inputs.
+static void drawTreeInstances(FTreeVisual_ST* first, unsigned count)
+{
+    first->FTreeVisual::Render(0.f);
+    RCache.set_Geometry(first->rm_geom);
+    RCache.Render(D3DPT_TRIANGLELIST, first->vBase, 0, first->vCount, first->iBase, first->dwPrimitives, count);
+    RCache.stat.r.s_flora.add(first->vCount * count);
+}
+
 bool FTreeVisual_ST::RenderCanopy(FTreeVisual_ST* const* trees, unsigned count)
 {
     const auto vertexOnly = [](const R_constant* c) {
@@ -12,9 +21,13 @@ bool FTreeVisual_ST::RenderCanopy(FTreeVisual_ST* const* trees, unsigned count)
         !vertexOnly(tree.c_m_xform) || tree.c_m_xform->vs.cls != RC_3x4 ||
         !vertexOnly(tree.c_m_xform_v) || tree.c_m_xform_v->vs.cls != RC_3x4)
         return false;
-    for (auto* c : {tree.c_c_scale, tree.c_c_bias, tree.c_c_sun})
+    for (auto* c : {tree.c_c_scale, tree.c_c_bias})
         if (c && (!vertexOnly(c) || c->vs.cls != RC_1x4))
             return false;
+
+    const auto* sunSlot = tree.c_c_sun;
+    if (sunSlot && (!vertexOnly(sunSlot) || (sunSlot->vs.cls != RC_1x2 && sunSlot->vs.cls != RC_1x4)))
+        return false;
 
     static shared_str name("rl_canopy_rows");
     auto* constant = RCache.get_c(name);
@@ -41,11 +54,7 @@ bool FTreeVisual_ST::RenderCanopy(FTreeVisual_ST* const* trees, unsigned count)
         dst[7].set(s * b.rgb.x, s * b.rgb.y, s * b.rgb.z, s * b.hemi);
         dst[8].set(s * a.sun, s * b.sun, 0, 0);
     }
-    auto* first = trees[0];
-    first->FTreeVisual::Render(0.f);
-    RCache.set_Geometry(first->rm_geom);
-    RCache.Render(D3DPT_TRIANGLELIST, first->vBase, 0, first->vCount, first->iBase, first->dwPrimitives, count);
-    RCache.stat.r.s_flora.add(first->vCount * count);
+    drawTreeInstances(trees[0], count);
     dx12::RecordCanopyDraw(count);
     return true;
 }

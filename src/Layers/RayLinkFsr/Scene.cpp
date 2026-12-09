@@ -44,6 +44,17 @@ unsigned SceneWidth() { return scene ? targets.width : Device.dwWidth; }
 unsigned SceneHeight() { return scene ? targets.height : Device.dwHeight; }
 bool Temporal() { return temporalScene && upscaleActive; }
 
+void BindContactHistory(dx12::ContactHistory& history, unsigned group)
+{
+    if (!dx12::ContactEnabled()) return;
+    auto* constant = RCache.get_c("rl_contact_history");
+    if (!constant) return;
+    const bool active = Temporal() && upscaleActive == Fsr;
+    const auto offset = history.Advance(group, Device.dwFrame, active, HistoryReset(),
+        jitterX / float(SceneWidth()), jitterY / float(SceneHeight()));
+    RCache.set_c(constant, offset.u, offset.v, offset.reset ? 1.f : 0.f, 0.f);
+}
+
 float GeometryMipBias()
 {
     if (!sceneBias || !Temporal() || upscaleActive != Fsr ||

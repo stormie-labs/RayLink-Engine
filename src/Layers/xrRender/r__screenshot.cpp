@@ -5,9 +5,7 @@
 #include "../xrRender/tga.h"
 #include "../../xrEngine/xrImage_Resampler.h"
 
-#ifdef RAYLINK_DX12
-#include "../xrRenderDX12/Scene/Encode.h"
-#elif defined(USE_DX10) || defined(USE_DX11)
+#if !defined(RAYLINK_DX12) && (defined(USE_DX10) || defined(USE_DX11))
 #include "d3dx10tex.h"
 #endif	//	USE_DX10
 
@@ -48,53 +46,7 @@ IC void MouseRayFromPoint(Fvector& direction, int x, int y, Fmatrix& m_CamMat)
 extern int ps_r4_hdr10_on;
 
 #ifdef RAYLINK_DX12
-#include "../xrRenderDX12/Readback.h"
-namespace
-{
-bool CaptureColor(dx12::scene::Resource* source, std::vector<unsigned>& pixels, UINT width = 0, UINT height = 0)
-{
-    auto* image = static_cast<dx12::scene::Image*>(source);
-    const auto d = image->Native()->GetDesc();
-    const HRESULT hr = dx12::scene::ReadColor(HW.pContext->Recording(), *image, true,
-        ps_r4_hdr10_whitepoint_nits, pixels);
-    if (FAILED(hr))
-    {
-        Msg("! Cannot read screenshot (0x%08X)", unsigned(hr));
-        return false;
-    }
-    if (width && height && (width != d.Width || height != d.Height))
-    {
-        std::vector<unsigned> resized(size_t(width) * height);
-        imf_Process(resized.data(), width, height, pixels.data(), UINT(d.Width), d.Height, imf_lanczos3);
-        pixels.swap(resized);
-    }
-    return true;
-}
-
-void WriteCapture(LPCSTR path, CMemoryWriter* memory, const std::vector<unsigned char>& bytes, bool screenshot = false)
-{
-    if (memory)
-    {
-        memory->w(bytes.data(), u32(bytes.size()));
-        return;
-    }
-    IWriter* file = screenshot ? FS.w_open("$screenshots$", path) : FS.w_open(path);
-    if (!file) { Msg("! Cannot write screenshot %s", path); return; }
-    file->w(bytes.data(), u32(bytes.size()));
-    FS.w_close(file);
-}
-
-void CaptureDds(dx12::scene::Resource* source, UINT width, UINT height, DXGI_FORMAT format, LPCSTR path,
-    CMemoryWriter* memory)
-{
-    std::vector<unsigned> pixels;
-    if (!width || !height || !CaptureColor(source, pixels, width, height)) return;
-    std::vector<unsigned char> bytes;
-    const HRESULT hr = dx12::scene::EncodeDds(pixels.data(), width, height, format, bytes);
-    if (FAILED(hr)) { Msg("! Cannot encode DDS screenshot (0x%08X)", unsigned(hr)); return; }
-    WriteCapture(path, memory, bytes);
-}
-}
+#include "../xrRenderDX12/Screenshot.h"
 #endif
 
 #if defined(USE_DX10) || defined(USE_DX11)
@@ -110,36 +62,12 @@ void CRender::ScreenshotImpl(ScreenshotMode mode, LPCSTR name, CMemoryWriter* me
 
 	VERIFY(pSrcTexture);
 
+#ifdef RAYLINK_DX12
+	dx12::screenshot::Save(pSrcTexture, Target, mode, name, memory_writer);
+#else
 	// Save
 	switch (mode)
 	{
-#ifdef RAYLINK_DX12
-    case IRender_interface::SM_FOR_GAMESAVE:
-        CaptureDds(pSrcTexture, GAMESAVE_SIZE, GAMESAVE_SIZE, DXGI_FORMAT_BC1_UNORM, name, nullptr);
-        break;
-    case IRender_interface::SM_FOR_MPSENDING:
-        CaptureDds(pSrcTexture, SM_FOR_SEND_WIDTH, SM_FOR_SEND_HEIGHT, DXGI_FORMAT_BC1_UNORM, name, memory_writer);
-        break;
-    case IRender_interface::SM_NORMAL:
-        {
-            std::vector<unsigned> pixels;
-            if (!CaptureColor(pSrcTexture, pixels)) break;
-            const auto d = pSrcTexture->Native()->GetDesc();
-            using dx12::scene::Bitmap;
-            const auto format = ps_r_screenshot_token == 0 ? Bitmap::Jpeg :
-                (ps_r_screenshot_token == 1 ? Bitmap::Png : Bitmap::Tga);
-            std::vector<unsigned char> bytes;
-            const HRESULT hr = dx12::scene::EncodeBitmap(pixels.data(), UINT(d.Width), d.Height, format, bytes);
-            if (FAILED(hr)) { Msg("! Cannot encode screenshot (0x%08X)", unsigned(hr)); break; }
-            string64 stamp;
-            string_path path;
-            xr_sprintf(path, sizeof(path), "ss_%s_%s_(%s).%s", Core.UserName, timestamp(stamp),
-                g_pGameLevel ? g_pGameLevel->name().c_str() : "mainmenu",
-                format == Bitmap::Jpeg ? "jpg" : (format == Bitmap::Png ? "png" : "tga"));
-            WriteCapture(path, nullptr, bytes, true);
-        }
-        break;
-#else
 	case IRender_interface::SM_FOR_GAMESAVE:
 		{
 			ID3DTexture2D* pSrcSmallTexture;
@@ -263,7 +191,6 @@ void CRender::ScreenshotImpl(ScreenshotMode mode, LPCSTR name, CMemoryWriter* me
 			_RELEASE(saved);
 		}
 		break;
-#endif
 	case IRender_interface::SM_FOR_LEVELMAP:
 	case IRender_interface::SM_FOR_CUBEMAP:
 		{
@@ -274,13 +201,6 @@ void CRender::ScreenshotImpl(ScreenshotMode mode, LPCSTR name, CMemoryWriter* me
 		ID3DTexture2D* pTex = Target->t_ss_async;
 		HW.pContext->CopyResource(pTex, pSrcTexture);
 
-#ifdef RAYLINK_DX12
-		D3D11_TEXTURE2D_DESC capture{};
-		xr_vector<unsigned> pixels;
-		if (!ReadCapture(pTex, true, capture, pixels)) break;
-		u32* data = (u32*)xr_malloc(size_t(capture.Height) * capture.Height * 4);
-		imf_Process(data, capture.Height, capture.Height, pixels.data(), capture.Width, capture.Height, imf_lanczos3);
-#else
 		D3D_MAPPED_TEXTURE2D MappedData;
 #ifdef USE_DX11
 		HW.pContext->Map(pTex, 0, D3D_MAP_READ, 0, &MappedData);
@@ -306,17 +226,12 @@ void CRender::ScreenshotImpl(ScreenshotMode mode, LPCSTR name, CMemoryWriter* me
 #else
 		pTex->Unmap(0);
 #endif
-#endif
 		IWriter* fs = FS.w_open("$screenshots$", buf);
 		R_ASSERT(fs);
 
 		TGAdesc p;
 		p.format = IMG_24B;
-#ifdef RAYLINK_DX12
-		const u32 side = capture.Height;
-#else
 		const u32 side = Device.dwHeight;
-#endif
 		p.scanlenght = side * 4;
 		p.width = side;
 		p.height = side;
@@ -327,6 +242,7 @@ void CRender::ScreenshotImpl(ScreenshotMode mode, LPCSTR name, CMemoryWriter* me
 		}
 		break;
 	}
+#endif
 
 	_RELEASE(pSrcTexture);
 }
@@ -534,12 +450,7 @@ void CRender::ScreenshotAsyncEnd(CMemoryWriter& memory_writer)
 	ID3DTexture2D* pTex = Target->t_ss_async;
 
 #ifdef RAYLINK_DX12
-	D3D11_TEXTURE2D_DESC capture{};
-	xr_vector<unsigned> pixels;
-	if (!ReadCapture(pTex, false, capture, pixels)) return;
-	memory_writer.w(&capture.Width, sizeof(capture.Width));
-	memory_writer.w(&capture.Height, sizeof(capture.Height));
-	memory_writer.w(pixels.data(), u32(pixels.size() * sizeof(unsigned)));
+	dx12::screenshot::WriteAsync(pTex, memory_writer);
 #else
 	D3D_MAPPED_TEXTURE2D MappedData;
 
@@ -696,13 +607,9 @@ void CRender::TakeScreenshot(LPCSTR path, Fvector2 dimensions, DxEncoding encodi
 
 
 #ifdef RAYLINK_DX12
-    DXGI_FORMAT format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    if (encoding == eDXE_DXT1) format = DXGI_FORMAT_BC1_UNORM;
-    if (encoding == eDXE_DXT5) format = DXGI_FORMAT_BC3_UNORM;
-    if (encoding == eDXE_BC7) format = DXGI_FORMAT_BC7_UNORM;
-    CaptureDds(pSrcTexture, width ? UINT(width) : Device.dwWidth, height ? UINT(height) : Device.dwHeight,
-        format, fname, nullptr);
-    _RELEASE(pSrcTexture);
+	dx12::screenshot::SaveDds(pSrcTexture, width ? UINT(width) : Device.dwWidth, height ? UINT(height) : Device.dwHeight,
+		dx12::screenshot::DdsFormat(encoding), fname, nullptr);
+	_RELEASE(pSrcTexture);
 #else
 	DXGI_FORMAT dx_encoding;
 	clamp(encoding, eDXE_A8R8G8B8, eDXE_DXT5);

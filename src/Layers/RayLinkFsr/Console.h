@@ -23,6 +23,7 @@ public:
 #ifdef RAYLINK_DX12
 #include "../xrRenderDX12/Device.h"
 #include "../xrRenderDX12/FrameTrace.h"
+#include "../xrRenderDX12/ComparisonCommands.h"
 class CCC_FrameProbe final : public IConsole_Command
 {
 public:
@@ -31,7 +32,8 @@ public:
     void Execute(LPCSTR) override
     {
         if (g_dedicated_server) { Msg("* [frame-probe] unavailable on server"); return; }
-        if (!dx12::trace::capture.Request()) { Msg("* [frame-probe] already running"); return; }
+        std::lock_guard<std::mutex> lock(dx12::compare::commands);
+        if (dx12::compare::Busy() || !dx12::trace::capture.Request()) { Msg("* [frame-probe] already running"); return; }
         Msg("* [frame-probe] requested %u frames", dx12::trace::capacity);
     }
 };
@@ -100,6 +102,7 @@ static void RegisterTemporalCommands()
 #ifdef RAYLINK_DX12
     CMD1(CCC_FrameTimes, "r4_frame_times");
     CMD1(CCC_FrameProbe, "r4_frame_probe");
+    CMD1(CCC_FrameCompare, "r4_frame_compare");
     CMD4(CCC_EffectCapability, "r4_fg_wait_us", &RayLinkFsr::proxyWaitUs, 0, INT_MAX);
     CMD4(CCC_EffectCapability, "r4_temporal_gpu_us", &RayLinkFsr::temporalGpuUs, 0, INT_MAX);
     CMD4(CCC_EffectCapability, "r4_temporal_wait_us", &RayLinkFsr::temporalWaitUs, 0, INT_MAX);

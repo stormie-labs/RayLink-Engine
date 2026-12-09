@@ -40,11 +40,6 @@ public:
 
 	void Preload();
 	void Load();
-#ifdef RAYLINK_DX12
-private:
-    void LoadBody();
-public:
-#endif
 #if defined(USE_DX10) || defined(USE_DX11)
 	void LoadTask(); // Load() for a task group nobody waits on: a failure ends here, not in the group
 #endif	//	USE_DX10
@@ -98,6 +93,7 @@ private:
 	IC void desc_enshure() { wait_for_loading(); if (!desc_valid()) desc_update(); }
 	void desc_update();
 #if defined(USE_DX10) || defined(USE_DX11)
+	bool LoadBody();
 	void								Apply			(u32 dwStage);
 	void								ProcessStaging();
 	D3D_USAGE							GetUsage();
@@ -140,6 +136,7 @@ public: //	Public class members (must be encapsulated furthur)
 
 private:
 #ifdef RAYLINK_DX12
+    bool LoadMaterial();
 	std::unique_ptr<dx12::scene::StagedImage> staged;
 #endif
 	ID3DBaseTexture* pSurface;

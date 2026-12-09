@@ -18,6 +18,7 @@
 #include "xrCoop/coop_save_policy.h"
 #include "xrCoop/coop_death_rules.h"
 #include "xrCoop/coop_mode.h"
+#include "coop_travel_timing.h"
 
 #include "../../xrEngine/XR_IOConsole.h"
 #include "ai_space.h"
@@ -558,6 +559,7 @@ void client_on_session_reset(PeerId from, Reader& r)
 		mgr().stop("bad data from the host");
 		return;
 	}
+	travel::reset_world(epoch);
 	if (!strncmp(why.c_str(), "st_", 3))
 		hud_text::say(why.c_str(), why.c_str()); // what happened to his map server
 	::Msg("[coop] host replaced the world (%s, epoch %u), rejoining", why.c_str(), epoch);
@@ -1006,6 +1008,7 @@ void on_welcome(const WelcomeMsg&)
 {
 	transition_world_replaced(); // a new session: no board of an earlier one
 	load_screen_off(); // nor a loading screen of an earlier one
+	travel::end_session();
 	g_join.my_proxy = kNoId;
 	g_join.load_issued = false;
 	g_char.char_step = CharState::CharStep::None;
@@ -1123,6 +1126,7 @@ void on_session_lost(const char*)
 		proxies.push_back(it.second.proxy);
 	load_screen_line(false); // a held loading screen's line goes with the session
 	load_screen_input(false); // and its hold of the level's input
+	travel::end_session();
 	reset_state();
 	for (u16 proxy : proxies)
 		take_offline(proxy);

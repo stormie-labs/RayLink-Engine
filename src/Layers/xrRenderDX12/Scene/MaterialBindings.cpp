@@ -1,4 +1,6 @@
 #include "ContextState.h"
+#include <algorithm>
+#include <tuple>
 
 namespace dx12::scene
 {
@@ -69,6 +71,11 @@ HRESULT nullImage(ID3D12Device* device, const native::Register& slot, D3D12_CPU_
 }
 }
 
+HRESULT Context::State::NullImage(size_t ordinal, const native::Register& slot, D3D12_CPU_DESCRIPTOR_HANDLE handle)
+{
+    return nullImages[ordinal].Ensure(slot, [&] { return nullImage(rec.Device(), slot, handle); });
+}
+
 // Only pure SRV tables reach this path. A pinned lease identifies the exact
 // view, including its device, format and range, even after the caller releases it.
 // Invalidate before changing a slot so a failed refresh cannot hit the old table.
@@ -104,7 +111,7 @@ HRESULT Context::State::RefreshResources(Stage& stage, const native::StageTable&
         if (same && surface && backing != depthBacking &&
             surface->RecordedIn(rec.Frames(), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE))
             continue;
-        if (!same && !reuseImageDescriptors) return S_FALSE;
+        if (!same && !PatchImages()) return S_FALSE;
         BIND_TRY(image->Transition(rec, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, depth));
         if (!same)
         {
@@ -114,14 +121,14 @@ HRESULT Context::State::RefreshResources(Stage& stage, const native::StageTable&
         }
     }
     if (stage.resourceLayout) return S_OK;
-    // Scratch descriptors may have been overwritten by any other table.
+    // Another table may have requested a different null view at the same ordinal.
     if (missing)
     {
-        auto temp = scratch->GetCPUDescriptorHandleForHeapStart();
+        auto temp = scratchStart;
         for (UINT i = 0; i < ordinal; ++i, temp.ptr += stride)
         {
             if (stage.resourceLeases[i]) continue;
-            BIND_TRY(nullImage(rec.Device(), table.slots[i], temp));
+            BIND_TRY(NullImage(i, table.slots[i], temp));
             stage.resourceViews[i] = temp;
         }
     }
@@ -130,8 +137,10 @@ HRESULT Context::State::RefreshResources(Stage& stage, const native::StageTable&
     return S_OK;
 }
 
-HRESULT Context::State::Bind(const native::Layout& layout)
+HRESULT Context::State::Bind(const Material& material, bool observeReuse)
 {
+    const auto& layout = material.layout;
+    bool reused = false;
     if (generation != rec.BindingGeneration())
     {
         generation = rec.BindingGeneration();
@@ -139,17 +148,18 @@ HRESULT Context::State::Bind(const native::Layout& layout)
         samplerTables.clear();
         retainedSamplers.clear();
     }
-    auto* device = rec.Device();
+
     auto* list = rec.List();
     tables.resize(layout.Tables().size());
-    const UINT capacity = tables.empty() ? 0 : scratch->GetDesc().NumDescriptors;
+    const auto* keys = shareTables && !material.keys.empty() ? material.keys.data() : nullptr;
     for (UINT i = 0; i < tables.size(); ++i)
     {
-        const auto& table = layout.Tables()[i];
-        if (table.slots.empty() || table.slots.size() > capacity) return E_INVALIDARG;
+        const auto& table = keys ? *keys[i] : layout.Tables()[i];
+        if (table.slots.empty() || table.slots.size() > nullImages.size()) return E_INVALIDARG;
         auto& stage = current.stages[table.stage];
         if (stage.samplerLayout == &table)
         {
+            reused = true;
             tables[i] = stage.samplerTable;
             continue;
         }
@@ -157,6 +167,15 @@ HRESULT Context::State::Bind(const native::Layout& layout)
         if (constants)
         {
             BIND_TRY(prepareConstants(rec, stage, table));
+            if (table.directBytes)
+            {
+                // Root arguments are identified by signature and index. Keep
+                // the address in the same 64-bit change tracker as table handles.
+                const auto& view = stage.constantViews[0];
+                if (!view.BufferLocation || view.SizeInBytes < table.directBytes) return E_INVALIDARG;
+                tables[i].ptr = view.BufferLocation;
+                continue;
+            }
             if (stage.constantLayout != &table)
             {
                 const UINT count = static_cast<UINT>(table.slots.size());
@@ -164,23 +183,35 @@ HRESULT Context::State::Bind(const native::Layout& layout)
                 stage.constantLayout = &table;
                 stage.constantTable = tables[i];
             }
-            else tables[i] = stage.constantTable;
+            else
+            {
+                reused = true;
+                tables[i] = stage.constantTable;
+            }
             continue;
         }
         if (stage.resourceLayout == &table)
         {
+            const auto previous = stage.resourceTable.ptr;
             const HRESULT reuse = RefreshResources(stage, table, layout.IsCompute() ? nullptr : current.depth.Get());
             BIND_TRY(reuse);
             if (reuse == S_OK)
             {
+                if (previous == stage.resourceTable.ptr) reused = true;
+                if (stage.changedImages) compare::Observe(compare::Images);
+                stage.changedImages = false;
                 tables[i] = stage.resourceTable;
                 continue;
             }
         }
         bool reusable = table.heap == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
             table.slots.size() <= ARRAYSIZE(stage.resourceViews);
-        if (reusable) stage.resourceLayout = nullptr;
-        auto temp = scratch->GetCPUDescriptorHandleForHeapStart();
+        if (reusable)
+        {
+            stage.resourceLayout = nullptr;
+            stage.changedImages = false;
+        }
+        auto temp = scratchStart;
         handles.clear();
         samplerKey.clear();
         for (const auto& slot : table.slots)
@@ -198,7 +229,7 @@ HRESULT Context::State::Bind(const native::Layout& layout)
                 if (!image)
                 {
                     if (reusable) stage.resourceLeases[handles.size()] = nullptr;
-                    BIND_TRY(nullImage(device, slot, handle));
+                    BIND_TRY(NullImage(handles.size(), slot, handle));
                     break;
                 }
                 BIND_TRY(image->Transition(rec, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
@@ -269,9 +300,52 @@ HRESULT Context::State::Bind(const native::Layout& layout)
     {
         if (layout.IsCompute()) list->SetComputeRootDescriptorTable(i, tables[i]);
         else if (bound.TableChanged(i, tables[i]))
-            list->SetGraphicsRootDescriptorTable(i, tables[i]);
+        {
+            if (layout.Tables()[i].directBytes)
+                list->SetGraphicsRootConstantBufferView(i, tables[i].ptr);
+            else
+                list->SetGraphicsRootDescriptorTable(i, tables[i]);
+        }
     }
+    if (observeReuse && reused) compare::Observe(compare::Draw);
     return S_OK;
+}
+
+// A root index belongs to the signature. Descriptor storage depends on the
+// ordered registers, including the metadata used to create typed nulls.
+bool Context::State::TableLess::operator()(const native::StageTable* a, const native::StageTable* b) const
+{
+    const auto header = [](const native::StageTable& t) { return std::tie(t.stage, t.heap, t.directBytes); };
+    if (header(*a) != header(*b)) return header(*a) < header(*b);
+    const auto fields = [](const native::Register& r) {
+        return std::tie(r.type, r.index, r.space, r.dimension, r.input, r.returnType, r.structureStride);
+    };
+    return std::lexicographical_compare(a->slots.begin(), a->slots.end(), b->slots.begin(), b->slots.end(),
+        [&](const auto& x, const auto& y) { return fields(x) < fields(y); });
+}
+
+// Use one stable description per distinct register sequence. Its address
+// identifies compatible tables directly in Bind, independent of root index.
+// Keep checking addresses, leases, transitions and heap generation there.
+bool Context::State::ShareTablesFor(Material& material)
+{
+    const auto& descriptions = material.layout.Tables();
+    auto& keys = material.keys;
+    if (keys.size() != descriptions.size())
+    {
+        keys.reserve(descriptions.size());
+        while (keys.size() < descriptions.size())
+            keys.push_back(*tableKeys.insert(&descriptions[keys.size()]).first);
+    }
+    if (ReuseDraw()) return true;
+    // The comparison can switch modes between draws on the same list. Drop
+    // graphics hits on each material change while sharing is disabled.
+    for (UINT i = 1; i < ARRAYSIZE(current.stages); ++i)
+    {
+        auto& stage = current.stages[i];
+        stage.constantLayout = stage.resourceLayout = stage.samplerLayout = nullptr;
+    }
+    return false;
 }
 #undef BIND_TRY
 }

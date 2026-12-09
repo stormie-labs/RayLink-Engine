@@ -7,19 +7,17 @@
 #include "../../xrEngine/CustomHUD.h"
 
 #include "FBasicVisual.h"
-#ifdef RAYLINK_DX12
-#include "FTreeVisual.h"
-#include "../xrRenderDX12/TreeShadowBatch.h"
-#include <tuple>
-#endif
 #include "CHudInitializer.h"
 
 #include "fhierrarhyvisual.h"
 #include "SkeletonCustom.h"
 #include "../../xrEngine/fmesh.h"
 #include "flod.h"
+#include "PortalVisibility.h"
 
 #include "../../xrEngine/xr_object.h"
+
+#include "QueuePass.h"
 
 using namespace R_dsgraph;
 
@@ -62,27 +60,13 @@ void CDSGraphManager::r_dsgraph_render_graph_sorted(R_dsgraph::mapDSGraphItems<T
 	RCache.set_xform_world(Fidentity);
 }
 
-#ifdef RAYLINK_DX12
-#include "../xrRenderDX12/CanopyPackets.inl"
-
-static RenderPacket* renderSunTrees(RenderPacket* first, RenderPacket* end)
+void CDSGraphManager::r_dsgraph_render_graph(RenderQueueArray& queues, u32 _priority, bool _clear, bool static_geometry)
 {
-    auto tree = [](const RenderPacket& p) { return p.item.pVisual->Type == MT_TREE_ST; };
-    if (!tree(*first) || first->pGS || first->pHS || first->pDS || !first->pState)
-        return first;
-    auto* rows = FTreeVisual_ST::ShadowRows();
-    if (!rows || !first->pState->WritesOnlyDepth())
-        return first;
-    return dx12::GroupTreeShadows(first, end, tree, treeMesh, [rows](RenderPacket* batch, unsigned count) {
-        FTreeVisual_ST* trees[dx12::TreeShadowLimit];
-        for (unsigned i = 0; i < count; ++i)
-            trees[i] = static_cast<FTreeVisual_ST*>(batch[i].item.pVisual);
-        FTreeVisual_ST::RenderSunBatch(trees, count, rows);
-    });
+	DrawQueues(queues, _priority, _clear, static_geometry);
 }
-#endif
 
-void CDSGraphManager::r_dsgraph_render_graph(RenderQueueArray& queues, u32 _priority, bool _clear, bool static_geometry, bool sunDepth)
+void R_dsgraph::DrawQueues(RenderQueueArray& queues, u32 _priority, bool _clear, bool static_geometry,
+	ShadowMode shadowMode, dx12::QueueSort* pending)
 {
 	RCache.set_xform_world(Fidentity);
 
@@ -92,127 +76,9 @@ void CDSGraphManager::r_dsgraph_render_graph(RenderQueueArray& queues, u32 _prio
 		if (queue.empty())
 			continue;
 
-		// 1. Sort by generated sort key to replicate previous fixed map behaviour
-		if (queue.size() < 4096)
-            std::sort(queue.begin(), queue.end());
-		else
-            xr_parallel_sort(queue.begin(), queue.end());
-
-		// 2. Render
-#ifdef RAYLINK_DX12
-        const bool canopy = static_geometry && _clear && !sunDepth &&
-            RImplementation.phase == CRender::PHASE_NORMAL && dx12::CanopyEnabled();
-#endif
-		vs_type pVS = nullptr;
-
-#if defined(USE_DX10) || defined(USE_DX11)
-		gs_type pGS = nullptr;
-#endif
-
-		ps_type pPS = nullptr;
-
-#ifdef USE_DX11
-		hs_type pHS = nullptr;
-		ds_type pDS = nullptr;
-#endif
-		
-		R_constant_table* pCS = nullptr;
-		ID3DState* pState = nullptr;
-		STextureList* pTextures = nullptr;
-
-#ifndef RAYLINK_DX12
-        u64 high = 0;
-#endif
-
-        for (auto* cursor = queue.data(); cursor != queue.data() + queue.size(); ++cursor)
-        {
-            auto& packet = *cursor;
-#ifdef RAYLINK_DX12
-            // Sorting truncates pointer bits. Compare actual bindings even on
-            // equal keys and clear nullable stages left by the previous pass.
-            const bool first = &packet == &queue.front();
-#else
-            constexpr bool first = false;
-            const bool changed = packet.sortKey.high != high;
-            high = packet.sortKey.high;
-            if (changed)
-#endif
-            {
-
-                if (packet.pState != pState)
-                {
-                    pState = packet.pState;
-                    RCache.set_States(pState);
-                }
-
-#if defined(USE_DX10) || defined(USE_DX11)
-                if (first || packet.pGS != pGS)
-                {
-                    pGS = packet.pGS;
-                    RCache.set_GS(pGS);
-                }
-#endif
-
-#ifdef USE_DX11
-                if (first || packet.pHS != pHS)
-                {
-                    pHS = packet.pHS;
-                    RCache.set_HS(pHS);
-                }
-                if (first || packet.pDS != pDS)
-                {
-                    pDS = packet.pDS;
-                    RCache.set_DS(pDS);
-                }
-#endif
-            }
-
-            // Compare low key stuff regardless, too high collision probability
-            if (packet.pVS != pVS)
-            {
-                pVS = packet.pVS;
-                RCache.set_VS(pVS);
-            }
-
-            if (first || packet.pPS != pPS)
-            {
-                pPS = packet.pPS;
-                RCache.set_PS(pPS);
-            }
-
-            if (first || packet.pCS != pCS)
-            {
-                pCS = packet.pCS;
-                RCache.set_Constants(pCS);
-            }
-
-            if (packet.pTextures != pTextures)
-            {
-                pTextures = packet.pTextures;
-                RCache.set_Textures(pTextures);
-                RImplementation.apply_lmaterial();
-            }
-
+		DrawPass(queue, iPass, static_geometry, _clear, shadowMode, pending, [static_geometry](RenderPacket& packet)
+		{
 			auto& item = packet.item;
-#ifdef RAYLINK_DX12
-            if (canopy)
-            {
-                if (const unsigned n = renderCanopy(cursor, queue.data() + queue.size()))
-                {
-                    cursor += n - 1;
-                    continue;
-                }
-            }
-            if (sunDepth && static_geometry && _clear)
-            {
-                auto* next = renderSunTrees(cursor, queue.data() + queue.size());
-                if (next != cursor)
-                {
-                    cursor = next - 1;
-                    continue;
-                }
-            }
-#endif
 			if (!static_geometry)
 			{
 				RCache.set_xform_world(*item.pMatrix);
@@ -225,10 +91,7 @@ void CDSGraphManager::r_dsgraph_render_graph(RenderQueueArray& queues, u32 _prio
 			RCache.LOD.set_LOD(LOD);
 #endif
 			item.pVisual->Render(LOD);
-		}
-
-		if (_clear)
-			queue.clear();
+		});
 	}
 }
 
@@ -524,11 +387,6 @@ void CDSGraphManager::r_dsgraph_capture_static()
 					continue;
 				}
 
-				xr_vector<u32> masks;
-				masks.reserve(frustums.size());
-				for (CFrustum& frustum_node : frustums)
-					masks.push_back(frustum_node.getMask());
-
 				if (dbg)
 				{
 					dbg->static_frustum_nodes += u32(frustums.size());
@@ -545,7 +403,7 @@ void CDSGraphManager::r_dsgraph_capture_static()
 					}
 				}
 
-				add_Static_MultiFrustum((IRenderVisual*)pair.key->root(), frustums, masks);
+				VisitSector(*this, (IRenderVisual*)pair.key->root(), frustums);
 			}
 		}
 	}

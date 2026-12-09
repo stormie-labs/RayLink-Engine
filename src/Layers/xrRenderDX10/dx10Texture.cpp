@@ -10,7 +10,7 @@
 #pragma warning(default:4995)
 
 #ifdef RAYLINK_DX12
-#include "dx10TextureUtils.h"
+#include "../xrRenderDX12/TextureImages.h"
 #else
 #include <D3DX10Tex.h>
 #endif
@@ -314,12 +314,7 @@ IC u32 it_height_rev_base(u32 d, u32 s)	{	return	color_rgba	(
 }
 */
 #ifdef RAYLINK_DX12
-ID3DBaseTexture* CRender::texture_load(LPCSTR name, u32& size, bool)
-{
-    return LoadMaterialImage(name, size, nullptr);
-}
-
-ID3DBaseTexture* LoadMaterialImage(LPCSTR fRName, u32& ret_msize,
+ID3DBaseTexture* dx12::LoadMaterialImage(LPCSTR fRName, u32& ret_msize,
     std::unique_ptr<dx12::scene::StagedImage>* staged)
 {
     ret_msize = 0;
@@ -426,25 +421,8 @@ _DDS:
 		img_size = S->length();
 		R_ASSERT(S);
 #ifdef RAYLINK_DX12
-    _DDS_2D:
-        {
-            auto source = std::make_unique<dx12::scene::StagedImage>();
-            strlwr(fn);
-            HRESULT hr = source->Assign(S->pointer(), img_size, get_texture_load_lod(fn));
-            FS.r_close(S);
-            dx12::scene::Image* image = nullptr;
-            const bool defer = staged && !RImplementation.o.no_ram_textures;
-            if (SUCCEEDED(hr) && !defer)
-                hr = HW.pDevice->images.Load(*HW.pDevice, *source, &image);
-            if (FAILED(hr))
-            {
-                Msg("! Cannot load DDS %s (0x%08X)", fn, unsigned(hr));
-                return nullptr;
-            }
-            ret_msize = static_cast<u32>((std::min)(source->bytes, UINT64(UINT_MAX)));
-            if (defer) *staged = std::move(source);
-            return image;
-        }
+	_DDS_2D:
+		return dx12::ReadMaterialDds(fn, S, img_size, ret_msize, staged);
 #else
 		//R_CHK2					(D3DXGetImageInfoFromFileInMemory	(S->pointer(),S->length(),&IMG), fn);
 #ifdef USE_DX11

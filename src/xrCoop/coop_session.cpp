@@ -138,25 +138,6 @@ bool chat_blank(const std::string& s)
 	return s.find_first_not_of(' ') == std::string::npos;
 }
 
-const uint32_t* crc_table()
-{
-	static const struct Table
-	{
-		uint32_t t[256];
-		Table()
-		{
-			for (uint32_t i = 0; i < 256; ++i)
-			{
-				uint32_t c = i;
-				for (int k = 0; k < 8; ++k)
-					c = (c & 1) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
-				t[i] = c;
-			}
-		}
-	} table;
-	return table.t;
-}
-
 struct OutBlob
 {
 	uint32_t id = 0;
@@ -3422,15 +3403,5 @@ bool JoinGate::waiting(PeerId peer) const
 {
 	const auto it = m_peers.find(peer);
 	return it != m_peers.end() && it->second.waiting;
-}
-
-uint32_t crc32(const void* data, size_t size, uint32_t seed)
-{
-	const uint32_t* table = crc_table();
-	const uint8_t* p = static_cast<const uint8_t*>(data);
-	uint32_t c = ~seed;
-	for (size_t i = 0; i < size; ++i)
-		c = table[(c ^ p[i]) & 0xFF] ^ (c >> 8);
-	return ~c;
 }
 } // namespace coop

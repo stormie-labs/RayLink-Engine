@@ -1,4 +1,6 @@
 #include "ContextState.h"
+#include "../PipelineTimings.h"
+#include "../OpaqueWork.h"
 #include <algorithm>
 #include <new>
 
@@ -7,33 +9,6 @@ namespace dx12::scene
 #define MATERIAL_TRY(expr) do { const HRESULT result_ = (expr); if (FAILED(result_)) return Trace(result_, #expr); } while (false)
 namespace
 {
-UINT64 streamSize(const Buffer* buffer)
-{
-    D3D11_BUFFER_DESC desc{};
-    buffer->GetDesc(&desc);
-    // Constant-capable streams can have padding beyond the logical byte width.
-    return (desc.BindFlags & D3D11_BIND_CONSTANT_BUFFER) ? buffer->Native()->GetDesc().Width : desc.ByteWidth;
-}
-
-D3D12_PRIMITIVE_TOPOLOGY_TYPE topologyType(D3D_PRIMITIVE_TOPOLOGY topology)
-{
-    if (topology >= D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST &&
-        topology <= D3D_PRIMITIVE_TOPOLOGY_32_CONTROL_POINT_PATCHLIST)
-        return D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH;
-    switch (topology)
-    {
-    case D3D_PRIMITIVE_TOPOLOGY_POINTLIST: return D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT;
-    case D3D_PRIMITIVE_TOPOLOGY_LINELIST:
-    case D3D_PRIMITIVE_TOPOLOGY_LINESTRIP:
-    case D3D_PRIMITIVE_TOPOLOGY_LINELIST_ADJ:
-    case D3D_PRIMITIVE_TOPOLOGY_LINESTRIP_ADJ: return D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE;
-    case D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST:
-    case D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP:
-    case D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST_ADJ:
-    case D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ: return D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-    default: return D3D12_PRIMITIVE_TOPOLOGY_TYPE_UNDEFINED;
-    }
-}
 void defaults(D3D12_GRAPHICS_PIPELINE_STATE_DESC& d)
 {
     d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
@@ -59,8 +34,9 @@ void defaults(D3D12_GRAPHICS_PIPELINE_STATE_DESC& d)
 
 HRESULT Context::State::Select(bool compute, Material** result)
 {
-    if (reuseDrawState && lastMaterial && lastMaterial->second.layout.IsCompute() == compute)
+    if (ReuseDraw() && lastMaterial && lastMaterial->second.layout.IsCompute() == compute)
     {
+        compare::Observe(compare::Draw);
         *result = &lastMaterial->second;
         return S_OK;
     }
@@ -80,17 +56,24 @@ HRESULT Context::State::Select(bool compute, Material** result)
     auto found = materials.find(key);
     if (found == materials.end())
     {
-        D3D12_SHADER_BYTECODE shaders[6]{};
+        const native::ShaderBindings* shaders[6]{};
         UINT count = 0;
         for (UINT i = 0; i < ARRAYSIZE(shaders); ++i)
-            if (key[i]) shaders[count++] = current.stages[i].shader->Bytes();
+            if (key[i]) shaders[count++] = &current.stages[i].shader->Bindings();
         Material material;
-        MATERIAL_TRY(material.layout.Create(rec.Device(), shaders, count, native::Layout::Packing::SeparateConstants));
+        native::Layout direct;
+        MATERIAL_TRY(material.layout.CreateReflected(rec.Device(), shaders, count, native::Layout::Packing::SeparateConstants,
+            directConstants && !compute ? &direct : nullptr));
+        if (direct.Root())
+        {
+            material.direct = std::make_unique<Material>();
+            material.direct->layout = std::move(direct);
+        }
         if (compute)
         {
             D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
             d.pRootSignature = material.layout.Root();
-            d.CS = shaders[0];
+            d.CS = current.stages[0].shader->Bytes();
             MATERIAL_TRY(rec.Pipelines().Compute(d, &material.compute));
         }
         found = materials.emplace(key, std::move(material)).first;
@@ -100,14 +83,13 @@ HRESULT Context::State::Select(bool compute, Material** result)
     return S_OK;
 }
 
-HRESULT Context::State::PreparePipeline(Material& material)
+HRESULT Context::State::PrepareTargets()
 {
     auto& c = current;
     auto& prepared = c.prepared;
     prepared = {};
-    const auto topology = topologyType(c.topology);
-    DXGI_SAMPLE_DESC samples{1,0};
-    DXGI_FORMAT formats[8]{}, depthFormat{};
+    c.targetFormats = {};
+    auto& [samples, formats, depthFormat] = c.targetFormats;
     const UINT targetCount = c.targetCount;
     auto& targets = prepared.targets;
     for (UINT i = 0; i < targetCount; ++i)
@@ -130,9 +112,6 @@ HRESULT Context::State::PreparePipeline(Material& material)
         prepared.depthBacking = c.depth->Target()->Native();
         MATERIAL_TRY(c.depth->Handle(rec, &prepared.depth));
     }
-    PipelineKey key{c.layout ? c.layout->Id() : 0, c.raster ? c.raster->Id() : 0,
-        c.blend ? c.blend->Id() : 0, c.depthState ? c.depthState->Id() : 0,
-        c.mask, UINT(topology), samples.Count, samples.Quality, UINT(depthFormat)};
     for (UINT i = 0; i < targetCount; ++i)
     {
         if (!targets[i].ptr)
@@ -143,8 +122,23 @@ HRESULT Context::State::PreparePipeline(Material& material)
             targets[i] = emptyTarget[samples.Count > 1];
             formats[i] = DXGI_FORMAT_R8G8B8A8_UNORM;
         }
-        key[9+i] = formats[i];
     }
+    prepared.targetGeneration = rec.Generation();
+    if (opaque::active) ++opaque::current.targetPrepares;
+    return S_OK;
+}
+
+HRESULT Context::State::PreparePipeline(Material& material)
+{
+    auto& c = current;
+    auto& prepared = c.prepared;
+    const auto topology = c.topologyClass;
+    const auto& [samples, formats, depthFormat] = c.targetFormats;
+    const UINT targetCount = c.targetCount;
+    PipelineKey key{c.layout ? c.layout->Id() : 0, c.raster ? c.raster->Id() : 0,
+        c.blend ? c.blend->Id() : 0, c.depthState ? c.depthState->Id() : 0,
+        c.mask, UINT(topology), samples.Count, samples.Quality, UINT(depthFormat)};
+    for (UINT i = 0; i < targetCount; ++i) key[9+i] = formats[i];
     auto& cached = material.lastPipeline;
     if (!cached || cached->first != key)
     {
@@ -178,13 +172,18 @@ HRESULT Context::State::PreparePipeline(Material& material)
         desc.GS = bytes(D3D12_SHADER_VISIBILITY_GEOMETRY);
         desc.PS = bytes(D3D12_SHADER_VISIBILITY_PIXEL);
         ComPtr<ID3D12PipelineState> pso;
-        MATERIAL_TRY(rec.Pipelines().Graphics(desc, &pso));
+        if (const HRESULT hr = rec.Pipelines().Graphics(desc, &pso); FAILED(hr))
+        {
+            pipeline_time::ReportGraphicsFailure(hr, desc, unsigned(c.topology));
+            return Trace(hr, "rec.Pipelines().Graphics(desc, &pso)");
+        }
         cached = &*material.graphics.emplace(key, std::move(pso)).first;
     }
+    else if (pipeline_time::enabled) ++pipeline_time::stats.localHits;
     MATERIAL_TRY(rec.Frames().KeepAlive(cached->second.Get()));
     prepared.pipeline = cached->second.Get();
     prepared.material = &material.layout;
-    prepared.generation = rec.Generation();
+    if (opaque::active) ++opaque::current.psoSelects;
     return S_OK;
 }
 
@@ -192,7 +191,7 @@ HRESULT Context::State::Graphics(Material& material, bool indexed)
 {
     auto& c = current;
     auto& prepared = c.prepared;
-    bool reuse = prepared.generation == rec.Generation() && prepared.material == &material.layout;
+    bool sameTargets = prepared.targetGeneration == rec.Generation();
     // Copies, other contexts and external recording can change resource states
     // even when every desired view and pipeline setting is unchanged.
     for (UINT i = 0; i < c.targetCount; ++i)
@@ -200,16 +199,19 @@ HRESULT Context::State::Graphics(Material& material, bool indexed)
         auto& target = c.targets[i];
         if (!target) continue;
         MATERIAL_TRY(target->Transition(rec, D3D12_RESOURCE_STATE_RENDER_TARGET));
-        reuse = reuse && target->Target()->Native() == prepared.backing[i];
+        sameTargets = sameTargets && target->Target()->Native() == prepared.backing[i];
     }
     if (c.depth)
     {
         // The view applies read-only flags per depth/stencil plane.
         MATERIAL_TRY(c.depth->Transition(rec, D3D12_RESOURCE_STATE_DEPTH_WRITE));
-        reuse = reuse && c.depth->Target()->Native() == prepared.depthBacking;
+        sameTargets = sameTargets && c.depth->Target()->Native() == prepared.depthBacking;
     }
-    if (!reuse)
+    if (!sameTargets || !prepared.pipeline || prepared.material != &material.layout)
+    {
+        if (!sameTargets) MATERIAL_TRY(PrepareTargets());
         MATERIAL_TRY(PreparePipeline(material));
+    }
 
     auto* list = rec.List();
     auto& bound = rec.GraphicsForDraw();
@@ -217,6 +219,7 @@ HRESULT Context::State::Graphics(Material& material, bool indexed)
     {
         bound.pipeline = prepared.pipeline;
         list->SetPipelineState(bound.pipeline);
+        if (opaque::active) ++opaque::current.psoBinds;
     }
     if (bound.root != material.layout.Root())
     {
@@ -224,9 +227,9 @@ HRESULT Context::State::Graphics(Material& material, bool indexed)
         bound.root = material.layout.Root();
         list->SetGraphicsRootSignature(bound.root);
     }
-    // PreparePipeline clears the stamp on any pipeline or backing change.
+    // A shader or PSO change alone leaves the fixed command arguments intact.
     // A different context replaces the list stamp, even if it shares this PSO.
-    if (!reuseDrawState || !prepared.fixedState || prepared.fixedState != bound.fixedState)
+    if (!ReuseDraw() || !prepared.fixedState || prepared.fixedState != bound.fixedState)
         SetFixedState(bound);
 
     D3D12_VERTEX_BUFFER_VIEW streams[32];
@@ -239,11 +242,10 @@ HRESULT Context::State::Graphics(Material& material, bool indexed)
             streams[i] = {};
             continue;
         }
-        MATERIAL_TRY(stream.buffer->Transition(rec, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER));
-        auto* buffer = stream.buffer->Native();
-        const auto size = streamSize(stream.buffer.Get());
+        MATERIAL_TRY(stream.buffer->BindStreamOnList(rec, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER));
+        const auto size = stream.buffer->AllocationSize();
         if (stream.offset > size || size > UINT_MAX) return E_INVALIDARG;
-        streams[i] = {buffer->GetGPUVirtualAddress()+stream.offset, UINT(size)-stream.offset, stream.stride};
+        streams[i] = {stream.buffer->Address()+stream.offset, UINT(size)-stream.offset, stream.stride};
     }
     // IA only replaces the supplied slots. Clear the previous tail, including
     // every unknown slot after external recording invalidates the saved count.
@@ -257,11 +259,10 @@ HRESULT Context::State::Graphics(Material& material, bool indexed)
     if (indexed)
     {
         if (!c.indices) return E_INVALIDARG;
-        MATERIAL_TRY(c.indices->Transition(rec, D3D12_RESOURCE_STATE_INDEX_BUFFER));
-        auto* buffer = c.indices->Native();
-        const auto size = streamSize(c.indices.Get());
+        MATERIAL_TRY(c.indices->BindStreamOnList(rec, D3D12_RESOURCE_STATE_INDEX_BUFFER));
+        const auto size = c.indices->AllocationSize();
         if (c.indexOffset > size || size > UINT_MAX) return E_INVALIDARG;
-        const D3D12_INDEX_BUFFER_VIEW indices{buffer->GetGPUVirtualAddress()+c.indexOffset,
+        const D3D12_INDEX_BUFFER_VIEW indices{c.indices->Address()+c.indexOffset,
             UINT(size)-c.indexOffset,c.indexFormat};
         if (bound.indices.Changed(&indices)) list->IASetIndexBuffer(&indices);
     }
@@ -277,6 +278,7 @@ void Context::State::SetFixedState(GraphicsState& bound)
     {
         bound.depth = prepared.depth;
         list->OMSetRenderTargets(c.targetCount, prepared.targets, FALSE, c.depth ? &prepared.depth : nullptr);
+        if (opaque::active) ++opaque::current.targetBinds;
     }
     if (bound.stencil.Changed(&c.stencil)) list->OMSetStencilRef(c.stencil);
     if (bound.blend.Changed(c.factor, 4)) list->OMSetBlendFactor(c.factor);
@@ -304,7 +306,13 @@ try
     if (!scratch) return E_UNEXPECTED;
     Material* material{};
     MATERIAL_TRY(Select(compute, &material));
+    if (material->direct && !compare::Disabled(compare::Direct) && CanUseDirect(material->direct->layout))
+    {
+        compare::Observe(compare::Direct);
+        material = material->direct.get();
+    }
     MATERIAL_TRY(rec.Begin());
+    bool observeReuse = false;
     if (compute)
     {
         MATERIAL_TRY(rec.Frames().KeepAlive(material->compute.Get()));
@@ -312,13 +320,18 @@ try
         rec.List()->SetPipelineState(material->compute.Get());
         rec.List()->SetComputeRootSignature(material->layout.Root());
     }
-    else MATERIAL_TRY(Graphics(*material, indexed));
-    const HRESULT hr = Bind(material->layout);
+    else
+    {
+        const bool changed = current.prepared.material != &material->layout;
+        MATERIAL_TRY(Graphics(*material, indexed));
+        if (shareTables && changed) observeReuse = ShareTablesFor(*material);
+    }
+    const HRESULT hr = Bind(*material, observeReuse);
     if (hr != HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER)) return hr;
     // An occlusion query can span this draw. Stay on the same list and rebuild
     // every descriptor table once, including tables copied before exhaustion.
     MATERIAL_TRY(rec.RotateBindings());
-    return Bind(material->layout);
+    return Bind(*material, false);
 }
 catch (const std::bad_alloc&) { return E_OUTOFMEMORY; }
 #undef MATERIAL_TRY

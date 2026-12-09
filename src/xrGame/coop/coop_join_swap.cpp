@@ -5,6 +5,7 @@
 #include "coop_world.h"
 #include "coop_players.h"
 #include "xrCoop/coop_mode.h"
+#include "coop_travel_timing.h"
 
 #include "ai_space.h"
 #include "level_graph.h"
@@ -72,7 +73,10 @@ void arrival_step(u64 now)
 		g_arrival.frame(own_vitals().health, now);
 		const bool in = mgr().active() && !mode().decides_world() ? mgr().is_live_client() : g_load.screen.stage == transition::Load::None;
 		if (in)
+		{
+			travel::host_arrived(g_join.epoch);
 			g_arrival.arrived(now);
+		}
 	}
 	const bool stale = g_arrival.stale(now, kArrivalGiveUpMs);
 	if (!g_arrival.due(now) && !stale)

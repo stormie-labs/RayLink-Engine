@@ -25,6 +25,11 @@ Packet* GroupTreeShadows(Packet* first, Packet* end, IsTree tree, Mesh mesh, Dra
         stop->pGS == first->pGS && stop->pHS == first->pHS && stop->pDS == first->pDS &&
         stop->pCS == first->pCS && stop->pTextures == first->pTextures)
         ++stop;
+    if (stop == first + 1)
+    {
+        draw(first, 1);
+        return stop;
+    }
     std::sort(first, stop, [&](const Packet& a, const Packet& b) { return mesh(a) < mesh(b); });
     while (first != stop)
     {

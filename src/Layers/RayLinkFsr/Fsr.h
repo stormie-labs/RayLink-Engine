@@ -42,6 +42,7 @@ Targets Initialize(dx12::scene::Context*,
     unsigned width, unsigned height, DXGI_FORMAT, Log);
 // Call before any scene writes, including menus and secondary cameras.
 HRESULT PrepareScene();
+bool HistoryReset();
 void Start(const Camera&, float& jitterX, float& jitterY);
 bool Resolve(dx12::scene::RenderTargetView* display, bool temporal);
 bool ResolveDepth(dx12::scene::DepthStencilView* display, bool sceneRendered);

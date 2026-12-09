@@ -1,5 +1,7 @@
 #pragma once
 #include "Native/Frames.h"
+#include "OpaqueWork.h"
+#include "SunWork.h"
 #include <atomic>
 #include <memory>
 #include <new>
@@ -7,9 +9,9 @@
 namespace dx12::trace
 {
 enum class Part { Move, Portal, StaticView, DynamicView, Render, Output, Join, Sound,
-    PreRender, Transforms, Bones, Game, LuaGC, Count };
+    PreRender, Transforms, Bones, Game, LuaGC, Limit, Inactive, ServerWait, Count };
 inline constexpr const char* names[] = {"move", "portal", "static", "dynamic", "render", "output",
-    "join", "sound", "pre_render", "transforms", "bones", "game", "lua_gc"};
+    "join", "sound", "pre_render", "transforms", "bones", "game", "lua_gc", "limit", "inactive", "server_wait"};
 static_assert(sizeof(names) / sizeof(*names) == unsigned(Part::Count));
 
 inline UINT64 Now()
@@ -32,6 +34,8 @@ struct Row
     Interval parts[unsigned(Part::Count)]{};
     Interval passes[unsigned(native::Pass::Count)]{};
     native::PassTimings gpu;
+    opaque::Work opaque;
+    sun_work::Work sun;
     double presentUs = -1, submitUs = -1, totalWaitUs = -1;
 };
 
@@ -48,6 +52,7 @@ class Capture
     UINT64 first = 1;
     unsigned used{}, draining{};
 public:
+    bool Busy() const { return state.load() != State::Idle; }
     bool Request()
     {
         State idle = State::Idle;

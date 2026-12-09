@@ -11,8 +11,7 @@
 #include "../../xrEngine/xrTheora_Surface.h"
 #include "../xrRender/gifPlayer.h"
 #ifdef RAYLINK_DX12
-#include "dx10TextureUtils.h"
-#include "../xrRenderDX12/ShaderLoadTimings.h"
+#include "../xrRenderDX12/TextureImages.h"
 #endif
 
 #include "../xrRender/dxRenderDeviceRender.h"
@@ -24,12 +23,14 @@
 #define		PRIORITY_NORMAL	8
 #define		PRIORITY_LOW	4
 
+#ifndef RAYLINK_DX12
 // Background PPL task group used to (re)load textures off the calling thread.
 // Defined in dx10ResourceManager_Resources.cpp; CResourceManager::_CreateTexture
 // dispatches brand-new textures' initial Load() through it whenever the device is
 // ready. apply_load() below reuses the same queue for evicted textures instead of
 // calling Load() inline.
 extern xr_task_group textures_load_tasks;
+#endif
 
 void resptrcode_texture::create(LPCSTR _name)
 {
@@ -178,15 +179,7 @@ void CTexture::PostLoad()
 void CTexture::apply_load(u32 dwStage)
 {
 #ifdef RAYLINK_DX12
-    if (!load.Ready() && !load.Pending()) DEV->QueueTexture(this);
-    wait_for_loading();
-    // A rejected or canceled request has no worker left to publish the texture.
-    if (!load.Ready())
-    {
-        Load();
-        wait_for_loading();
-        if (!load.Ready()) return;
-    }
+    if (!dx12::EnsureTextureLoaded(*this)) return;
 #else
     if (!flags.bLoaded)
     {
@@ -233,20 +226,9 @@ void CTexture::apply_load(u32 dwStage)
     }
 };
 
+#ifndef RAYLINK_DX12
 void CTexture::ProcessStaging()
 {
-#ifdef RAYLINK_DX12
-    if (!staged) return;
-    dx12::scene::Image* image = nullptr;
-    const HRESULT hr = HW.pDevice->images.Load(*HW.pDevice, *staged, &image);
-    if (FAILED(hr))
-    {
-        Msg("! Cannot upload DDS %s (0x%08X)", *cName, unsigned(hr));
-        return;
-    }
-    surface_set(image);
-    image->Release();
-#else
 	VERIFY(pSurface);
 	VERIFY(flags.bLoadedAsStaging);
 
@@ -326,8 +308,8 @@ void CTexture::ProcessStaging()
 	surface_set(pTargetSurface);
 
 	_RELEASE(pTargetSurface);
-#endif
 }
+#endif
 
 void CTexture::Apply(u32 dwStage)
 {
@@ -387,6 +369,9 @@ void CTexture::apply_theora(u32 dwStage)
 		pSurface->GetType(&type);
 		R_ASSERT(D3D_RESOURCE_DIMENSION_TEXTURE2D == type);
 		ID3DTexture2D* T2D = (ID3DTexture2D*)pSurface;
+#ifdef RAYLINK_DX12
+		dx12::UploadVideo(T2D, *pTheora);
+#else
 		D3D_MAPPED_TEXTURE2D mapData;
 		RECT rect;
 		rect.left = 0;
@@ -403,24 +388,16 @@ void CTexture::apply_theora(u32 dwStage)
 		R_CHK(T2D->Map(0,D3D_MAP_WRITE_DISCARD,0,&mapData));
 #endif
 		//R_ASSERT			(R.Pitch == int(pTheora->Width(false)*4));
-#ifdef RAYLINK_DX12
-        _w = mapData.RowPitch / sizeof(u32);
-        R_ASSERT(_w >= pTheora->Width(false));
-#else
-        R_ASSERT(mapData.RowPitch == int(pTheora->Width(false)*4));
-#endif
+		R_ASSERT(mapData.RowPitch == int(pTheora->Width(false)*4));
 		int _pos = 0;
 		pTheora->DecompressFrame((u32*)mapData.pData, _w - rect.right, _pos);
 		VERIFY(u32(_pos) == rect.bottom*_w);
 		//R_CHK				(T2D->UnlockRect(0));
 #ifdef USE_DX11
-#ifdef RAYLINK_DX12
-        R_CHK(HW.pContext->Unmap(T2D, 0));
-#else
 		HW.pContext->Unmap(T2D, 0);
-#endif
 #else
 		T2D->Unmap(0);
+#endif
 #endif
 	}
 	Apply(dwStage);
@@ -436,6 +413,9 @@ void CTexture::apply_avi(u32 dwStage)
 		pSurface->GetType(&type);
 		R_ASSERT(D3D_RESOURCE_DIMENSION_TEXTURE2D == type);
 		ID3DTexture2D* T2D = (ID3DTexture2D*)pSurface;
+#ifdef RAYLINK_DX12
+		dx12::UploadVideo(T2D, *pAVI);
+#else
 		D3D_MAPPED_TEXTURE2D mapData;
 
 		// AVI
@@ -445,27 +425,16 @@ void CTexture::apply_avi(u32 dwStage)
 #else
 		R_CHK(T2D->Map(0,D3D_MAP_WRITE_DISCARD,0,&mapData));
 #endif
-#ifndef RAYLINK_DX12
 		R_ASSERT(mapData.RowPitch == int(pAVI->m_dwWidth*4));
-#endif
 		BYTE* ptr;
 		pAVI->GetFrame(&ptr);
-#ifdef RAYLINK_DX12
-        const size_t bytes = size_t(pAVI->m_dwWidth) * 4;
-        for (u32 y = 0; y < pAVI->m_dwHeight; ++y)
-            CopyMemory(static_cast<BYTE*>(mapData.pData) + size_t(y) * mapData.RowPitch, ptr + y * bytes, bytes);
-#else
-        CopyMemory(mapData.pData, ptr, pAVI->m_dwWidth*pAVI->m_dwHeight*4);
-#endif
+		CopyMemory(mapData.pData, ptr, pAVI->m_dwWidth*pAVI->m_dwHeight*4);
 		//R_CHK	(T2D->UnlockRect(0));
 #ifdef USE_DX11
-#ifdef RAYLINK_DX12
-        R_CHK(HW.pContext->Unmap(T2D, 0));
-#else
 		HW.pContext->Unmap(T2D, 0);
-#endif
 #else
 		T2D->Unmap(0);
+#endif
 #endif
 	}
 	//CHK_DX(HW.pDevice->SetTexture(dwStage,pSurface));
@@ -516,20 +485,6 @@ void CTexture::apply_normal(u32 dwStage)
 	Apply(dwStage);
 };
 
-#ifdef RAYLINK_DX12
-// coop: Only metadata published before queueing can bypass image completion.
-shared_str CTexture::BumpName()
-{
-    using Read = dx12::scene::TextureLoadState::MetadataRead;
-    shared_str name{};
-    RL_SHADER_TIME(wait, bumpWait);
-    const auto result = load.CopyMetadata(m_bumpmap, name);
-    if (result != Read::waited) wait.Discard();
-    if (result == Read::early) RL_SHADER_COUNT(earlyReads);
-    return name;
-}
-#endif
-
 void CTexture::Preload()
 {
 #ifdef RAYLINK_DX12
@@ -543,16 +498,7 @@ void CTexture::Preload()
 	m_material = DEV->m_textures_description.GetMaterial(cName);
 }
 
-#ifdef RAYLINK_DX12
-void CTexture::Load()
-{
-    if (load.Reserve()) load.Run([this] { LoadTask(); });
-}
-
-void CTexture::LoadBody()
-{
-    PROF_EVENT("CTexture::Load");
-#else
+#ifndef RAYLINK_DX12
 void CTexture::Load()
 {
 	PROF_EVENT("CTexture::Load");
@@ -560,47 +506,32 @@ void CTexture::Load()
 	if (flags.bLoaded || flags.bLoading) return;
 	flags.bLoading = true;
 	flags.bLoaded = false;
+	if (LoadBody()) PostLoad();
+	flags.bLoading = false;
+	flags.bLoaded = true;
+}
+#endif
+
+// coop: A true result selects a new bind delegate. DX12 does this on first use.
+bool CTexture::LoadBody()
+{
+#ifdef RAYLINK_DX12
+	PROF_EVENT("CTexture::Load");
 #endif
 	desc_cache = 0;
-	if (pSurface)
-	{
-#ifndef RAYLINK_DX12
-		flags.bLoading = false;
-		flags.bLoaded = true;
-#endif
-		return;
-	}
+	if (pSurface) return false;
 
 	flags.bUser = false;
 	flags.MemoryUsage = 0;
-	if (0 == stricmp(*cName, "$null"))
-	{
-#ifndef RAYLINK_DX12
-		flags.bLoading = false;
-		flags.bLoaded = true;
-#endif
-		return;
-	}
+	if (0 == stricmp(*cName, "$null")) return false;
 	if (0 != strstr(*cName, "$user$"))
 	{
 		flags.bUser = true;
-#ifndef RAYLINK_DX12
-		flags.bLoading = false;
-		flags.bLoaded = true;
-#endif
-		return;
+		return false;
 	}
 
-	// Anomaly Coop: a map server loads no texture. The guard of the old path (xrRender/SH_Texture.cpp) was never brought here.
-	if (g_dedicated_server)
-	{
-#ifndef RAYLINK_DX12
-		PostLoad();
-		flags.bLoading = false;
-		flags.bLoaded = true;
-#endif
-		return;
-	}
+	// Anomaly Coop: a map server loads no texture.
+	if (g_dedicated_server) return true;
 
 	Preload();
 
@@ -770,18 +701,10 @@ void CTexture::Load()
 	else
 	{
 		// Normal texture
-		u32 mem = 0;
-		//pSurface = ::RImplementation.texture_load	(*cName,mem);
 #ifdef RAYLINK_DX12
-        pSurface = LoadMaterialImage(*cName, mem, &staged);
-        if (staged)
-        {
-            desc = staged->desc;
-            flags.bLoadedAsStaging = TRUE;
-            bCreateView = false;
-        }
-        flags.MemoryUsage = (std::min)(mem, (1u << 27) - 1);
+        bCreateView = LoadMaterial();
 #else
+		u32 mem = 0;
 		pSurface = ::RImplementation.texture_load(*cName, mem, true);
 
 		if (GetUsage() == D3D_USAGE_STAGING)
@@ -801,29 +724,21 @@ void CTexture::Load()
 		if (pSurface && bCreateView)
 			CHK_DX(HW.pDevice->CreateShaderResourceView(pSurface, NULL, &m_pSRView));
 	}
-#ifndef RAYLINK_DX12
-	PostLoad();
-	flags.bLoading = false;
-	flags.bLoaded = true;
-#endif
+	return true;
 }
 
+#ifndef RAYLINK_DX12
 void CTexture::LoadTask()
 {
 	char why[256] = "";
-#ifdef RAYLINK_DX12
-    if (!coop::guard::call([](void* self) { static_cast<CTexture*>(self)->LoadBody(); }, this, why, sizeof(why)))
-        Msg("! [texture] load of '%s' failed: %s", cName.c_str(), why);
-    // TextureLoadState publishes completion after this guarded call, including a missing image.
-#else
 	if (coop::guard::call([](void* self) { static_cast<CTexture*>(self)->Load(); }, this, why, sizeof(why)))
 		return;
 	// Same state as a file that is not there; every reader of the texture spins on bLoading otherwise.
 	Msg("! [texture] load of '%s' failed: %s", cName.c_str(), why);
 	flags.bLoading = false;
 	flags.bLoaded = true;
-#endif
 }
+#endif
 
 void CTexture::Unload()
 {

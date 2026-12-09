@@ -1,9 +1,12 @@
 #pragma once
 #include "Context.h"
+#include "NullImageSlot.h"
+#include "../ComparisonSwitch.h"
 #include "Recorder.h"
 #include "../Native/Layout.h"
 #include <array>
 #include <map>
+#include <set>
 #include <vector>
 
 namespace dx12::scene
@@ -23,6 +26,12 @@ struct Stage
     D3D12_CONSTANT_BUFFER_VIEW_DESC constantViews[14]{};
     const native::StageTable* resourceLayout{};
     D3D12_GPU_DESCRIPTOR_HANDLE resourceTable{};
+    bool changedImages{};
+    void ImagesChanged(bool patch)
+    {
+        if (!patch) resourceLayout = nullptr;
+        changedImages = resourceLayout != nullptr;
+    }
     // Packed in reflection order. The recording pins each non-null CPU slot.
     const IUnknown* resourceLeases[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT]{};
     D3D12_CPU_DESCRIPTOR_HANDLE resourceViews[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT]{};
@@ -42,7 +51,7 @@ struct StateBindings
     // They describe desired state only. GraphicsState tracks actual commands.
     struct Prepared
     {
-        UINT64 generation{};
+        UINT64 targetGeneration{};
         UINT64 fixedState{};
         const native::Layout* material{};
         ID3D12PipelineState* pipeline{};
@@ -67,9 +76,17 @@ struct StateBindings
     UINT indexOffset{}, stencil{}, mask = UINT_MAX;
     float factor[4]{1,1,1,1};
     D3D_PRIMITIVE_TOPOLOGY topology{};
+    D3D12_PRIMITIVE_TOPOLOGY_TYPE topologyClass{};
     D3D12_VIEWPORT viewports[16]{};
     RECT scissors[16]{};
     UINT viewportCount{}, scissorCount{};
+
+    // Only pipeline selection needs the formats of the prepared targets.
+    struct TargetFormats
+    {
+        DXGI_SAMPLE_DESC samples{1,0};
+        DXGI_FORMAT color[8]{}, depth{};
+    } targetFormats;
 };
 struct Context::State
 {
@@ -77,6 +94,10 @@ struct Context::State
     Recorder& rec;
     bool reuseDrawState = true;
     bool reuseImageDescriptors = true;
+    bool directConstants = false;
+    bool shareTables = false;
+    bool PatchImages() const { return reuseImageDescriptors && !compare::Disabled(compare::Images); }
+    bool ReuseDraw() const { return reuseDrawState && !compare::Disabled(compare::Draw); }
     HRESULT fault = S_OK;
     const char* operation{};
     HRESULT Trace(HRESULT hr, const char* expression)
@@ -96,13 +117,30 @@ struct Context::State
         std::map<PipelineKey, ComPtr<ID3D12PipelineState>> graphics;
         decltype(graphics)::value_type* lastPipeline{};
         ComPtr<ID3D12PipelineState> compute;
+        std::unique_ptr<Material> direct;
+        std::vector<const native::StageTable*> keys;
     };
+    bool CanUseDirect(const native::Layout& layout) const
+    {
+        for (const auto& table : layout.Tables())
+        {
+            if (!table.directBytes) continue;
+            const auto& buffers = current.stages[table.stage].constants;
+            const auto slot = table.slots.front().index;
+            if (slot >= buffers.size() || !buffers[slot]) return false;
+            D3D11_BUFFER_DESC desc{};
+            buffers[slot]->GetDesc(&desc);
+            if (desc.ByteWidth < table.directBytes) return false;
+        }
+        return true;
+    }
     // Map nodes live until context destruction. Insertion preserves their addresses.
     std::map<ShaderKey, Material> materials;
     // Shader setters and ClearState invalidate this selection before replacing a stage.
     decltype(materials)::value_type* lastMaterial{};
     ComPtr<SamplerState> defaultSampler;
     ComPtr<ID3D12DescriptorHeap> scratch;
+    D3D12_CPU_DESCRIPTOR_HANDLE scratchStart{};
     ComPtr<ID3D12DescriptorHeap> emptyTargets;
     D3D12_CPU_DESCRIPTOR_HANDLE emptyTarget[2]{};
     UINT stride{};
@@ -112,15 +150,27 @@ struct Context::State
     std::map<std::vector<SIZE_T>, D3D12_GPU_DESCRIPTOR_HANDLE> samplerTables;
     std::vector<ComPtr<SamplerState>> retainedSamplers;
     std::vector<SIZE_T> samplerKey;
+    struct TableLess
+    {
+        bool operator()(const native::StageTable*, const native::StageTable*) const;
+    };
+    // Non-owning identities. Material map nodes and their layouts stay fixed
+    // for the context lifetime. Destroy this index before the material map.
+    std::set<const native::StageTable*, TableLess> tableKeys;
     void Fail(HRESULT hr) { if (SUCCEEDED(fault) && FAILED(hr)) fault = hr; }
     void Unbind(View*);
     void SetImages(Stage&, UINT, UINT, ShaderResourceView* const*);
     HRESULT Select(bool compute, Material** result);
+    HRESULT PrepareTargets();
     HRESULT PreparePipeline(Material&);
     void SetFixedState(GraphicsState&);
     HRESULT Graphics(Material&, bool indexed);
     HRESULT RefreshResources(Stage&, const native::StageTable&, const DepthStencilView*);
-    HRESULT Bind(const native::Layout&);
+    bool ShareTablesFor(Material&);
+    HRESULT Bind(const Material&, bool observeReuse);
     HRESULT Prepare(bool compute, bool indexed);
+
+    std::array<NullImageSlot, 256> nullImages{};
+    HRESULT NullImage(size_t ordinal, const native::Register&, D3D12_CPU_DESCRIPTOR_HANDLE);
 };
 }

@@ -27,6 +27,7 @@
 
 #include <luabind/config.hpp>
 #include <luabind/open.hpp>
+#include "coop_class_lookup.hpp"
 
 namespace luabind { namespace detail
 {
@@ -101,6 +102,9 @@ namespace luabind { namespace detail
 		// this metatable only contains a destructor
 		// for luabind::Detail::free_functions::function_rep
 		int m_lua_function_metatable;
+
+		// coop: lookup hints live and die with this registry.
+		coop_class_lookup<CLASS_REGISTRY> m_lookup;
 	};
 
 }}

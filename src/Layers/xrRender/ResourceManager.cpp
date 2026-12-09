@@ -376,40 +376,16 @@ void CResourceManager::Delete(const Shader* S)
 	Msg("! ERROR: Failed to find complete shader");
 }
 
-#ifdef RAYLINK_DX12
-xr_vector<ref_texture> CResourceManager::TextureSnapshot()
-{
-    xr_vector<ref_texture> result;
-    xrCriticalSectionGuard guard(creationGuard);
-    result.reserve(m_textures.size());
-    for (const auto& entry : m_textures)
-        result.emplace_back(entry.second);
-    return result;
-}
-#endif
-
+#ifndef RAYLINK_DX12
 void CResourceManager::DeferredUpload()
 {
 	if (!RDEVICE.b_is_Ready) return;
 
-#ifdef RAYLINK_DX12
-    auto textures = TextureSnapshot();
-    Msg("CResourceManager::DeferredUpload -> START, size = %d", u32(textures.size()));
-#else
 	Msg("CResourceManager::DeferredUpload -> START, size = %d", m_textures.size());
-#endif
 
 	CTimer timer;
 	timer.Start();
 
-#ifdef RAYLINK_DX12
-    const DWORD this_thread_id = GetCurrentThreadId();
-    xr_parallel_foreach(textures.begin(), textures.end(), [this_thread_id](const ref_texture& texture)
-    {
-        if (this_thread_id != GetCurrentThreadId()) { PROF_THREAD("X-Ray PPL Thread") }
-        texture->Load();
-    });
-#else
 	static DWORD this_thread_id = 0;
 	this_thread_id = GetCurrentThreadId();
 	xr_parallel_foreach(m_textures.begin(), m_textures.end(), [](auto& pair)
@@ -417,7 +393,6 @@ void CResourceManager::DeferredUpload()
 		if (this_thread_id != GetCurrentThreadId()) { PROF_THREAD("X-Ray PPL Thread") }
 		pair.second->Load();
 	});
-#endif
 
 	Msg("texture loading time: %d", timer.GetElapsed_ms());
 }
@@ -427,19 +402,12 @@ void CResourceManager::DeferredUnload()
 	if (!RDEVICE.b_is_Ready)
 		return;
 
-#ifdef RAYLINK_DX12
-    auto textures = TextureSnapshot();
-    xr_parallel_foreach(textures.begin(), textures.end(), [](const ref_texture& texture)
-    {
-        texture->Unload();
-    });
-#else
 	xr_parallel_foreach(m_textures.begin(), m_textures.end(), [](auto& pair)
 	{
 		pair.second->Unload();
 	});
-#endif
 }
+#endif
 
 void CResourceManager::UnloadAllTexturesOnLevelUnload()
 {
@@ -447,7 +415,7 @@ void CResourceManager::UnloadAllTexturesOnLevelUnload()
 		return;
 
 #ifdef RAYLINK_DX12
-    auto owners = TextureSnapshot();
+    auto owners = textureRegistry.Snapshot();
 #else
     xrCriticalSectionGuard guard(creationGuard);
 #endif
@@ -599,11 +567,7 @@ void CResourceManager::Evict()
 
 void CResourceManager::EvictStalledTextures() {
 #ifdef RAYLINK_DX12
-  {
-    decltype(textureLoads.Collect()) completed;
-    xrCriticalSectionGuard guard(creationGuard);
-    completed = textureLoads.Collect();
-  }
+  textureRegistry.Collect();
 #endif
 #if defined(USE_DX11)
   if (!ps_r__tex_evict_enabled)

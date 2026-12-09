@@ -1,4 +1,5 @@
 #include "Programs.h"
+#include "../ShaderLoadTimings.h"
 #include <d3d12shader.h>
 #include <d3dcompiler.h>
 #include <new>
@@ -56,6 +57,7 @@ try
     if (!out) return E_POINTER;
     *out = nullptr;
     if (!data || !size || size > UINT_MAX || linkage) return E_INVALIDARG;
+    RL_SHADER_TIME(validation, validate);
     ComPtr<ID3D12ShaderReflection> reflection;
     HRESULT hr = D3DReflect(data, size, IID_PPV_ARGS(&reflection));
     if (FAILED(hr)) return hr;
@@ -69,7 +71,9 @@ try
     const UINT minor = D3D12_SHVER_GET_MINOR(desc.Version);
     if (D3D12_SHVER_GET_TYPE(desc.Version) != stage || (major != 4 && major != 5) || minor > 1)
         return E_INVALIDARG;
-    *out = new T(static_cast<const BYTE*>(data), size);
+    native::ShaderBindings bindings(*reflection.Get(), desc);
+    RL_SHADER_STOP(validation);
+    *out = new T(static_cast<const BYTE*>(data), size, std::move(bindings));
     return S_OK;
 }
 catch (const std::bad_alloc&) { return E_OUTOFMEMORY; }

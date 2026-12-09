@@ -603,6 +603,8 @@ static float halton(unsigned index, unsigned base)
     return value - 0.5f;
 }
 
+bool HistoryReset() { return s.reset; }
+
 HRESULT PrepareScene()
 {
     return s.fault;

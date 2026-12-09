@@ -1,12 +1,9 @@
 #include "stdafx.h"
-#include "../RayLinkFsr/Scene.h"
-#ifdef RAYLINK_DX12
-#include "../xrRenderDX12/Device.h"
-#endif
 #include "../../xrEngine/igame_persistent.h"
 #include "../../xrEngine/environment.h"
 
 #include "../xrRender/dxEnvironmentRender.h"
+#include "CombineStages.h"
 
 #define STENCIL_CULL 0
 
@@ -16,32 +13,7 @@ void CRenderTarget::DoAsyncScreenshot()
 	//	TODO: fox that later
 	if (RImplementation.m_bMakeAsyncSS)
 	{
-#ifdef RAYLINK_DX12
-		r4gpu::Resource* color = nullptr;
-		HW.pBaseRT->GetResource(&color);
-		HW.pContext->CopyResource(t_ss_async, color);
-		color->Release();
-#else
-		HRESULT hr;
-
-		//	HACK: unbind RT. CopyResourcess needs src and targetr to be unbound.
-		//u_setrt				( Device.dwWidth,Device.dwHeight,HW.pBaseRT,NULL,NULL,HW.pBaseZB);
-
-		//ID3DTexture2D *pTex = 0;
-		//if (RImplementation.o.dx10_msaa)
-		//	pTex = rt_Generic->pSurface;
-		//else
-		//	pTex = rt_Color->pSurface;
-
-
-		//HW.pDevice->CopyResource( t_ss_async, pTex );
-		ID3DTexture2D* pBuffer;
-		hr = HW.m_pSwapChain->GetBuffer(0, __uuidof( ID3D10Texture2D), (LPVOID*)&pBuffer);
-		// TODO: this won't work in DX11 with HDR due to texture format incompat
-		HW.pContext->CopyResource(t_ss_async, pBuffer);
-#endif
-
-
+		combine::screenshot(*this);
 		RImplementation.m_bMakeAsyncSS = false;
 	}
 }
@@ -52,12 +24,12 @@ void CRenderTarget::phase_combine()
 {
 	PIX_EVENT_C(phase_combine, dx10_marker_combine);
     PROF_EVENT("phase_combine");
-#ifdef RAYLINK_DX12
-    using dx12::native::Pass;
-    dx12::MarkPass(Pass::Lighting, true);
-#endif
+	combine::Timing pass(combine::Pass::Lighting);
 	
 	bool ssfx_PrevPos_Requiered = false;
+#ifdef RAYLINK_DX12
+	ssfx_PrevPos_Requiered = !Device.m_SecondViewport.IsSVPFrame() && lighting.contactHistory.NeedsDepth(Device.dwFrame);
+#endif
 
 	//	TODO: DX10: Remove half poxel offset
 	bool _menu_pp = g_pGamePersistent ? g_pGamePersistent->OnRenderPPUI_query() : false;
@@ -131,25 +103,15 @@ void CRenderTarget::phase_combine()
 			if (RImplementation.o.ssfx_ao && ps_ssfx_ao.y > 0)
 			{
 				ssfx_PrevPos_Requiered = true;
-#ifdef RAYLINK_DX12
-				dx12::MarkPass(Pass::Ambient, true);
-#endif
+				combine::Timing effect(combine::Pass::Ambient);
 				phase_ssfx_ao(); // [SSFX] - New AO Phase
-#ifdef RAYLINK_DX12
-				dx12::MarkPass(Pass::Ambient, false);
-#endif
 			}
 
 			if (RImplementation.o.ssfx_il && ps_ssfx_il.y > 0)
 			{
 				ssfx_PrevPos_Requiered = true;
-#ifdef RAYLINK_DX12
-				dx12::MarkPass(Pass::Indirect, true);
-#endif
+				combine::Timing effect(combine::Pass::Indirect);
 				phase_ssfx_il(); // [SSFX] - New IL Phase
-#ifdef RAYLINK_DX12
-				dx12::MarkPass(Pass::Indirect, false);
-#endif
 			}
 		}
 	}
@@ -286,8 +248,7 @@ void CRenderTarget::phase_combine()
 		*/
 
 		// Fill VB
-		float scale_X = float(RayLinkFsr::SceneWidth()) / float(TEX_jitter);
-		float scale_Y = float(RayLinkFsr::SceneHeight()) / float(TEX_jitter);
+		auto [scale_X, scale_Y] = combine::sceneExtent(float(TEX_jitter));
 
 		// Fill vertex buffer
 		FVF::TL* pv = (FVF::TL*)RCache.Vertex.Lock(4, g_combine->vb_stride, Offset);
@@ -355,15 +316,9 @@ void CRenderTarget::phase_combine()
 		}
 	}
 
-#ifdef RAYLINK_DX12
-    dx12::MarkPass(Pass::Lighting, false);
-    dx12::MarkPass(Pass::Reflections, true);
-#endif
+	pass.next(combine::Pass::Reflections);
 	//Copy previous rt
-	if (!RImplementation.o.dx10_msaa)
-		HW.pContext->CopyResource(rt_Generic_temp->pTexture->surface_borrow(), rt_Generic_0->pTexture->surface_borrow());
-	else
-		HW.pContext->CopyResource(rt_Generic_temp->pTexture->surface_borrow(), rt_Generic_0_r->pTexture->surface_borrow());
+	combine::saveScene(*this);
 
 	if (RImplementation.o.ssfx_ssr && !Device.m_SecondViewport.IsSVPFrame())
 	{
@@ -372,49 +327,7 @@ void CRenderTarget::phase_combine()
 		phase_ssfx_ssr(); // [SSFX] - New SSR Phase
 	}
 
-	// [SSFX] - Water SSR rendering
-	if (RImplementation.o.ssfx_water && !Device.m_SecondViewport.IsSVPFrame())
-	{
-#ifdef RAYLINK_DX12
-		dx12::MarkPass(Pass::Water, true);
-#endif
-		FLOAT ColorRGBA[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
-		HW.pContext->ClearRenderTargetView(rt_ssfx_temp->pRT, ColorRGBA);
-		HW.pContext->ClearRenderTargetView(rt_ssfx_temp2->pRT, ColorRGBA);
-
-		u_setrt(rt_ssfx_temp, 0, 0, 0);
-
-		float w = float(RayLinkFsr::SceneWidth());
-		float h = float(RayLinkFsr::SceneHeight());
-
-		// Render Scale
-		set_viewport_size(HW.pContext, w / ps_ssfx_water.x, h / ps_ssfx_water.x);
-
-		// Render Water SSR
-		RCache.set_xform_world(Fidentity);
-		RImplementation.GMBase.r_dsgraph_render_water_ssr();
-
-		// Restore Viewport
-		set_viewport_size(HW.pContext, w, h);
-
-		// An empty water list leaves the cleared source untouched. Reset history
-		// to the same color so reflections cannot survive a gap in visibility.
-#ifdef RAYLINK_DX12
-		if (RImplementation.GMBase.RGraph.mapWater.empty())
-			HW.pContext->ClearRenderTargetView(rt_ssfx_water->pRT, ColorRGBA);
-		else
-#endif
-			HW.pContext->CopyResource(rt_ssfx_water->pTexture->surface_borrow(), rt_ssfx_temp->pTexture->surface_borrow());
-
-		// Water SSR Blur
-		phase_ssfx_water_blur();
-
-		// Water waves
-		phase_ssfx_water_waves();
-#ifdef RAYLINK_DX12
-		dx12::MarkPass(Pass::Water, false);
-#endif
-	}
+	combine::water(*this);
 
 	if (!RImplementation.o.dx10_msaa)
 		u_setrt(rt_Generic_0, 0, 0, HW.pBaseZB);
@@ -445,10 +358,7 @@ void CRenderTarget::phase_combine()
 	// Update rt_Generic_temp ( rain and water )
 	if (RImplementation.o.ssfx_glass)
 	{
-		if (!RImplementation.o.dx10_msaa)
-			HW.pContext->CopyResource(rt_Generic_temp->pTexture->surface_borrow(), rt_Generic_0->pTexture->surface_borrow());
-		else
-			HW.pContext->CopyResource(rt_Generic_temp->pTexture->surface_borrow(), rt_Generic_0_r->pTexture->surface_borrow());
+		combine::saveScene(*this);
 	}
 
 	// Forward rendering
@@ -487,19 +397,9 @@ void CRenderTarget::phase_combine()
 	// Perform blooming filter and distortion if needed
 	RCache.set_Stencil(FALSE);
 
-	if (RImplementation.o.dx10_msaa)
-	{
-		// we need to resolve rt_Generic_1 into rt_Generic_1_r
-		HW.pContext->ResolveSubresource(rt_Generic_1->pTexture->surface_borrow(), 0,
-		                                rt_Generic_1_r->pTexture->surface_borrow(), 0, DXGI_FORMAT_R8G8B8A8_UNORM);
-		HW.pContext->ResolveSubresource(rt_Generic_0->pTexture->surface_borrow(), 0,
-		                                rt_Generic_0_r->pTexture->surface_borrow(), 0, DXGI_FORMAT_R8G8B8A8_UNORM);
-	}
+	combine::resolveScene(*this);
 
-#ifdef RAYLINK_DX12
-    dx12::MarkPass(Pass::Reflections, false);
-    dx12::MarkPass(Pass::Atmosphere, true);
-#endif
+	pass.next(combine::Pass::Atmosphere);
 	// for msaa we need a resolved color buffer - Holger
 	phase_bloom(); // HDR RT invalidated here
 
@@ -579,10 +479,7 @@ void CRenderTarget::phase_combine()
 		phase_3DSSReticle(); // Redotix99: for 3D Shader Based Scopes
 	}
 
-#ifdef RAYLINK_DX12
-    dx12::MarkPass(Pass::Atmosphere, false);
-    dx12::MarkPass(Pass::Blur, true);
-#endif
+	pass.next(combine::Pass::Blur);
 	//Compute blur textures
 	if (!Device.m_SecondViewport.IsSVPFrame()) // Temp fix for blur buffer and SVP
 	{
@@ -603,10 +500,7 @@ void CRenderTarget::phase_combine()
 		phase_pp_bloom();
 	}
 	
-#ifdef RAYLINK_DX12
-    dx12::MarkPass(Pass::Blur, false);
-    dx12::MarkPass(Pass::Final, true);
-#endif
+	pass.next(combine::Pass::Final);
 	if (ps_r2_ls_flags.test(R2FLAG_DOF))
 	{
 		PIX_EVENT(phase_dof);
@@ -640,25 +534,7 @@ void CRenderTarget::phase_combine()
 		phase_fakescope(); //crookr
 	}
 
-#ifdef RAYLINK_DX12
-    dx12::MarkPass(Pass::Antialias, true);
-#endif
-    //SMAA
-	if (!RayLinkFsr::Temporal() && ps_smaa_quality)
-	{
-        //PIX_EVENT(SMAA);
-        phase_smaa();
-        RCache.set_Stencil(FALSE);
-    }    
-	
-	if (!RayLinkFsr::Temporal() && RImplementation.o.ssfx_taa && ps_ssfx_taa.x > 0)
-	{
-		phase_ssfx_taa();
-	}
-
-#ifdef RAYLINK_DX12
-    dx12::MarkPass(Pass::Antialias, false);
-#endif
+	combine::antialias(*this);
 	if (ssfx_PrevPos_Requiered)
 		HW.pContext->CopyResource(rt_ssfx_prevPos->pTexture->surface_borrow(), rt_Position->pTexture->surface_borrow());
 
@@ -670,18 +546,7 @@ void CRenderTarget::phase_combine()
 	// HOLGER - HACK
 	PP_Complex = TRUE;
 
-	// Combine everything + perform AA
-	if (RImplementation.o.dx10_msaa)
-	{
-		if (PP_Complex) u_setrt(rt_Generic, 0, 0, HW.pBaseZB); // LDR RT
-		else u_setrt(RayLinkFsr::SceneWidth(), RayLinkFsr::SceneHeight(), HW.pBaseRT,NULL,NULL, HW.pBaseZB);
-	}
-	else
-	{
-		if (PP_Complex) u_setrt(rt_Color, 0, 0, HW.pBaseZB); // LDR RT
-		else u_setrt(RayLinkFsr::SceneWidth(), RayLinkFsr::SceneHeight(), HW.pBaseRT,NULL,NULL, HW.pBaseZB);
-	}
-	//. u_setrt				( Device.dwWidth,Device.dwHeight,HW.pBaseRT,NULL,NULL,HW.pBaseZB);
+	combine::bindOutput(*this, PP_Complex != FALSE);
 	RCache.set_CullMode(CULL_NONE);
 	RCache.set_Stencil(FALSE);
 
@@ -702,8 +567,7 @@ void CRenderTarget::phase_combine()
 			Fvector4 uv6;
 		};
 
-		float _w = float(RayLinkFsr::SceneWidth());
-		float _h = float(RayLinkFsr::SceneHeight());
+		auto [_w, _h] = combine::sceneExtent();
 		float ddw = 1.f / _w;
 		float ddh = 1.f / _h;
 		p0.set(.5f / _w, .5f / _h);
@@ -793,17 +657,7 @@ void CRenderTarget::phase_combine()
 	}
 	RCache.set_Stencil(FALSE);
 
-	if (RImplementation.o.dx11_hdr10) {
-		// TODO: we should be able to avoid a copy if both are enabled
-		if (ps_r4_hdr10_bloom_on) {
-			HW.pContext->CopyResource(rt_Generic_0->pTexture->surface_borrow(), rt_Color->pTexture->surface_borrow());
-			phase_hdr10_bloom(); // samples from rt_Generic_0, writes to rt_Color
-		}
-		if (ps_r4_hdr10_flare_on) {
-			HW.pContext->CopyResource(rt_Generic_0->pTexture->surface_borrow(), rt_Color->pTexture->surface_borrow());
-			phase_hdr10_lens_flare(); // samples from rt_Generic_0, writes to rt_Color
-		}
-	}
+	combine::hdr(*this);
 
 	//	if FP16-BLEND !not! supported - draw flares here, overwise they are already in the bloom target
 	/* if (!RImplementation.o.fp16_blend)*/
@@ -814,13 +668,8 @@ void CRenderTarget::phase_combine()
 	if (PP_Complex)
 	{
 		PIX_EVENT_C(phase_pp, dx10_marker_post);
-#ifdef RAYLINK_DX12
-		dx12::MarkPass(Pass::Post, true);
-#endif
+		combine::Timing effect(combine::Pass::Post);
 		phase_pp();
-#ifdef RAYLINK_DX12
-		dx12::MarkPass(Pass::Post, false);
-#endif
 	}
 
 	//	Re-adapt luminance
@@ -872,8 +721,8 @@ void CRenderTarget::phase_combine()
 	/*
 	if (0)		{
 		u32		C					= color_rgba	(255,255,255,255);
-		float	_w					= float(RayLinkFsr::SceneWidth())/3;
-		float	_h					= float(RayLinkFsr::SceneHeight())/3;
+		float	_w					= float(Device.dwWidth)/3;
+		float	_h					= float(Device.dwHeight)/3;
 
 		// draw light-spheres
 #ifdef DEBUG
@@ -935,9 +784,6 @@ void CRenderTarget::phase_combine()
 	dbg_spheres.clear	();
 	dbg_lines.clear		();
 	dbg_planes.clear	();
-#endif
-#ifdef RAYLINK_DX12
-    dx12::MarkPass(Pass::Final, false);
 #endif
 }
 

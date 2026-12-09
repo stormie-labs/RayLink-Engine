@@ -40,13 +40,20 @@ private:
 
 namespace detail
 {
-// A buffer starts each execution in COMMON. Promoted reads can accumulate
+// Default buffers start each execution in COMMON. Promoted reads can accumulate
 // without barriers. A subsequent write must transition from their union.
 // After an explicit transition to a read state, further promotion is unavailable.
 struct BufferAccess
 {
     D3D12_RESOURCE_STATES current = D3D12_RESOURCE_STATE_COMMON;
     bool promotable = true;
+
+    void Begin(bool upload)
+    {
+        // Upload heaps stay in GENERIC_READ for the allocation's lifetime.
+        current = upload ? D3D12_RESOURCE_STATE_GENERIC_READ : D3D12_RESOURCE_STATE_COMMON;
+        promotable = !upload;
+    }
 
     bool Change(D3D12_RESOURCE_STATES target)
     {
@@ -71,6 +78,8 @@ class Buffer final : public Resource
 {
 public:
     ID3D12Resource* Native() const override { return active.storage.Get(); }
+    D3D12_GPU_VIRTUAL_ADDRESS Address() const { return active.address; }
+    UINT64 AllocationSize() const { return active.size; }
     bool ShaderReadable() const override { return (desc.BindFlags & D3D11_BIND_SHADER_RESOURCE) != 0; }
     void GetDesc(D3D11_BUFFER_DESC* out) const { if (out) *out = desc; }
     UINT64 Generation() const { return generation; }
@@ -83,11 +92,23 @@ public:
 
 private:
     friend class Resources;
+    friend class Context;
+    // Called only on an open list for vertex, index or constant reads. The
+    // batch pins this allocation. Copies and writes update access.current.
+    HRESULT BindStreamOnList(Recorder& rec, D3D12_RESOURCE_STATES target)
+    {
+        if (batch == rec.Generation() && (access.current & target) == target) return S_OK;
+        return Transition(rec, target);
+    }
     explicit Buffer(const D3D11_BUFFER_DESC& d) : Resource(D3D11_RESOURCE_DIMENSION_BUFFER), desc(d) {}
     HRESULT Rename(Recorder&);
     struct Allocation
     {
+        // Address and padded size follow the resource through capture and DISCARD.
+        HRESULT Create(ID3D12Device*, const D3D11_BUFFER_DESC&);
         Microsoft::WRL::ComPtr<ID3D12Resource> storage;
+        D3D12_GPU_VIRTUAL_ADDRESS address{};
+        UINT64 size{};
         UINT64 busyUntil{};
     } active;
     std::vector<Allocation> spare;

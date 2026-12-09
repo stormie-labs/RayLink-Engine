@@ -441,8 +441,6 @@ bool key_from_hex(const std::string& hex, PlayerKey& out);
 // A key line that still holds the key itself (a save from before) gets the key's digest in its place; every other
 // line stays as it is. true if `ini` was changed.
 bool migrate_key_value(std::string& ini);
-// CRC32 (IEEE) used by blob transfer, exposed for tests.
-uint32_t crc32(const void* data, size_t size, uint32_t seed = 0);
 
 // R1 I4, R2 I4: the host's gate for JoinRequest. A join costs the host a full world save, written and read back on
 // the main thread, and a blob of tens of MB: one join in flight per peer (from its admission to its WorldLoaded),

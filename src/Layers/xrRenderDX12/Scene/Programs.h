@@ -1,5 +1,7 @@
 #pragma once
 #include "Object.h"
+#include "../Native/Layout.h"
+#include <utility>
 #include <d3d11.h>
 #include <string>
 #include <vector>
@@ -24,13 +26,16 @@ private:
 class Shader : public ProgramObject
 {
 public:
+    const native::ShaderBindings& Bindings() const { return bindings_; }
     D3D12_SHADER_BYTECODE Bytes() const { return {code.data(), code.size()}; }
 
 protected:
-    Shader(const BYTE* data, SIZE_T size) : code(data, data + size) {}
+    Shader(const BYTE* data, SIZE_T size, native::ShaderBindings bindings)
+        : code(data, data + size), bindings_(std::move(bindings)) {}
 
 private:
     const std::vector<BYTE> code;
+    const native::ShaderBindings bindings_;
 };
 
 class VertexShader final : public Shader { friend class Programs; using Shader::Shader; };

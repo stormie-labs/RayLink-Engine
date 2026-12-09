@@ -1,7 +1,13 @@
 #pragma once
 
 #include "CanopyShader.h"
+#include "ContactShader.h"
+#include "LodMotion.h"
+#include "ImplMotion.h"
+#include "DetailMotion.h"
+#include "SurfacePayload.h"
 #include <bcrypt.h>
+#include <utility>
 #include <string>
 #include <string_view>
 
@@ -19,9 +25,8 @@ inline std::string PixelRuleName(std::string_view name, int sample)
     return std::string(name.substr(0, name.find('('))) + ".ps.dx12";
 }
 
-inline bool MatchesShaderDigest(std::string_view source, std::string_view digest)
+inline std::string ShaderDigest(std::string_view source)
 {
-    if (digest.size() != 64) return false;
     std::string normalized;
     normalized.reserve(source.size());
     for (size_t i = 0; i < source.size(); ++i)
@@ -37,15 +42,41 @@ inline bool MatchesShaderDigest(std::string_view source, std::string_view digest
         BCryptFinishHash(hash, bytes, sizeof(bytes), 0) == 0;
     if (hash) BCryptDestroyHash(hash);
     if (algorithm) BCryptCloseAlgorithmProvider(algorithm, 0);
-    if (!valid) return false;
+    if (!valid) return {};
     constexpr char hex[] = "0123456789abcdef";
+    std::string digest(64, '0');
     for (size_t i = 0; i < sizeof(bytes); ++i)
-        if (digest[2*i] != hex[bytes[i] >> 4] || digest[2*i+1] != hex[bytes[i] & 15])
-            return false;
-    return true;
+    {
+        digest[2*i] = hex[bytes[i] >> 4];
+        digest[2*i+1] = hex[bytes[i] & 15];
+    }
+    return digest;
 }
 
-// A rule contains the LF-normalized SHA-256 followed by one literal unused
+inline bool MatchesShaderDigest(std::string_view source, std::string_view digest)
+{
+    return digest.size() == 64 && ShaderDigest(source) == digest;
+}
+
+// Different packs can share the same unused input. Check every entry even
+// after a match so a malformed rule never changes the compiled shader.
+inline bool MatchesPixelSource(std::string_view source, std::string_view variants)
+{
+    const auto actual = ShaderDigest(source);
+    bool matched = false;
+    for (;;)
+    {
+        const auto comma = variants.find(',');
+        const auto digest = variants.substr(0, comma);
+        if (digest.size() != 64 || digest.find_first_not_of("0123456789abcdef") != digest.npos)
+            return false;
+        matched = matched || digest == actual;
+        if (comma == variants.npos) return matched;
+        variants.remove_prefix(comma + 1);
+    }
+}
+
+// A rule contains comma-separated LF-normalized SHA-256 values followed by one literal unused
 // float4 input declaration. Only its width may change. Empty means no match.
 inline std::string AdaptPixelShader(std::string_view source, std::string_view rule)
 {
@@ -66,7 +97,7 @@ inline std::string AdaptPixelShader(std::string_view source, std::string_view ru
     const auto name = field.substr(start, end - start);
     const auto pos = source.find(field);
     if (pos == source.npos || source.find(name) != pos + start ||
-        source.find(name, pos + end) != source.npos || !MatchesShaderDigest(source, digest))
+        source.find(name, pos + end) != source.npos || !MatchesPixelSource(source, digest))
         return {};
 
     std::string corrected(source);
@@ -123,7 +154,8 @@ static float3x4 rl_world;
 // at the very end. Keep the wrapper's defines, validating every link before
 // using the adapted base. Unknown variants retain the normal compiler path.
 template<class Read>
-std::string AdaptVertexShader(std::string file, std::string_view source, Read read, bool canopy = CanopyEnabled())
+std::string AdaptVertexShader(std::string file, std::string_view source, Read read, bool canopy = CanopyEnabled(),
+    const bool* opened = nullptr)
 {
     std::string prefix, storage;
     for (unsigned depth = 0; depth <= 2; ++depth)
@@ -131,6 +163,14 @@ std::string AdaptVertexShader(std::string file, std::string_view source, Read re
         const auto rule = read(file + ".dx12");
         auto text = std::string_view(rule);
         while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) text.remove_suffix(1);
+        if (depth == 0 && text.empty() && opened && *opened) return {};
+        if (depth == 0 && text.substr(0, 9) == "surface1 ")
+            return AdaptSurfacePayload(file, source, text, read);
+        if (depth == 0 && (text.empty() || text.substr(0, 8) == "canopy1 "))
+        {
+            auto result = AdaptTreeSurface(file, source, text, read, canopy);
+            if (!result.empty()) return result;
+        }
         const auto split = text.find_first_of("\r\n");
         if (split == text.npos)
         {
@@ -158,5 +198,119 @@ std::string AdaptVertexShader(std::string file, std::string_view source, Read re
         source = storage;
     }
     return {};
+}
+
+// Keep the replacement alive until compilation finishes. An explicit rule
+// takes priority even when empty, unreadable after opening, or incompatible.
+struct ShaderReplacement
+{
+    std::string source;
+    std::string rule;
+};
+
+template<class Files>
+ShaderReplacement SelectShader(Files& files, const char* base, std::string_view name,
+    std::string_view extension, int sample, std::string_view source)
+{
+    const bool vertex = extension == "vs";
+    if (!vertex && extension != "ps") return {};
+
+    bool opened = false;
+    bool surfaceRule = false;
+    auto read = [&](const std::string& file) {
+        const auto path = base + file;
+        auto* input = files.r_open("$game_shaders$", path.c_str());
+        if (!input) return std::string{};
+        struct Close
+        {
+            Files& fs;
+            decltype(input) reader;
+            ~Close() { fs.r_close(reader); }
+        } close{files, input};
+        opened = true;
+        if (file.size() >= 13 && file.compare(file.size()-13, 13, ".dx12.surface") == 0)
+            surfaceRule = true;
+        const auto size = input->length();
+        if (size <= 0) return std::string{};
+        return std::string(static_cast<const char*>(input->pointer()), size_t(size));
+    };
+
+    auto exists = [&](const char* file) {
+        const auto path = std::string(base) + file;
+        auto* input = files.r_open("$game_shaders$", path.c_str());
+        if (!input) return false;
+        files.r_close(input);
+        return true;
+    };
+    const auto file = vertex ? std::string(name.substr(0, name.find('('))) + ".vs" : PixelRuleName(name, sample);
+    if ((file == DetailStill || file == DetailWave || file == DetailPixelRule) &&
+        !exists("deffer_detail_s_flat.vs.dx12") && !exists("deffer_detail_w_flat.vs.dx12") && !exists(DetailPixelRule))
+    {
+        auto result = AdaptDetailMotion(file, source, read);
+        return {std::move(result), opened ? DetailMotionRule : ""};
+    }
+    constexpr auto branchPSRule = "deffer_tree_branch_aref_bump_db-hq.ps.dx12";
+    if ((vertex ? file == BranchVertex : file == branchPSRule) &&
+        !exists("deffer_tree_branch_bump_d-hq.vs.dx12") && !exists(branchPSRule))
+    {
+        auto result = AdaptBranchVariation(vertex, source, read);
+        return {std::move(result), surfaceRule ? BranchRule : ""};
+    }
+    ShaderReplacement replacement;
+    if (vertex)
+    {
+        replacement.source = AdaptVertexShader(file, source, read, CanopyEnabled(), &opened);
+        const bool primaryOpened = opened;
+        if (file == "deffer_impl_flat.vs" || file == "deffer_impl_flat_d.vs" || file == "deffer_base_flat.vs")
+        {
+            auto impl = AdaptImplVertex(file, source, read, exists);
+            if (!impl.empty() && (file == "deffer_impl_flat.vs" || replacement.source.empty()))
+                return {std::move(impl), file == "deffer_impl_flat_d.vs"
+                    ? "deffer_impl_flat_d.ps.dx12" : "deffer_impl_flat.ps.dx12"};
+            opened = primaryOpened;
+        }
+        if (!opened && file == "lod.vs")
+        {
+            // Match both stages together. A packaged vertex blob may predate
+            // the motion outputs even when the loose vertex source is current.
+            const auto rule = read("lod.ps.dx12");
+            auto dependency = [&](const char* path) {
+                return std::string_view(path) == "lod.vs" ? std::string(source) : read(path);
+            };
+            if (!rule.empty() && !AdaptLodMotion(read("lod.ps"), rule, dependency).empty())
+                return {std::string(source), "lod.ps.dx12"};
+            return {};
+        }
+    }
+    else
+    {
+        const auto rule = read(file);
+        if (file == "lod.ps.dx12" && rule.compare(0, 10, "lod_motion") == 0)
+        {
+            if (!exists("lod.vs.dx12")) replacement.source = AdaptLodMotion(source, rule, read);
+        }
+        else if (rule.compare(0, 11, "impl_motion") == 0)
+            replacement.source = AdaptImplMotion(file, source, rule, read, exists);
+        else
+            replacement.source = AdaptPixelShader(source, rule);
+        // Keep the original two-line rule readable by older builds. Additional
+        // packs may opt into that same declaration by digest only.
+        const auto split = rule.find_first_of("\r\n");
+        if (replacement.source.empty() && split == 64)
+        {
+            auto variants = read(file + ".variants");
+            if (!variants.empty() && variants.back() == '\n') variants.pop_back();
+            if (!variants.empty() && variants.back() == '\r') variants.pop_back();
+            if (!variants.empty() && variants.find_first_of("\r\n") == variants.npos)
+                replacement.source = AdaptPixelShader(source,
+                    rule.substr(0, split) + "," + variants + rule.substr(split));
+        }
+    }
+    const bool explicitRule = opened;
+    if (!vertex && !explicitRule && replacement.source.empty())
+        replacement.source = AdaptContactShader(file, source, read);
+    if (explicitRule || !replacement.source.empty())
+        replacement.rule = vertex ? file + (surfaceRule ? ".dx12.surface" : ".dx12") : file;
+    return replacement;
 }
 }

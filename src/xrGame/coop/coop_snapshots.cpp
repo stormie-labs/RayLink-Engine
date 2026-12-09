@@ -4,6 +4,7 @@
 #include "coop_entities_impl.h"
 #include "attachable_item.h"
 #include "coop_manager.h"
+#include "coop_debug.h"
 #include "coop_net.h"
 #include "coop_join.h"
 #include "coop_world.h"
@@ -82,6 +83,7 @@ constexpr size_t kSnapshotHeader = 6; // u32 time, u16 entries
 constexpr size_t kSnapshotCountAt = 4;
 
 u64 g_last_snapshot = 0;
+#include "coop_snapshot_audience.inl"
 // PERF-3: the creature-type objects of the level (on_object_spawn / on_object_destroy), which a round reads in the order of the
 // level's object list instead of walking every object (xrCoop/coop_puppet_index.h). The objects of a round and of a check's walk
 // over every object (their capacity is kept); the session's rounds, the creatures they wrote, the checks of the list against
@@ -558,14 +560,15 @@ void walk_round_objects(xr_vector<CGameObject*>& out)
 // over every object (one walk every ~10 s). A difference is a line (kListLines in a session), a count in coop_status, and the
 // list is made again from the level's object list (every creature-type object, in its walk), so the round writes the walk's
 // objects.
-void check_puppet_list()
+// True only when g_round_objects already holds the verified order for this round.
+bool check_puppet_list()
 {
 	select_round_objects(g_round_objects);
 	walk_round_objects(g_walk_objects);
 	++g_list_checks;
 	const size_t at = puppet_index::first_difference(g_round_objects, g_walk_objects);
 	if (at == puppet_index::kSame)
-		return;
+		return true;
 	++g_list_differs;
 	if (g_list_lines < kListLines)
 	{
@@ -578,6 +581,7 @@ void check_puppet_list()
 	}
 	g_puppet_list.clear();
 	walk_level_creatures([](CGameObject* obj) { g_puppet_list.add(obj); });
+	return false;
 }
 
 } // namespace
@@ -612,8 +616,8 @@ void host_send_snapshots()
 		++costs.snapshot_skips;
 		return;
 	}
-	if (g_snapshot_rounds++ % kListCheckEvery == 0)
-		check_puppet_list(); // PERF-3: the list against the walk over every object, before the clock starts
+	const SnapshotProbe audience;
+	const bool verified = g_snapshot_rounds++ % kListCheckEvery == 0 && check_puppet_list();
 	const frame_costs::Scope cost(costs, frame_costs::Part::Snapshots);
 
 	// The packet is written in place: its header first, the count patched in when it goes.
@@ -640,7 +644,8 @@ void host_send_snapshots()
 	Writer& entry = g_snapshot_entry;
 	// PERF-3: the creatures from their list, in the order of the walk over every object that a round had before (the same
 	// objects in the same order: xrCoop/coop_puppet_index.h; check_puppet_list compares them every kListCheckEvery-th round).
-	select_round_objects(g_round_objects);
+	if (!verified)
+		select_round_objects(g_round_objects);
 	g_snapshot_entries += g_round_objects.size();
 	for (CGameObject* obj : g_round_objects)
 	{
@@ -677,6 +682,7 @@ void host_send_snapshots()
 			flush();
 	}
 	flush();
+	audience.finish();
 }
 
 namespace
@@ -1017,6 +1023,7 @@ bool drive_mirror(CGameObject* obj, mirror_pose::Book& book)
 
 void reset_snapshots()
 {
+	g_audience = {};
 	g_tracks.clear();
 	g_last_snapshot = 0;
 	g_pose_fallbacks = 0;
@@ -1035,6 +1042,7 @@ void reset_snapshots()
 
 void print_snapshot_status()
 {
+	print_snapshot_audience();
 	::Msg("[coop]   NPC snapshot rounds (PERF-3): %llu built, %llu creatures written (%.1f a round); %u creatures listed "
 	      "(%llu reorders); %llu checks of the list against the walk over every object, %llu differed",
 	    g_snapshot_rounds, g_snapshot_entries,

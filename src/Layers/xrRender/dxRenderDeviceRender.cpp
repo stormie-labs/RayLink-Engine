@@ -48,7 +48,7 @@ void dxRenderDeviceRender::OnDeviceDestroy(BOOL bKeepTextures)
 	m_SelectionShader.destroy();
 
 #ifdef RAYLINK_DX12
-    Resources->DrainTextureLoads();
+    Resources->textureRegistry.Drain();
 #endif
 	Resources->OnDeviceDestroy(bKeepTextures);
 	RCache.OnDeviceDestroy();
@@ -62,7 +62,7 @@ void dxRenderDeviceRender::ValidateHW()
 void dxRenderDeviceRender::DestroyHW()
 {
 #ifdef RAYLINK_DX12
-    if (Resources) Resources->DrainTextureLoads();
+    if (Resources) Resources->textureRegistry.Drain();
 #endif
 	xr_delete(Resources);
 	HW.DestroyDevice();
@@ -294,7 +294,7 @@ void dxRenderDeviceRender::ResourcesDeferredUnload()
 void dxRenderDeviceRender::ResourcesPrefetchCreateTexture(LPCSTR name)
 {
 #ifdef RAYLINK_DX12
-    Resources->PrefetchTexture(name);
+    Resources->textureRegistry.Prefetch(name);
 #else
 	Resources->_CreateTexture(name);
 #endif

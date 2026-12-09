@@ -43,14 +43,11 @@
 
 #include "CustomHUD.h"
 #include "EngineThreading.h"
-#include "frame_trace_scope.h"
-#ifdef RAYLINK_DX12
-#include "frame_trace_output.h"
-#endif
 #include "../xrGame/script_sound_deferred.h" // coop: release collected sounds at the task joins
 #include "cursor_policy.h" // Anomaly Coop: free cursor in windowed menus
 #include "../xrCoop/coop_device_rules.h" // Anomaly Coop: the pause at the start honours g_always_active
 #include "IGame_Level.h"
+#include "frame_measurements.h"
 
 extern u32 g_screenmode; // Anomaly Coop: used by the pause at the start (End)
 
@@ -395,6 +392,7 @@ void CRenderDevice::on_idle()
 
 	if (g_loading_events.size())
 	{
+		frame_measurements::Loading();
 		{
 			PROF_EVENT("Loading...");
 			if (g_loading_events.front()())
@@ -405,9 +403,7 @@ void CRenderDevice::on_idle()
 		return;
 	}
 
-#ifdef RAYLINK_DX12
-	dx12::trace::BeginFrame();
-#endif
+	frame_measurements::Begin([this] { return b_is_Active && !dwPrecacheFrame && g_bLoaded && !Paused() && !IsMainMenuActive(); });
 
 	if (!Device.dwPrecacheFrame && !g_SASH.IsBenchmarkRunning() && g_bLoaded)
 	{
@@ -550,6 +546,7 @@ void CRenderDevice::on_idle()
 	// A background launch can miss WA_INACTIVE after creation initializes the cursor flag.
 	const bool focused = !g_dedicated_server && m_hWnd && GetForegroundWindow() == m_hWnd && !IsIconic(m_hWnd);
 	const int cap = frame_limiter::effective_cap(focused, ps_framelimiter, ps_background_framelimiter);
+	if (dx12::compare::run) dx12::compare::run->RecordPacing(focused, cap);
 #else
 	const int cap = ps_framelimiter;
 #endif
@@ -568,6 +565,7 @@ void CRenderDevice::on_idle()
 		}
 
 #ifdef RAYLINK_DX12
+		RL_FRAME_SPAN(Limit);
 		static frame_limiter::Timer timer;
 		frame_limiter::wait<std::chrono::steady_clock>(last_limited_frame, rr, timer, focused);
 #else
@@ -643,6 +641,7 @@ void CRenderDevice::on_idle()
 		{
 #ifdef RAYLINK_DX12
 			PROF_EVENT("Map server tick sleep");
+			RL_FRAME_SPAN(ServerWait);
 #endif
 			Sleep(DSUpdateDelta - FrameTime);
 		}
@@ -651,12 +650,11 @@ void CRenderDevice::on_idle()
 	{
 #ifdef RAYLINK_DX12
 		PROF_EVENT("Inactive sleep");
+		RL_FRAME_SPAN(Inactive);
 #endif
 		Sleep(1);
 	}
-#ifdef RAYLINK_DX12
-	dx12::trace::EndFrame(dwFrame);
-#endif
+	frame_measurements::End(dwFrame);
 }
 
 #ifdef INGAME_EDITOR

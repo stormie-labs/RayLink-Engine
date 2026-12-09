@@ -27,6 +27,11 @@ inline void Save()
         fprintf(file, ",%s_queue,%s_start,%s_end,%s_tid", part, part, part, part);
     for (auto pass : passes)
         fprintf(file, ",%s_start,%s_end,%s_gpu_us", pass, pass, pass);
+    fputs(",opaque_static_packets,opaque_static_sort_us,opaque_static_record_us"
+          ",opaque_dynamic_packets,opaque_dynamic_sort_us,opaque_dynamic_record_us"
+          ",opaque_sort_waits,opaque_sort_wait_us,opaque_pso_creates,opaque_pso_create_us,opaque_pso_max_us"
+          ",opaque_draw_commands,opaque_target_prepares,opaque_target_binds,opaque_pso_selects,opaque_pso_binds", file);
+    sun_work::Header(file);
     fputc('\n', file);
     for (unsigned i = 0; i < capacity; ++i)
     {
@@ -38,6 +43,16 @@ inline void Save()
             fprintf(file, ",%llu,%llu,%llu,%lu", part.queued, part.start, part.end, part.thread);
         for (unsigned j = 0; j < unsigned(native::Pass::Count); ++j)
             fprintf(file, ",%llu,%llu,%.0f", row.passes[j].start, row.passes[j].end, row.gpu.us[j]);
+        const auto& work = row.opaque;
+        const auto count = [&](long long value) { return work.measured ? value : -1LL; };
+        const auto us = [&](long long ns) { return count((ns + 500) / 1000); };
+        for (const auto* queue : { &work.statics, &work.dynamics })
+            fprintf(file, ",%lld,%lld,%lld", count(queue->packets), us(queue->sortNs), us(queue->recordNs));
+        fprintf(file, ",%lld,%lld,%lld,%lld,%lld", count(work.waits), us(work.waitNs),
+            count(work.creates), us(work.createNs), us(work.maxCreateNs));
+        fprintf(file, ",%lld,%lld,%lld,%lld,%lld", count(work.drawCommands), count(work.targetPrepares),
+            count(work.targetBinds), count(work.psoSelects), count(work.psoBinds));
+        sun_work::Write(file, row.sun);
         fputc('\n', file);
     }
     const bool failed = ferror(file) != 0;
