@@ -68,6 +68,10 @@ inline constexpr Msg kLinkMessages[] = {
 	Msg::LoadWait, Msg::LoadReady, // coop_join: the simultaneous load
 	// The server's debug reaches the host player as every client (docs/DEBUG_DESIGN.md §B.3); his half sets his flags
 	Msg::DebugState, // coop_debug
+	// Voice relays and the host player's own loopback use the same local channel as remote clients
+	Msg::VoiceFrame, // coop_voice
+	Msg::VoiceRadioState,
+	Msg::VoiceRadioSync,
 };
 
 // The game's gate of the link (LocalLink::set_gate): the world server sends the host player only these messages over the

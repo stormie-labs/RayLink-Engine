@@ -244,6 +244,11 @@ LUA_API int  (lua_status) (lua_State *L);
 /* neXt-Ray: the finalize phase's finalizers for up to data microseconds (the main thread, at a safe point; call it
    inside lua_cpcall). LUA_GCXRSTEP leaves them: it returns 2 while they wait. Returns the steps done */
 #define LUA_GCXRFINALIZE	106
+/* neXt-Ray: current collector debt in KiB, saturated at INT_MAX */
+#define LUA_GCXRDEBTKB		107
+/* RayLink: run a background GC slice up to this many microseconds between GC steps.
+   Same completion results as LUA_GCXRSTEP. A single indivisible step may overrun. */
+#define LUA_GCXRTIMEDSTEP	108
 
 LUA_API int (lua_gc) (lua_State *L, int what, int data);
 /* neXt-Ray: where L runs (the compiled trace's function or the interpreter's frames), for crash and hang reports */

@@ -543,6 +543,7 @@ void CLocatorAPI::unload_archive(CLocatorAPI::archive& A)
 
 bool CLocatorAPI::load_all_unloaded_archives()
 {
+	FS_FILES_GUARD;
 	xrSRWLockGuard guard(m_files_lock);
 	archives_it it = m_archives.begin();
 	archives_it it_e = m_archives.end();
@@ -2108,6 +2109,7 @@ bool CLocatorAPI::path_exist(LPCSTR path)
 
 FS_Path* CLocatorAPI::append_path(LPCSTR path_alias, LPCSTR root, LPCSTR add, BOOL recursive)
 {
+	FS_FILES_GUARD;
 	VERIFY(root/**&&root[0]/**/);
 	VERIFY(false == path_exist(path_alias));
 	FS_Path* P = xr_new<FS_Path>(root, add, LPCSTR(0), LPCSTR(0), 0);
@@ -2177,6 +2179,7 @@ void CLocatorAPI::set_file_age(LPCSTR nm, u32 age)
 void CLocatorAPI::rescan_path(LPCSTR full_path, BOOL bRecurse)
 {
 	FS_FILES_GUARD;
+	xrSRWLockGuard guard(m_files_lock);
 	file desc;
 	desc.name = full_path;
 	files_it I = m_files.lower_bound(desc);
@@ -2204,7 +2207,8 @@ void CLocatorAPI::rescan_path(LPCSTR full_path, BOOL bRecurse)
 
 void CLocatorAPI::rescan_pathes()
 {
-	xrSRWLockGuard guard(m_files_lock);
+	// Readers take the recursive guard before the index lock. Each path takes the index lock for its update.
+	FS_FILES_GUARD;
 	m_Flags.set(flNeedRescan, FALSE);
 	for (PathPairIt p_it = pathes.begin(); p_it != pathes.end(); p_it++)
 	{

@@ -191,6 +191,10 @@ const char* msg_name(Msg type)
 	case Msg::VehicleInput: return "VehicleInput";
 	case Msg::VehicleState: return "VehicleState";
 	case Msg::VoiceFrame: return "VoiceFrame";
+	case Msg::VoiceRadioState: return "VoiceRadioState";
+	case Msg::VoiceRadioTrunk: return "VoiceRadioTrunk";
+	case Msg::VoiceRadioDelivery: return "VoiceRadioDelivery";
+	case Msg::VoiceRadioSync: return "VoiceRadioSync";
 	}
 
 	// Unknown value: format into a small rotating buffer so several calls can live in one log line.
@@ -330,6 +334,9 @@ MsgSender msg_sender(Msg type)
 	case Msg::Tunnel: // both ways over the trunk; the host's process takes it from its bridge only
 	case Msg::ScriptEvent:
 	case Msg::VoiceFrame: return MsgSender::Either;
+	case Msg::VoiceRadioState: return MsgSender::ClientOnly;
+	case Msg::VoiceRadioDelivery:
+	case Msg::VoiceRadioSync: return MsgSender::HostOnly;
 
 	// What a map server's bridge sends to the host's process
 	case Msg::LevelSnapshot:
@@ -337,6 +344,7 @@ MsgSender msg_sender(Msg type)
 	case Msg::LevelXferUp:
 	case Msg::LevelHash:
 	case Msg::LevelJournal: // the map server's facts, in order
+	case Msg::VoiceRadioTrunk:
 	case Msg::MapServerState: return MsgSender::TrunkOnly;
 
 	case Msg::ContentRules: return MsgSender::HostOnly;

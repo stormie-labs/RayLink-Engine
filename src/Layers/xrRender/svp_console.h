@@ -162,6 +162,7 @@ extern ECORE_API float ps_r__svp_exposure_bias;
 extern ECORE_API int ps_r__svp_light_capture;
 extern ECORE_API int ps_r__svp_npc_detail;
 extern ECORE_API int ps_r__svp_thermal_sim;
+extern ECORE_API int ps_r__svp_lens_shooter_hip;
 extern ECORE_API float ps_r__svp_twilight;
 extern ECORE_API float ps_r__svp_parallax;
 extern ECORE_API float ps_r__svp_near_blur;

@@ -382,13 +382,12 @@ void CTexture::apply_load(u32 dwStage)
 #ifdef DEBUG
             Msg("* [TexReload] queued: %s", cName.c_str());
 #endif // DEBUG
-            CTexture* self = this;
-            static DWORD this_thread_id = 0;
-            this_thread_id = GetCurrentThreadId();
-            textures_load_tasks.run([self]()
+            const ref_texture texture(this);
+            const DWORD caller_thread = GetCurrentThreadId();
+            textures_load_tasks.run([texture, caller_thread]()
             {
-                if (this_thread_id != GetCurrentThreadId()) { PROF_THREAD("X-Ray PPL Thread") }
-                self->LoadTask();
+                if (caller_thread != GetCurrentThreadId()) { PROF_THREAD("X-Ray PPL Thread") }
+                texture->LoadTask();
             });
         }
         // Bind nothing (or whatever is already there, e.g. mid-flight from an

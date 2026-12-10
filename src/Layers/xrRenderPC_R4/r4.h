@@ -463,6 +463,10 @@ public:
 	virtual void rmNormal();
 	virtual u32 active_phase() { return phase; }; //Swartz: actor shadow
 	void RenderToTarget(RRT target) override;
+#ifdef USE_DX12
+	bool BeginPdaUI() override;
+	void EndPdaUI() override;
+#endif
 	// Constructor/destructor/loader
 	CRender();
 	virtual ~CRender();

@@ -87,6 +87,8 @@ private:
 	xr_vector<Shader*> v_shaders;
 
 	xr_vector<ref_texture> m_necessary;
+	xr_map<CTexture*, ref_texture> m_prefetched;
+	static ref_texture reference_texture_locked(CTexture* texture);
 	// misc
 	xrCriticalSection creationGuard;
 
@@ -122,7 +124,7 @@ public:
 #endif
 
 	// Low level resource creation
-	CTexture* _CreateTexture(LPCSTR Name);
+	ref_texture _CreateTexture(LPCSTR Name, bool prefetch = false);
 	void _DeleteTexture(const CTexture* T);
 
 	CMatrix* _CreateMatrix(LPCSTR Name);

@@ -473,6 +473,12 @@ static int tree_pm_lod_id(FSlideWindowItem* pSWI, float LOD, u32 last_lod)
 	return LOD >= 0.f ? iFloor((1.f - LOD) * float(pSWI->count - 1) + 0.5f) : int(last_lod);
 }
 
+bool FTreeVisual::same_instance_geometry(const FTreeVisual& other) const
+{
+	return Type == other.Type && rm_geom._get() == other.rm_geom._get() && vBase == other.vBase &&
+		iBase == other.iBase && vCount == other.vCount && dwPrimitives == other.dwPrimitives;
+}
+
 u64 FTreeVisual_ST::instance_key(float LOD)
 {
 	if (!m_inst_key)
@@ -552,6 +558,12 @@ u64 FTreeVisual_PM::instance_key(float LOD)
 	}
 	const int lod_id = LOD >= 0.f ? iFloor((1.f - LOD) * float(m_inst_lods - 1) + 0.5f) : int(last_lod);
 	return m_inst_key | (u64(lod_id + 1) << 48);
+}
+
+bool FTreeVisual_PM::same_instance_geometry(const FTreeVisual& other) const
+{
+	// A shared mesh can refer to a different table of progressive-mesh draw ranges.
+	return FTreeVisual::same_instance_geometry(other) && pSWI == static_cast<const FTreeVisual_PM&>(other).pSWI;
 }
 
 void FTreeVisual_PM::render_instances(float LOD, u32 count)

@@ -10,6 +10,8 @@
 #include "coop/coop_alife.h"
 #include "coop/coop_squad_members.h"
 #include "coop/coop_spawn_commit.h" // coop: a squad switches as one unit
+#include "coop/coop_sync.h"
+#include "xrCoop/coop_mode.h"
 #include "xrServer_Objects_ALife_Monsters.h"
 #include "ai_space.h"
 #include "alife_simulator.h"
@@ -313,6 +315,9 @@ void CSE_ALifeOnlineOfflineGroup::try_switch_offline()
 
 void CSE_ALifeOnlineOfflineGroup::switch_online()
 {
+	// A mirrored squad can already be online when a queued switch reaches the Lua wrapper.
+	if (m_bOnline && coop::sync::alife_frozen() && !coop::mode().decides_here())
+		return;
 	R_ASSERT(!m_bOnline);
 	coop::spawn_commit::SwitchScope spawn_commit(this); // coop: seal the squad only after all members were submitted
 	m_bOnline = true;
@@ -439,7 +444,8 @@ void CSE_ALifeOnlineOfflineGroup::add_location_type(LPCSTR mask)
 	MEMBERS::iterator E = m_members.end();
 	for (; I != E; ++I)
 	{
-		setup_location_types_line((*I).second->m_tpaTerrain, mask);
+		if ((*I).second) // coop: coop_bind_members, its packet is on the way
+			setup_location_types_line((*I).second->m_tpaTerrain, mask);
 	}
 }
 

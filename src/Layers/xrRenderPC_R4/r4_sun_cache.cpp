@@ -356,6 +356,14 @@ void draw_window(u32 cascade, ID3DDepthStencilView* atlas, u32 used)
 	RCache.OnFrameEnd(); // the backend sets its targets and state anew
 }
 
+void invalidate()
+{
+	for (entry& e : s_e)
+	{
+		e.valid = false;
+	}
+}
+
 void destroy()
 {
 	for (entry& e : s_e)

@@ -34,5 +34,7 @@ namespace sun_cache
 	// backend's state is reset after it, the caller sets its targets and state anew
 	void draw_window(u32 cascade, ID3DDepthStencilView* atlas, u32 used);
 	void start_stats(float seconds);
+	// Discard cached depth when level geometry or its render targets are rebuilt.
+	void invalidate();
 	void destroy();
 }

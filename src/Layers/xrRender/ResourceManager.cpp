@@ -383,32 +383,44 @@ void CResourceManager::Delete(const Shader* S)
 	Msg("! ERROR: Failed to find complete shader");
 }
 
+// The registry is non-owning. A destructor waiting for creationGuard cannot
+// remove its entry yet, so acquire a reference only while the count is nonzero.
+ref_texture CResourceManager::reference_texture_locked(CTexture* texture)
+{
+	auto& count = texture->dwReference;
+	u32 refs = count.load(std::memory_order_relaxed);
+	while (refs)
+	{
+		if (count.compare_exchange_weak(refs, refs + 1, std::memory_order_acquire, std::memory_order_relaxed))
+			return ref_texture(texture, false);
+	}
+	return {};
+}
+
 void CResourceManager::DeferredUpload()
 {
 	if (!RDEVICE.b_is_Ready) return;
 
-	Msg("CResourceManager::DeferredUpload -> START, size = %d", m_textures.size());
-
 	CTimer timer;
 	timer.Start();
 
-	// Snapshot the pointers under creationGuard so this walk doesn't run
-	// concurrently with _CreateTexture's insert into the same std::map, then
-	// release the lock before running Load() across PPL worker threads (some
-	// of which may themselves need creationGuard, e.g. via _CreateTexture).
-	xr_vector<CTexture*> textures;
+	// Hold references across worker execution. Load() may need creationGuard.
+	xr_vector<ref_texture> textures;
 	{
 		xrCriticalSectionGuard guard(creationGuard);
 		textures.reserve(m_textures.size());
-		for (auto& pair : m_textures)
-			textures.push_back(pair.second);
+		for (const auto& pair : m_textures)
+		{
+			if (ref_texture texture = reference_texture_locked(pair.second))
+				textures.push_back(texture);
+		}
 	}
 
-	static DWORD this_thread_id = 0;
-	this_thread_id = GetCurrentThreadId();
-	xr_parallel_foreach(textures.begin(), textures.end(), [](CTexture* texture)
+	Msg("CResourceManager::DeferredUpload -> START, size = %zu", textures.size());
+	const DWORD caller_thread = GetCurrentThreadId();
+	xr_parallel_foreach(textures.begin(), textures.end(), [caller_thread](const ref_texture& texture)
 	{
-		if (this_thread_id != GetCurrentThreadId()) { PROF_THREAD("X-Ray PPL Thread") }
+		if (caller_thread != GetCurrentThreadId()) { PROF_THREAD("X-Ray PPL Thread") }
 		if (!texture->m_on_demand)
 			texture->Load();
 	});
@@ -421,15 +433,18 @@ void CResourceManager::DeferredUnload()
 	if (!RDEVICE.b_is_Ready)
 		return;
 
-	xr_vector<CTexture*> textures;
+	xr_vector<ref_texture> textures;
 	{
 		xrCriticalSectionGuard guard(creationGuard);
 		textures.reserve(m_textures.size());
-		for (auto& pair : m_textures)
-			textures.push_back(pair.second);
+		for (const auto& pair : m_textures)
+		{
+			if (ref_texture texture = reference_texture_locked(pair.second))
+				textures.push_back(texture);
+		}
 	}
 
-	xr_parallel_foreach(textures.begin(), textures.end(), [](CTexture* texture)
+	xr_parallel_foreach(textures.begin(), textures.end(), [](const ref_texture& texture)
 	{
 		texture->Unload();
 	});

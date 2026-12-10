@@ -105,6 +105,9 @@ public:
 	// Frame pacing (r4_frame_pacing.h): the swap chain created with DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT
 	// (r4_swap_wait, windowed and borderless modes) and its waitable object, nullptr without
 	bool							m_FrameLatencyWaitable = false;
+#ifdef USE_DX12
+	u32								m_FrameGenChainMode = 0;
+#endif
 	HANDLE							m_hFrameLatency = nullptr;
 	bool							m_FrameWaitOwed = false; // a wait is due before the next Present (one per frame)
 	UINT	SwapChainFlags() const;

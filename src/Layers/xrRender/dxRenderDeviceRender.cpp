@@ -294,7 +294,7 @@ void dxRenderDeviceRender::ResourcesDeferredUnload()
 
 void dxRenderDeviceRender::ResourcesPrefetchCreateTexture(LPCSTR name)
 {
-	Resources->_CreateTexture(name);
+	Resources->_CreateTexture(name, true);
 }
 
 xrCriticalSection resources_lock;

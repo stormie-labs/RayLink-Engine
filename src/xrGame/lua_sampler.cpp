@@ -451,21 +451,24 @@ namespace lua_sampler
 			struct row
 			{
 				xr_string name;
-				unsigned made, collected;
+				unsigned made, collected, net_uncollected;
 			};
 			xr_vector<row> rows;
 			luabind::detail::xr_object_counts([](const char* name, unsigned made, unsigned collected, void* ud)
 			{
-				static_cast<xr_vector<row>*>(ud)->push_back({name ? name : "?", made, collected});
+				static_cast<xr_vector<row>*>(ud)->push_back(
+					{name ? name : "?", made, collected, made > collected ? made - collected : 0});
 			}, &rows);
 			std::sort(rows.begin(), rows.end(), [](const row& a, const row& b) { return a.made > b.made; });
 			const double s = m_start ? double(CPU::QPC() - m_start) / double(CPU::qpc_freq) : 0.0;
-			u64 made = 0, collected = 0;
+			u64 made = 0, collected = 0, net_uncollected = 0;
 			for (const row& r : rows)
-				made += r.made, collected += r.collected;
-			Msg("* [luabind] %.0f s: %llu objects made, %llu collected", s, made, collected);
+				made += r.made, collected += r.collected, net_uncollected += r.net_uncollected;
+			Msg("* [luabind] %.0f s: %llu objects made, %llu collected, %llu net uncollected in capture",
+				s, made, collected, net_uncollected);
 			for (u32 i = 0; i < rows.size() && i < 30; ++i)
-				Msg("* [luabind] %9u made %9u collected  %s", rows[i].made, rows[i].collected, rows[i].name.c_str());
+				Msg("* [luabind] %9u made %9u collected %9u net uncollected  %s",
+					rows[i].made, rows[i].collected, rows[i].net_uncollected, rows[i].name.c_str());
 		}
 		virtual void Info(TInfo& I) { xr_strcpy(I, "1 counts luabind objects by class, 0 logs the counts"); }
 		virtual void Save(IWriter*) {}

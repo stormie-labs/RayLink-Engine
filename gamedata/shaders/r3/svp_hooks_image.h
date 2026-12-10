@@ -96,7 +96,8 @@ void svp_img_thermal_fill(inout float2 scope_tc, Scope s)
 void svp_img_sensor_noise(inout float3 back, float2 scope_tc)
 {
 		// per-cell sensor noise, reseeded ~12Hz
-		if (shader_scope_params.w < -1.5 && svp_control.w > 0.5)
+		if (shader_scope_params.w < -1.5 && svp_control.w > 0.5
+			&& (IMAGE_TYPE == IT_THERMAL || IMAGE_TYPE == IT_THERMAL_COLOR))
 		{
 			float2 cell = floor(scope_tc * LCD_RES);
 			float n = frac(sin(dot(cell, float2(12.9898, 78.233)) + floor(timers.x * 12.0) * 3.7) * 43758.5453);
@@ -123,8 +124,9 @@ void svp_img_lcd_mask(inout float3 back)
 			back = float3(svp_thermal_probe_tc.y, 1.0 - svp_thermal_probe_tc.y, 0.2);
 			return;
 		}
-		// LCD subpixel mask, the stock lcd_effect look re-enabled deliberately for the panel
-		if (shader_scope_params.w < -1.5 && svp_control.w > 0.5)
+		// LCD subpixel mask remains deliberate only for thermal panels
+		if (shader_scope_params.w < -1.5 && svp_control.w > 0.5
+			&& (IMAGE_TYPE == IT_THERMAL || IMAGE_TYPE == IT_THERMAL_COLOR))
 		{
 			int2 px = int2(scope.hpos.xy);
 			float3 m = float3(0.4, 0.4, 0.4);

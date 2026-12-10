@@ -472,6 +472,18 @@
 	<string id="ui_mm_modded_exes_visual_pip_g_zoom_analog_desc">
 		<text>0 uses the scope's configured zoom steps, higher gives finer continuous zoom across the range</text>
 	</string>
+	<string id="ui_mm_video_advanced_svp_hip_lens">
+		<text>Scope glass at hip</text>
+	</string>
+	<string id="ui_mm_video_advanced_svp_hip_lens_desc">
+		<text>Show glass reflections and dirt on the scope while the weapon is lowered.</text>
+	</string>
+	<string id="ui_mm_video_advanced_svp_performance_profile">
+		<text>PiP Performance Profile</text>
+	</string>
+	<string id="ui_mm_video_advanced_svp_performance_profile_desc">
+		<text>On applies the optional scope-rendering profile. Off restores the exact settings saved before enabling it. Shared post-processing settings are not changed.</text>
+	</string>
 	<string id="ui_mm_lst_Eyepiece">
 		<text>Eyepiece</text>
 	</string>

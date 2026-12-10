@@ -27,6 +27,7 @@ public:
 	virtual void Enable(bool status);
 	void SetInvert(bool v) { m_b_invert = v; }
 	bool GetInvert() const { return m_b_invert; };
+	void SetNativeVisuals(bool enabled) { m_b_draw_native_visuals = enabled; }
 	void SetStep(float step);
 	void SetType(bool b_float) { m_b_is_float = b_float; };
 	bool GetCheck();
@@ -48,6 +49,7 @@ protected:
 	bool m_b_invert;
 	bool m_b_is_float;
 	bool m_b_mouse_capturer;
+	bool m_b_draw_native_visuals;
 
 	union
 	{

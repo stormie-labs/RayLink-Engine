@@ -29,6 +29,7 @@ private:
 	// frames (catch_up)
 	u32 m_scheduled_left;
 	u32 m_pushed_frame; // the frame an update was pushed in
+	u32 run_scheduled(bool init_ef, u32 count, u64 deadline);
 
 protected:
 	u64 m_max_process_time;

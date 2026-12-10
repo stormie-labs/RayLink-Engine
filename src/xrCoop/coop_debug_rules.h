@@ -56,7 +56,9 @@ inline const char* source_name(Source s)
 constexpr uint8_t kFlagGod = 1; // his machine: AF_GODMODE on his actor; the authority of his level: no PlayerHit for him
 constexpr uint8_t kFlagAmmo = 2; // his machine: AF_UNLIMITEDAMMO on his actor
 constexpr uint8_t kFlagInvisible = 4; // the authority of his level: the AI leaves him out (ai_ignores; npc_ai::debug_unseen, Lua)
-constexpr uint8_t kFlagsAll = kFlagGod | kFlagAmmo | kFlagInvisible;
+constexpr uint8_t kFlagNeeds = 8; // the player's machine suspends hunger, thirst and sleep requirements
+constexpr uint8_t kFlagNoPartWear = 16; // the player's weapon-parts adapter skips per-shot wear
+constexpr uint8_t kFlagsAll = kFlagGod | kFlagAmmo | kFlagInvisible | kFlagNeeds | kFlagNoPartWear;
 // What a player's machine sets on its own actor; invisibility is the authority's business.
 constexpr uint8_t kLocalFlags = kFlagGod | kFlagAmmo;
 

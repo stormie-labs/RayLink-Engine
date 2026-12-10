@@ -446,6 +446,8 @@
     <ClInclude Include="coop\coop_squad_members.h" />
     <ClInclude Include="coop\coop_spawn_commit.h" />
     <ClInclude Include="..\xrCoop\coop_spawn_commit_rules.h" />
+    <ClInclude Include="..\xrCoop\coop_voice_lifecycle.h" />
+    <ClInclude Include="..\xrCoop\coop_voice_position.h" />
     <ClInclude Include="coop\coop_requests_impl.h" />
     <ClInclude Include="coop\coop_join_impl.h" />
     <ClInclude Include="coop\coop_entities_impl.h" />
@@ -2220,7 +2222,58 @@
     <ClCompile Include="coop\coop_money.cpp" />
     <ClCompile Include="coop\coop_ai.cpp" />
     <ClCompile Include="coop\coop_sound.cpp" />
-    <ClCompile Include="coop\coop_voice.cpp" />
+    <ClCompile Include="coop\coop_voice.cpp">
+      <AdditionalIncludeDirectories>$(SolutionDir)3rd party\OpenAL-new\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
+    <ClCompile Include="$(SolutionDir)3rd party\rnnoise\src\celt_lpc.c">
+      <AdditionalIncludeDirectories>$(SolutionDir)3rd party\rnnoise\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalOptions>/std:c11 %(AdditionalOptions)</AdditionalOptions>
+      <PrecompiledHeader>
+      </PrecompiledHeader>
+      <PreprocessorDefinitions>_USE_MATH_DEFINES;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+    <ClCompile Include="$(SolutionDir)3rd party\rnnoise\src\denoise.c">
+      <AdditionalIncludeDirectories>$(SolutionDir)3rd party\rnnoise\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalOptions>/std:c11 %(AdditionalOptions)</AdditionalOptions>
+      <PrecompiledHeader>
+      </PrecompiledHeader>
+      <PreprocessorDefinitions>_USE_MATH_DEFINES;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+    <ClCompile Include="$(SolutionDir)3rd party\rnnoise\src\kiss_fft.c">
+      <AdditionalIncludeDirectories>$(SolutionDir)3rd party\rnnoise\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalOptions>/std:c11 %(AdditionalOptions)</AdditionalOptions>
+      <PrecompiledHeader>
+      </PrecompiledHeader>
+      <PreprocessorDefinitions>_USE_MATH_DEFINES;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+    <ClCompile Include="$(SolutionDir)3rd party\rnnoise\src\pitch.c">
+      <AdditionalIncludeDirectories>$(SolutionDir)3rd party\rnnoise\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalOptions>/std:c11 %(AdditionalOptions)</AdditionalOptions>
+      <PrecompiledHeader>
+      </PrecompiledHeader>
+      <PreprocessorDefinitions>_USE_MATH_DEFINES;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+    <ClCompile Include="$(SolutionDir)3rd party\rnnoise\src\rnn.c">
+      <AdditionalIncludeDirectories>$(SolutionDir)3rd party\rnnoise\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalOptions>/std:c11 %(AdditionalOptions)</AdditionalOptions>
+      <PrecompiledHeader>
+      </PrecompiledHeader>
+      <PreprocessorDefinitions>_USE_MATH_DEFINES;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+    <ClCompile Include="$(SolutionDir)3rd party\rnnoise\src\rnn_data.c">
+      <AdditionalIncludeDirectories>$(SolutionDir)3rd party\rnnoise\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalOptions>/std:c11 %(AdditionalOptions)</AdditionalOptions>
+      <PrecompiledHeader>
+      </PrecompiledHeader>
+      <PreprocessorDefinitions>_USE_MATH_DEFINES;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+    <ClCompile Include="$(SolutionDir)3rd party\rnnoise\src\rnn_reader.c">
+      <AdditionalIncludeDirectories>$(SolutionDir)3rd party\rnnoise\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalOptions>/std:c11 %(AdditionalOptions)</AdditionalOptions>
+      <PrecompiledHeader>
+      </PrecompiledHeader>
+      <PreprocessorDefinitions>_USE_MATH_DEFINES;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
     <ClCompile Include="coop\coop_objects.cpp" />
     <ClCompile Include="coop\coop_writer.cpp" />
     <ClCompile Include="coop\coop_hud_text.cpp" />

@@ -131,20 +131,24 @@ void CALifeUpdateManager::update_switch()
 
 void CALifeUpdateManager::update_scheduled(bool init_ef)
 {
+	run_scheduled(init_ef, scheduled().objects_per_update(), 0);
+}
+
+u32 CALifeUpdateManager::run_scheduled(bool init_ef, u32 count, u64 deadline)
+{
 	// coop: a client has no simulation of its own, the host's world is mirrored. A map server runs what it holds and no
 	// commander's binder updates; everything else offline is the world server's.
 	if (coop::sync::alife_frozen())
 	{
 		coop::mode().held_update();
-		return;
+		return 0;
 	}
 
 	if (init_ef)
 		init_ef_storage();
 
 	START_PROFILE("ALife/scheduled")
-		;
-		scheduled().update();
+		return scheduled().update(count, deadline);
 	STOP_PROFILE
 }
 
@@ -159,7 +163,7 @@ void CALifeUpdateManager::update()
 	const u64 t1 = CPU::QPC();
 	// The objects a budgeted update before didn't get to come first, then this update's
 	// The registry's count (alife():set_objects_per_update changes it), the ones a budgeted update before left first
-	m_scheduled_left = scheduled().update(scheduled().objects_per_update() + m_scheduled_left, scheduled_deadline());
+	m_scheduled_left = run_scheduled(false, scheduled().objects_per_update() + m_scheduled_left, scheduled_deadline());
 	const u64 t2 = CPU::QPC();
 	lua_sampler::update_end(lua_sampler::alife);
 	const double to_ms = 1000.0 / double(CPU::qpc_freq);
@@ -173,7 +177,7 @@ void CALifeUpdateManager::update_left()
 	PROF_EVENT("AI: A-Life Update (left)");
 	mt_timed_sum t(mt_t_alife);
 	lua_sampler::update_begin(lua_sampler::alife);
-	m_scheduled_left = scheduled().update(m_scheduled_left, scheduled_deadline());
+	m_scheduled_left = run_scheduled(false, m_scheduled_left, scheduled_deadline());
 	lua_sampler::update_end(lua_sampler::alife);
 }
 

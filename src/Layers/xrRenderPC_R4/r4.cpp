@@ -1,5 +1,6 @@
 #include "stdafx.h"
 #include "r4_vrs.h"
+#include "r4_sun_cache.h"
 #include "../xrRender/shader_patches.h"
 #include "r4.h"
 #include "../xrRender/fbasicvisual.h"
@@ -601,7 +602,6 @@ void CRender::create()
 }
 
 namespace hiz { void destroy(); }
-namespace sun_cache { void destroy(); }
 
 namespace tex_streaming { void update(); void clear(); } // dx10SH_Texture.cpp
 
@@ -646,6 +646,7 @@ void CRender::destroy()
 void CRender::reset_begin()
 {
 	tree_instancing_reset();
+	sun_cache::invalidate();
 	//AVO: let's reload details while changed details options on vid_restart
 	if (b_loaded && ((dm_current_size != dm_size) || (ps_r__Detail_density != ps_current_detail_density) || (
 		ps_r__Detail_height != ps_current_detail_height)))
@@ -761,6 +762,20 @@ void CRender::reset_end()
 	m_bFirstFrameAfterReset = true;
 }
 
+// Generated R4 entries carry the source CRC before the bytecode CRC. Shipped shader objects only carry the latter.
+static bool write_r4_shader_cache(LPCSTR path, ID3DBlob* code, const u32* source_crc)
+{
+	IWriter* file = FS.w_open(path);
+	if (!file)
+		return false;
+	if (source_crc)
+		file->w_u32(*source_crc);
+	file->w_u32(crc32(code->GetBufferPointer(), code->GetBufferSize()));
+	file->w(code->GetBufferPointer(), u32(code->GetBufferSize()));
+	FS.w_close(file);
+	return true;
+}
+
 // Shader warm-up (r4_shader_warmup): at the first frame of the game (the main menu), a background thread creates every
 // shader of the engine's shader cache that matches the current settings. Under DXVK a shader's translation and its
 // pipeline libraries are compiled when it is created and kept for the device's lifetime, so the level's own creation
@@ -824,17 +839,27 @@ namespace shader_warmup
 				continue;
 			}
 			const DWORD size = GetFileSize(file, nullptr);
+			constexpr DWORD header_size = 2 * sizeof(u32);
 			DWORD read = 0;
-			buf.resize(size > 4 ? size : 4);
-			const BOOL ok = size > 8 && size < 16 * 1024 * 1024 && ReadFile(file, buf.data(), size, &read, nullptr);
+			const bool valid_size = size > header_size && size < 16 * 1024 * 1024;
+			if (valid_size)
+				buf.resize(size);
+			const BOOL ok = valid_size && ReadFile(file, buf.data(), size, &read, nullptr);
 			CloseHandle(file);
-			if (!ok || read != size || *(const u32*)buf.data() != crc32(buf.data() + 4, size - 4))
+			if (!ok || read != size)
 			{
 				failed++;
 				continue;
 			}
-			const void* code = buf.data() + 4;
-			const SIZE_T len = size - 4;
+			u32 bytecode_crc;
+			memcpy(&bytecode_crc, buf.data() + sizeof(u32), sizeof(bytecode_crc));
+			const void* code = buf.data() + header_size;
+			const SIZE_T len = size - header_size;
+			if (bytecode_crc != crc32(code, len))
+			{
+				failed++;
+				continue;
+			}
 			HRESULT hr = E_FAIL;
 			switch (item.type)
 			{
@@ -2679,18 +2704,14 @@ HRESULT CRender::shader_compile(
 	// Pre-compilation: the cache file only, S_FALSE when compiled
 	if (shader_precompile::t_ahead)
 	{
-		if (FS.exist(file_name) || !shader_precompile::begin(file_name))
+		if (!useGeneratedShaderCache || r__shader_debug || FS.exist(file_name) || !shader_precompile::begin(file_name))
 			return S_OK;
 		includer Includer;
 		LPD3DBLOB code = nullptr, errors = nullptr;
 		_result = D3DCompile(pSrcData, SrcDataLen, "", defines, &Includer, pFunctionName, pTarget, Flags, 0, &code, &errors);
 		if (SUCCEEDED(_result))
 		{
-			IWriter* file = FS.w_open(file_name);
-			file->w_u32(crc32(code->GetBufferPointer(), code->GetBufferSize()));
-			file->w(code->GetBufferPointer(), (u32)code->GetBufferSize());
-			FS.w_close(file);
-			_result = S_FALSE;
+			_result = write_r4_shader_cache(file_name, code, &source_crc) ? S_FALSE : E_FAIL;
 		}
 		else
 			Msg("! Shader pre-compilation: %s: %s", file_name, errors ? (LPCSTR)errors->GetBufferPointer() : "failed");
@@ -2778,18 +2799,7 @@ HRESULT CRender::shader_compile(
 			shader_progress::compiled();
 			// don't cache the debug blob, keyed by source CRC, it would later load as if it were a normal build
 			if (!r__shader_debug)
-			{
-				IWriter* file = FS.w_open(file_name);
-
-				u32 const crc = crc32(pShaderBuf->GetBufferPointer(), pShaderBuf->GetBufferSize());
-
-				if (useGeneratedShaderCache)
-					file->w_u32(source_crc);
-
-				file->w_u32(crc);
-				file->w(pShaderBuf->GetBufferPointer(), (u32)pShaderBuf->GetBufferSize());
-				FS.w_close(file);
-			}
+				write_r4_shader_cache(file_name, pShaderBuf, useGeneratedShaderCache ? &source_crc : nullptr);
 
 			_result = create_shader(pTarget, (DWORD*)pShaderBuf->GetBufferPointer(), (u32)pShaderBuf->GetBufferSize(),
 			                        file_name, result, o.disasm);

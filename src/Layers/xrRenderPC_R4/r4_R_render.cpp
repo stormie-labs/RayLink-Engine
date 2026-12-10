@@ -987,6 +987,32 @@ void CRender::render_Reticle()
 	RImplementation.o.distortion = FALSE;
 }
 
+#ifdef USE_DX12
+bool CRender::BeginPdaUI()
+{
+	if (Device.m_SecondViewport.IsSVPFrame() || !TargetMain || !TargetMain->rt_ui_pda || !TargetMain->rt_ui_pda->pRT)
+		return false;
+
+	// Bind the texture that the PDA material samples before any UI draw. The
+	// swap chain and its frame-generation buffers are independent of this pass.
+	const ref_rt& pda = TargetMain->rt_ui_pda;
+	TargetMain->u_setrt(pda, nullptr, nullptr, nullptr);
+	const D3D_VIEWPORT viewport = {0, 0, float(pda->dwWidth), float(pda->dwHeight), 0, 1};
+	HW.pContext->RSSetViewports(1, &viewport);
+	const FLOAT transparent[4]{};
+	HW.pContext->ClearRenderTargetView(pda->pRT, transparent);
+	RCache.set_Stencil(FALSE);
+	RCache.set_ColorWriteEnable();
+	return true;
+}
+
+void CRender::EndPdaUI()
+{
+	TargetMain->u_setrt(Device.dwRenderWidth, Device.dwRenderHeight, HW.pBaseRT, nullptr, nullptr, HW.pBaseZB);
+	rmNormal();
+}
+#endif
+
 void CRender::RenderToTarget(RRT target)
 {
 	ref_rt* RT = nullptr;
@@ -994,22 +1020,31 @@ void CRender::RenderToTarget(RRT target)
 	switch (target)
 	{
 	case rtPDA:
-		RT = &Target->rt_ui_pda;
+#ifdef USE_DX12
+		return; // BeginPdaUI drew directly into the screen texture.
+#else
+		if (!TargetMain)
+			return;
+		RT = &TargetMain->rt_ui_pda;
 		break;
+#endif
 	case rtSVP:
 		RT = &Target->rt_secondVP;
 		break;
 	default:
 		Debug.fatal(DEBUG_INFO, "None or wrong Target specified: %i", target);
-		break;
+		return;
 	}
 
+	if (!*RT || !(*RT)->pSurface)
+		return;
 	ID3DTexture2D* pBuffer = nullptr;
 #ifdef USE_DX12
 	if (FAILED(HW.pDevice->GetBackBuffer(&pBuffer)) || !pBuffer)
 		return;
 #else
-	HW.m_pSwapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), (LPVOID*)&pBuffer);
+	if (FAILED(HW.m_pSwapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), (LPVOID*)&pBuffer)))
+		return;
 #endif
 	HW.pContext->CopyResource((*RT)->pSurface, pBuffer);
 	pBuffer->Release();

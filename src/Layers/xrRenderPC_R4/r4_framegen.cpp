@@ -224,12 +224,18 @@ bool create_contexts(const FrameParams& p, DXGI_FORMAT format)
 }
 } // namespace
 
+u32 swap_chain_mode()
+{
+	return ps_r4_upscaler ? ps_r4_framegen : 0;
+}
+
 bool create_swap_chain(IDXGIFactory* factory, ID3D12CommandQueue* queue, HWND hwnd, const DXGI_SWAP_CHAIN_DESC1* desc,
                        const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fullscreen, IDXGISwapChain1** out)
 {
-	if (!ps_r4_framegen)
+	const u32 mode = swap_chain_mode();
+	if (!mode)
 		return false;
-	if (ps_r4_framegen == 2)
+	if (mode == 2)
 		return xefg::create_swap_chain(factory, queue, hwnd, desc, fullscreen, out);
 	FfxSwapchain swap = nullptr;
 	const FfxErrorCode e = ffxCreateFrameinterpolationSwapchainForHwndDX12(hwnd, desc, fullscreen, queue, factory, swap);

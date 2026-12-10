@@ -125,6 +125,7 @@ _action actions[] = {
 	{"radial_menu", kRADIAL_MENU, _sp},
 	{"prone", kPRONE, _sp},
 	{"wpn_laser", kWPN_LASER, _sp},
+	{"coop_radio_talk", kCOOP_RADIO_TALK, _sp},
 	{NULL, kLASTACTION, _both}
 };
 

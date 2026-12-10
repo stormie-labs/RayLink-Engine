@@ -13,6 +13,7 @@
 
 // gate cvar + the shared cull counters, all defined in svp_console.cpp
 extern int ps_r__svp_stats;
+extern int ps_r__svp_stats_record;
 extern u32 svp_stats_ssa_culled;
 extern u32 svp_stats_cull_reject;
 extern u32 svp_stats_cull_reject_ident;
@@ -154,12 +155,16 @@ namespace
 		ID3DQuery* ts[MAX_PAIRS * 2];
 		u8 sec_of_pair[MAX_PAIRS];
 		u32 pair_count;
+		u32 frame_no, game_time_ms;
+		u64 qpc;
 		bool overflow;
 		bool in_flight;
 		stats_frame data;
 	};
+	void write_recorded_frame(const frame_slot& s);
 
 	bool s_created = false;
+	IWriter* s_record_file = nullptr;
 	// one shot latch for the sun path config line, re-arms with the query pool
 	bool s_sun_cfg_logged = false;
 	frame_slot s_frames[RING];
@@ -344,13 +349,14 @@ namespace
 		{
 			UINT64 t0 = 0, t1 = 0;
 			if (HW.pContext->GetData(s.ts[p * 2], &t0, sizeof(t0), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK)
-				continue;
+				return; // drop the whole frame rather than record incomplete GPU timings
 			if (HW.pContext->GetData(s.ts[p * 2 + 1], &t1, sizeof(t1), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK)
-				continue;
+				return;
 			if (t1 > t0)
 				s.data.sec[s.sec_of_pair[p]].gpu_ms += double(t1 - t0) * 1000.0 / double(dj.Frequency);
 		}
 		s.data.overflow = s.overflow;
+		write_recorded_frame(s);
 		s_snap = s.data;
 		s_snap_valid = true;
 
@@ -410,6 +416,74 @@ namespace
 		va_end(args);
 		++idx;
 	}
+
+	void stop_recording()
+	{
+		if (!s_record_file)
+			return;
+		FS.w_close(s_record_file);
+		s_record_file = nullptr;
+		Msg("* [SVP-CSV] recording stopped");
+	}
+
+	void start_recording()
+	{
+		SYSTEMTIME t;
+		GetLocalTime(&t);
+		string128 name;
+		string_path path;
+		xr_sprintf(name, "svp_stats_%04u%02u%02u_%02u%02u%02u_%u_%llu.csv",
+			t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, GetCurrentProcessId(),
+			static_cast<unsigned long long>(CPU::QPC()));
+		FS.update_path(path, "$logs$", name);
+		if (FS.exist(path))
+		{
+			Msg("! [SVP-CSV] refusing to overwrite existing capture: %s", path);
+			ps_r__svp_stats_record = 0;
+			return;
+		}
+		s_record_file = FS.w_open("$logs$", name);
+		if (!s_record_file)
+		{
+			Msg("! [SVP-CSV] cannot create capture: %s", path);
+			ps_r__svp_stats_record = 0;
+			return;
+		}
+		s_record_file->w_printf(
+			"frame_id,process_id,qpc,qpc_frequency,game_time_ms,frame_ms,svp_active,svp_width,svp_height,"
+			"main_gbuffer_cpu_ms,main_gbuffer_gpu_ms,main_lights_cpu_ms,main_lights_gpu_ms,"
+			"main_emissive_cpu_ms,main_emissive_gpu_ms,main_combine_cpu_ms,main_combine_gpu_ms,"
+			"svp_gbuffer_cpu_ms,svp_gbuffer_gpu_ms,svp_lights_cpu_ms,svp_lights_gpu_ms,"
+			"svp_emissive_cpu_ms,svp_emissive_gpu_ms,svp_combine_cpu_ms,svp_combine_gpu_ms,"
+			"svp_misc_cpu_ms,svp_lens_cpu_ms,join_ms,present_ms,overflow\r\n");
+		Msg("* [SVP-CSV] recording to %s", path);
+	}
+
+	void write_recorded_frame(const frame_slot& s)
+	{
+		if (!s_record_file)
+			return;
+		const stats_frame& d = s.data;
+		s_record_file->w_printf(
+			"%u,%u,%llu,%llu,%u,%.4f,%u,%u,%u,"
+			"%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,"
+			"%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,"
+			"%.4f,%.4f,%.4f,%.4f,%u\r\n",
+			s.frame_no,
+			GetCurrentProcessId(),
+			static_cast<unsigned long long>(s.qpc),
+			static_cast<unsigned long long>(CPU::qpc_freq),
+			s.game_time_ms, d.frame_ms, d.svp_active ? 1u : 0u, d.svp_w, d.svp_h,
+			d.sec[SEC_MAIN_GBUFFER].cpu_ms, d.sec[SEC_MAIN_GBUFFER].gpu_ms,
+			d.sec[SEC_MAIN_LIGHTS].cpu_ms, d.sec[SEC_MAIN_LIGHTS].gpu_ms,
+			d.sec[SEC_MAIN_EMISSIVE].cpu_ms, d.sec[SEC_MAIN_EMISSIVE].gpu_ms,
+			d.sec[SEC_MAIN_COMBINE].cpu_ms, d.sec[SEC_MAIN_COMBINE].gpu_ms,
+			d.sec[SEC_SVP_GBUFFER].cpu_ms, d.sec[SEC_SVP_GBUFFER].gpu_ms,
+			d.sec[SEC_SVP_LIGHTS].cpu_ms, d.sec[SEC_SVP_LIGHTS].gpu_ms,
+			d.sec[SEC_SVP_EMISSIVE].cpu_ms, d.sec[SEC_SVP_EMISSIVE].gpu_ms,
+			d.sec[SEC_SVP_COMBINE].cpu_ms, d.sec[SEC_SVP_COMBINE].gpu_ms,
+			d.svp_cpu[CPU_MISC], d.svp_cpu[CPU_LENS], d.join_ms, d.present_ms, d.overflow ? 1u : 0u);
+	}
 }
 
 namespace svp_stats
@@ -419,12 +493,24 @@ namespace svp_stats
 		dof_state_check(); // runs before the stats gate so r__svp_diag alone still catches the crossing
 		if (ps_r__svp_stats == 0)
 		{
+			if (ps_r__svp_stats_record)
+			{
+				Msg("! [SVP-CSV] enable r__svp_stats before recording");
+				ps_r__svp_stats_record = 0;
+			}
 			if (s_created)
 				release();
 			return;
 		}
 		if (!ensure_created())
 			return;
+		if (ps_r__svp_stats_record)
+		{
+			if (!s_record_file)
+				start_recording();
+		}
+		else
+			stop_recording();
 
 		if (!s_sun_cfg_logged)
 		{
@@ -449,6 +535,9 @@ namespace svp_stats
 		// the reclaimed slot is RING frames old, resolve it before overwriting its queries
 		if (s_cur->in_flight)
 			resolve_slot(*s_cur);
+		s_cur->frame_no = s_frame_no;
+		s_cur->game_time_ms = Device.dwTimeGlobal;
+		s_cur->qpc = CPU::QPC();
 		s_cur->pair_count = 0;
 		s_cur->overflow = false;
 		s_cur->in_flight = false;
@@ -1154,6 +1243,7 @@ namespace svp_stats
 
 	void release()
 	{
+		stop_recording();
 		for (u32 f = 0; f < RING; ++f)
 		{
 			frame_slot& s = s_frames[f];

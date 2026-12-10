@@ -1287,6 +1287,9 @@ LUA_API int lua_gc(lua_State *L, int what, int data)
     lj_gc_xr_inside = lj_gc_xr_worker = 0;
     break;
   }
+  case LUA_GCXRTIMEDSTEP:
+    res = lj_gc_xr_timedstep(L, data);
+    break;
   case LUA_GCXRFINALIZE:
     res = lj_gc_xr_finalize(L, data);
     break;
@@ -1311,6 +1314,11 @@ LUA_API int lua_gc(lua_State *L, int what, int data)
     res = g->gc.state != GCSpause ||
 	  (uint64_t)g->gc.total * 100 >= (uint64_t)g->gc.threshold * (uint64_t)data;
     break;
+  case LUA_GCXRDEBTKB: {
+    MSize debt_kb = g->gc.debt >> 10;
+    res = debt_kb > 0x7fffffff ? 0x7fffffff : (int)debt_kb;
+    break;
+  }
   default:
     res = -1;  /* Invalid option. */
   }

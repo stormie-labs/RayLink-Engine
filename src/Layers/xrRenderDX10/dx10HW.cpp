@@ -866,7 +866,7 @@ UINT CHW::SwapChainFlags() const
 void CHW::CreateSwapChain()
 {
 #if defined(USE_DX12)
-    // FSR frame generation (r4_framegen): AMD's frame interpolation swap chain in place of DXGI's
+    m_FrameGenChainMode = framegen::swap_chain_mode();
     if (!framegen::create_swap_chain(m_pFactory, pDevice->Queue(), m_hWnd, &m_ChainDesc, &m_ChainDescFullscreen, &m_pSwapChain))
         R_CHK(m_pFactory->CreateSwapChainForHwnd(pDevice->Queue(), m_hWnd, &m_ChainDesc, &m_ChainDescFullscreen, NULL, &m_pSwapChain));
 #else
@@ -1099,8 +1099,12 @@ void CHW::Reset(HWND hwnd)
     // The frame latency waitable object exists on windowed swap chains only. A swap chain with it, or one that has to
     // get or lose it, is created anew below instead of resized: the frame latency and the object's count start fresh
     const bool want_waitable = ps_r4_swap_wait && bWindowed;
+    bool replace_chain = want_waitable || m_FrameLatencyWaitable || cd.Format != SwapChainFormat();
+#if defined(USE_DX12)
+    replace_chain |= m_FrameGenChainMode != framegen::swap_chain_mode();
+#endif
     // HDR10 or HDR output turned on or off: a swap chain of the other format
-    if (want_waitable || m_FrameLatencyWaitable || cd.Format != SwapChainFormat())
+    if (replace_chain)
     {
         if (!cd_fs.Windowed)
             m_pSwapChain->SetFullscreenState(FALSE, NULL);

@@ -395,10 +395,32 @@ namespace frame_pacing
 			{
 				LARGE_INTEGER due;
 				due.QuadPart = -LONGLONG((left - 0.5) * 10000.0); // 100 ns units, relative
-				if (SetWaitableTimer(s_timer, &due, 0, nullptr, nullptr, FALSE))
-					WaitForSingleObject(s_timer, DWORD(left) + 10);
+				bool timer_failed = false;
+				if (!SetWaitableTimer(s_timer, &due, 0, nullptr, nullptr, FALSE))
+				{
+					Msg("! [Frame pacing] setting waitable timer failed (%lu), falling back to Sleep", GetLastError());
+					timer_failed = true;
+				}
 				else
+				{
+					const DWORD result = WaitForSingleObject(s_timer, DWORD(left) + 10);
+					if (result == WAIT_FAILED)
+					{
+						Msg("! [Frame pacing] waitable timer wait failed (%lu), falling back to Sleep", GetLastError());
+						timer_failed = true;
+					}
+					else if (result != WAIT_OBJECT_0 && result != WAIT_TIMEOUT)
+					{
+						Msg("! [Frame pacing] waitable timer returned unexpected result %lu, falling back to Sleep", result);
+						timer_failed = true;
+					}
+				}
+				if (timer_failed)
+				{
+					CloseHandle(s_timer);
+					s_timer = nullptr;
 					Sleep(DWORD(left - 1.0));
+				}
 			}
 			else if (left > 2.0)
 				Sleep(DWORD(left - 1.5));

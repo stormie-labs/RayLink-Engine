@@ -16,6 +16,7 @@
 #include "autosave_manager.h"
 
 #include "actor.h"
+#include "coop/coop_voice.h"
 #include "huditem.h"
 #include "xrCoop/coop_silence_pause.h"
 #include "UIGameCustom.h"
@@ -54,6 +55,12 @@ extern float g_fTimeFactor;
 void CLevel::IR_OnMouseWheel(int direction)
 {
 	if (g_bDisableAllInput) return;
+
+	// Mods can consume the wheel before it reaches the actor. A drawn walkie
+	// owns this input during gameplay, while dialogs keep their usual route.
+	auto* ui = CurrentGameUI();
+	if (ui && !ui->TopInputReceiver() && !Device.Paused() && coop::voice::radio_wheel(direction))
+		return;
 
 	/* avo: script callback */
 #ifdef MOUSE_INPUT_CALLBACKS

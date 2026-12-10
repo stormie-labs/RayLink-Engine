@@ -2535,6 +2535,12 @@
     <ClInclude Include="..\xrCoop\coop_spawn_commit_rules.h">
       <Filter>Coop</Filter>
     </ClInclude>
+    <ClInclude Include="..\xrCoop\coop_voice_lifecycle.h">
+      <Filter>Coop</Filter>
+    </ClInclude>
+    <ClInclude Include="..\xrCoop\coop_voice_position.h">
+      <Filter>Coop</Filter>
+    </ClInclude>
     <ClInclude Include="coop\coop_requests_impl.h">
       <Filter>Coop</Filter>
     </ClInclude>

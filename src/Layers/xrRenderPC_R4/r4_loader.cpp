@@ -12,6 +12,7 @@
 
 #include "../xrRenderDX10/dx10BufferUtils.h"
 #include "r4_gpu_memory.h"
+#include "r4_sun_cache.h"
 #include "../xrRenderDX10/3DFluid/dx103DFluidVolume.h"
 
 #include "../xrRender/FHierrarhyVisual.h"
@@ -452,6 +453,7 @@ void CRender::level_Unload()
 	if (0 == g_pGameLevel) return;
 	if (!b_loaded) return;
 	tree_instancing_reset();
+	sun_cache::invalidate();
 
 	tex_streaming::clear();
 

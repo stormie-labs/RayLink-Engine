@@ -482,8 +482,18 @@ void CDSGraphManager::r_dsgraph_render_graph(RenderQueueArray& queues, u32 _prio
 			size_t run_end = packet_index + 1;
 			if (instancing && !Device.m_SecondViewport.m_render_pass_is_svp && packet.instKey)
 			{
-				while (run_end < queue.size() && queue[run_end].instKey == packet.instKey && queue[run_end].sortKey == packet.sortKey)
+				FTreeVisual* first = tree_instancing::tree_of(packet);
+				while (run_end < queue.size())
+				{
+					const RenderPacket& next = queue[run_end];
+					if (next.instKey != packet.instKey || next.sortKey != packet.sortKey ||
+						next.pVS != packet.pVS || next.pPS != packet.pPS || next.pCS != packet.pCS ||
+						next.pGS != packet.pGS || next.pHS != packet.pHS || next.pDS != packet.pDS ||
+						next.pState != packet.pState || next.pTextures != packet.pTextures ||
+						!first->same_instance_geometry(*tree_instancing::tree_of(next)))
+						break;
 					run_end++;
+				}
 				// One pass for a state's trees: looked up once
 				if (packet.pVS != inst_for_vs || packet.pCS != inst_for_cs)
 				{
@@ -492,7 +502,8 @@ void CDSGraphManager::r_dsgraph_render_graph(RenderQueueArray& queues, u32 _prio
 					SPass* pass = tree_instancing::pass_of(packet, iPass);
 					inst_cached = pass ? tree_instancing::get(*pass) : nullptr;
 				}
-				inst = inst_cached;
+				if (run_end > packet_index + 1)
+					inst = inst_cached;
 			}
 			vs_type packet_vs = inst ? &*inst->vs : packet.pVS;
 			R_constant_table* packet_cs = inst ? &*inst->constants : packet.pCS;
@@ -553,7 +564,8 @@ void CDSGraphManager::r_dsgraph_render_graph(RenderQueueArray& queues, u32 _prio
 				FTreeVisual* first = static_cast<FTreeVisual*>(item.pVisual);
 				const float run_LOD = calcLOD(svp_ssa(item.ssa), item.pVisual->vis.sphere.R);
 				RCache.LOD.set_LOD(run_LOD);
-				for (u32 done = 0; done < count; done += tree_instancing::instances_max)
+				u32 done = 0;
+				for (; done < count; done += tree_instancing::instances_max)
 				{
 					const u32 n = _min(count - done, tree_instancing::instances_max);
 					void* data = nullptr;
@@ -566,6 +578,23 @@ void CDSGraphManager::r_dsgraph_render_graph(RenderQueueArray& queues, u32 _prio
 						static_cast<FTreeVisual*>(queue[packet_index + done + i].item.pVisual)->write_instance(
 							rows + i * FTreeVisual::instance_rows);
 					first->render_instances(run_LOD, n);
+				}
+				if (done >= count)
+				{
+					packet_index = run_end - 1;
+					continue;
+				}
+				// The instanced constant buffer is unavailable. Draw the remaining trees with the original pass.
+				pVS = packet.pVS;
+				pCS = packet.pCS;
+				RCache.set_VS(pVS);
+				RCache.set_Constants(pCS);
+				for (; done < count; ++done)
+				{
+					const auto& tree = queue[packet_index + done].item;
+					const float lod = calcLOD(svp_ssa(tree.ssa), tree.pVisual->vis.sphere.R);
+					RCache.LOD.set_LOD(lod);
+					tree.pVisual->Render(lod);
 				}
 				packet_index = run_end - 1;
 				continue;

@@ -25,6 +25,153 @@ local deck_preset = {
 }
 local deck_preset_section = "deck_preset"
 
+local svp_performance_settings = {
+	{ cmd = "r__svp_supersample", value = "1.0" },
+	{ cmd = "r__svp_adaptive_res", value = "1.0" },
+	{ cmd = "r__svp_adaptive_grow", value = "0" },
+	{ cmd = "r__svp_lod", value = "1.0" },
+	{ cmd = "r__svp_cull", value = "1" },
+	{ cmd = "r__svp_cull_ssa", value = "4.0" },
+	{ cmd = "r__svp_light_cull", value = "1" },
+	{ cmd = "r__svp_grass_cull", value = "1" },
+	{ cmd = "r__svp_skip_ssr", value = "2" },
+	{ cmd = "r__svp_skip_volumetric", value = "1" },
+	{ cmd = "r__svp_skip_motionblur", value = "1" },
+	{ cmd = "r__svp_sss_sun", value = "0" },
+	{ cmd = "r__svp_bloom", value = "0" },
+}
+local svp_performance_section = "svp_performance_profile"
+
+local function svp_performance_supported()
+	local missing = {}
+	local con = get_console()
+	for _, entry in ipairs(svp_performance_settings) do
+		local current = con:get_string(entry.cmd)
+		if current == nil or current == "" then
+			missing[#missing + 1] = entry.cmd
+		end
+	end
+	if #missing > 0 then
+		printf("![SVP-PROFILE] unavailable; missing cvars: %s", table.concat(missing, ", "))
+		return false
+	end
+	return true
+end
+
+local function svp_saved_values(cfg)
+	local saved = {}
+	local count = 0
+	for _, entry in ipairs(svp_performance_settings) do
+		local value = cfg:r_value(svp_performance_section, entry.cmd, 0)
+		if value ~= nil and value ~= "" then
+			saved[entry.cmd] = tostring(value)
+			count = count + 1
+		end
+	end
+	return saved, count
+end
+
+local function same_svp_value(current, expected)
+	local current_number = tonumber(current)
+	local expected_number = tonumber(expected)
+	if current_number ~= nil and expected_number ~= nil then
+		return math.abs(current_number - expected_number) < 0.000001
+	end
+	return current == expected
+end
+
+local function apply_svp_performance_profile()
+	local enable = ui_options.get("video/advanced/svp_performance_profile") == true
+	local cfg = axr_main.config
+	local con = get_console()
+	local saved, saved_count = svp_saved_values(cfg)
+	local current = {}
+
+	for _, entry in ipairs(svp_performance_settings) do
+		local value = con:get_string(entry.cmd)
+		if value == nil or value == "" then
+			printf("![SVP-PROFILE] unchanged; cvar disappeared: %s", entry.cmd)
+			return
+		end
+		current[entry.cmd] = tostring(value)
+	end
+
+	if enable then
+		if saved_count ~= 0 and saved_count ~= #svp_performance_settings then
+			printf("![SVP-PROFILE] unchanged; saved custom values are incomplete (%d/%d)",
+				saved_count, #svp_performance_settings)
+			return
+		end
+		if saved_count == 0 then
+			for _, entry in ipairs(svp_performance_settings) do
+				cfg:w_value(svp_performance_section, entry.cmd, current[entry.cmd])
+			end
+			saved = current
+		end
+		cfg:save()
+		for _, entry in ipairs(svp_performance_settings) do
+			exec_console_cmd(entry.cmd .. " " .. entry.value)
+		end
+
+		local rejected = {}
+		for _, entry in ipairs(svp_performance_settings) do
+			if not same_svp_value(con:get_string(entry.cmd), entry.value) then
+				rejected[#rejected + 1] = entry.cmd
+			end
+		end
+		if #rejected > 0 then
+			for _, entry in ipairs(svp_performance_settings) do
+				exec_console_cmd(entry.cmd .. " " .. saved[entry.cmd])
+			end
+			local rollback_failed = {}
+			for _, entry in ipairs(svp_performance_settings) do
+				if not same_svp_value(con:get_string(entry.cmd), saved[entry.cmd]) then
+					rollback_failed[#rollback_failed + 1] = entry.cmd
+				end
+			end
+			if #rollback_failed == 0 then
+				for _, entry in ipairs(svp_performance_settings) do
+					cfg:remove_line(svp_performance_section, entry.cmd)
+				end
+				cfg:save()
+				exec_console_cmd("cfg_save")
+			end
+			printf("![SVP-PROFILE] rejected cvars: %s; rollback %s",
+				table.concat(rejected, ", "), #rollback_failed == 0 and "succeeded" or
+					("incomplete: " .. table.concat(rollback_failed, ", ")))
+			return
+		end
+	else
+		if saved_count == 0 then
+			return
+		end
+		if saved_count ~= #svp_performance_settings then
+			printf("![SVP-PROFILE] unchanged; saved custom values are incomplete (%d/%d)",
+				saved_count, #svp_performance_settings)
+			return
+		end
+		for _, entry in ipairs(svp_performance_settings) do
+			exec_console_cmd(entry.cmd .. " " .. saved[entry.cmd])
+		end
+		local rejected = {}
+		for _, entry in ipairs(svp_performance_settings) do
+			if not same_svp_value(con:get_string(entry.cmd), saved[entry.cmd]) then
+				rejected[#rejected + 1] = entry.cmd
+			end
+		end
+		if #rejected > 0 then
+			printf("![SVP-PROFILE] restore incomplete; saved values retained for: %s", table.concat(rejected, ", "))
+			return
+		end
+		for _, entry in ipairs(svp_performance_settings) do
+			cfg:remove_line(svp_performance_section, entry.cmd)
+		end
+		cfg:save()
+	end
+
+	exec_console_cmd("cfg_save")
+end
+
 local function console_numbers(s)
 	local t = {}
 	for n in string.gmatch(s or "", "[-%d%.eE+]+") do
@@ -249,6 +396,30 @@ function on_xml_read()
 				break
 			end
 		end
+		if advanced and advanced.gr and get_console():get_string("r__svp_lens_shooter_hip") then
+			local effects_index
+			for i, row in ipairs(advanced.gr) do
+				if row.id == "svp_hip_lens" then
+					effects_index = nil
+					break
+				end
+				if row.text == "ui_mm_header_effects" then
+					effects_index = i
+				end
+			end
+			if effects_index then
+				table.insert(advanced.gr, effects_index + 1, {
+					id = "svp_hip_lens",
+					type = "check",
+					val = 1,
+					cmd = "r__svp_lens_shooter_hip",
+					bool_to_num = true,
+					precondition = {ui_options.for_renderer, "renderer_r4"},
+				})
+				need_init_opt_coder = true
+			end
+		end
+
 		if basic and basic.gr and advanced and advanced.gr then
 			local already_present = false
 			local insert_idx = #advanced.gr + 1
@@ -369,6 +540,17 @@ function on_xml_read()
 						precondition = for_r4,
 					},
 				}
+				if svp_performance_supported() then
+					table.insert(rows, #rows, {
+						id           = "svp_performance_profile",
+						type         = "check",
+						val          = 1,
+						def          = false,
+						functor      = {apply_svp_performance_profile},
+						vid          = true,
+						precondition = for_r4,
+					})
+				end
 				-- DLSS preset only where DLSS can run; frame generation only in the DX12 exe (the command exists there).
 				-- Rows of commands the running exe doesn't have (an older exe with this script) are left out
 				for i = #rows, 1, -1 do

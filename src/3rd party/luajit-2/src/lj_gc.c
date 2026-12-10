@@ -426,11 +426,7 @@ static GCRef *gc_sweep(global_State *g, GCRef *p, uint32_t lim)
 }
 
 /* Check whether we can clear a key or a value slot from a table. */
-/* neXt-Ray: set while weak tables are cleared after the white flip (the userdata to be finalized separated in steps,
-   GCSxrseparate): dead is the other white then, objects made since have the current one. A userdata that the separation
-   keeps for its finalizer stays, as the stock atomic phase marks those before it clears */
-static global_State *gc_xr_clear_g = NULL;
-
+/* After the white flip, retain userdata whose finalizer will keep it alive. */
 static int gc_xr_mayclear_obj(global_State *g, cTValue *o)
 {
   GCobj *x = gcV(o);
@@ -442,14 +438,14 @@ static int gc_xr_mayclear_obj(global_State *g, cTValue *o)
   return 1;
 }
 
-static int gc_mayclear(cTValue *o, int val)
+static int gc_mayclear(global_State *after_flip, cTValue *o, int val)
 {
   if (tvisgcv(o)) {  /* Only collectable objects can be weak references. */
     if (tvisstr(o)) {  /* But strings cannot be used as weak references. */
       gc_mark_str(strV(o));  /* And need to be marked. */
       return 0;
     }
-    if (gc_xr_clear_g ? gc_xr_mayclear_obj(gc_xr_clear_g, o) : iswhite(gcV(o)))
+    if (after_flip ? gc_xr_mayclear_obj(after_flip, o) : iswhite(gcV(o)))
       return 1;  /* Object is about to be collected. */
     if (tvisudata(o) && val && isfinalized(udataV(o)))
       return 1;  /* Finalized userdata is dropped only from values. */
@@ -458,7 +454,7 @@ static int gc_mayclear(cTValue *o, int val)
 }
 
 /* Clear collected entries from weak tables. */
-static void gc_clearweak(GCobj *o)
+static void gc_clearweak(GCobj *o, global_State *after_flip)
 {
   while (o) {
     GCtab *t = gco2tab(o);
@@ -468,7 +464,7 @@ static void gc_clearweak(GCobj *o)
       for (i = 0; i < asize; i++) {
 	/* Clear array slot when value is about to be collected. */
 	TValue *tv = arrayslot(t, i);
-	if (gc_mayclear(tv, 1))
+	if (gc_mayclear(after_flip, tv, 1))
 	  setnilV(tv);
       }
     }
@@ -478,8 +474,8 @@ static void gc_clearweak(GCobj *o)
       for (i = 0; i <= hmask; i++) {
 	Node *n = &node[i];
 	/* Clear hash slot when key or value is about to be collected. */
-	if (!tvisnil(&n->val) && (gc_mayclear(&n->key, 0) ||
-				  gc_mayclear(&n->val, 1)))
+	if (!tvisnil(&n->val) && (gc_mayclear(after_flip, &n->key, 0) ||
+				  gc_mayclear(after_flip, &n->val, 1)))
 	  setnilV(&n->val);
       }
     }
@@ -617,15 +613,14 @@ static uint64_t gc_xr_us(void) { return 0; }
 #endif
 
 int lj_gc_xr_incsep = 0;  /* LUA_GCXRDEFER 2: GCSxrseparate */
-static int gc_xr_sep_steps = 0;  /* This cycle's atomic phase leaves the separation to GCSxrseparate. */
-static GCRef *gc_xr_sepcur;  /* GCSxrseparate: the link to the next userdata to look at. */
 
 /* GCSxrseparate's step: up to lim userdata, as lj_gc_separateudata and gc_mark_mmudata did in the atomic phase. The
    whites are flipped already: dead is the other white; userdata made since have the current one and are skipped.
    Nothing is swept before the separation ends, so the list behind the cursor stays; new userdata go to its front */
 static size_t gc_xr_separate(global_State *g, int lim)
 {
-  GCRef *p = gc_xr_sepcur;
+  /* Reuse this VM's sweep cursor until the separation is complete. */
+  GCRef *p = mref(g->gc.sweep, GCRef);
   GCobj *o;
   size_t m = 0;
   int n = 0;
@@ -656,19 +651,17 @@ static size_t gc_xr_separate(global_State *g, int lim)
       gc_mark(g, o);
     }
   }
-  gc_xr_sepcur = p;
+  setmref(g->gc.sweep, p);
   m += gc_propagate_gray(g);
   if (gcref(g->gc.weak)) {  /* Weak tables those referenced. */
-    gc_xr_clear_g = g;
-    gc_clearweak(gcref(g->gc.weak));
-    gc_xr_clear_g = NULL;
+    gc_clearweak(gcref(g->gc.weak), g);
     setgcrefnull(g->gc.weak);
   }
   g->gc.estimate = g->gc.estimate > (MSize)m ? g->gc.estimate - (MSize)m : 0;
   return (size_t)n;
 }
 
-static void atomic(global_State *g, lua_State *L)
+static void atomic(global_State *g, lua_State *L, int separate_in_steps)
 {
   size_t udsize;
   uint64_t t0 = gc_xr_us(), t1;
@@ -691,7 +684,7 @@ static void atomic(global_State *g, lua_State *L)
   gc_propagate_gray(g);  /* Propagate it. */
   t1 = gc_xr_us(); lj_gc_xr_atomic_us[2] = (int)(t1 - t0); t0 = t1;
 
-  if (gc_xr_sep_steps) {
+  if (separate_in_steps) {
     /* neXt-Ray: the userdata to be finalized are separated after this, in GCSxrseparate's steps (walking all
        userdata, ~300k with GAMMA, took 30-50 ms here). Those still waiting for their finalizer from an earlier cycle
        (a full GC in the finalize phase) are marked here, as gc_mark_mmudata does. Weak tables are cleared after the
@@ -703,14 +696,11 @@ static void atomic(global_State *g, lua_State *L)
     g->gc.currentwhite = (uint8_t)otherwhite(g);  /* Flip current white. */
     g->strempty.marked = g->gc.currentwhite;
     t0 = gc_xr_us();
-    gc_xr_clear_g = g;
-    gc_clearweak(gcref(g->gc.weak));
-    gc_xr_clear_g = NULL;
+    gc_clearweak(gcref(g->gc.weak), g);
     setgcrefnull(g->gc.weak);
     lj_gc_xr_atomic_us[4] = (int)(gc_xr_us() - t0);
-    setmref(g->gc.sweep, &g->gc.root);
     g->gc.estimate = g->gc.total;  /* Less what the separation keeps for finalizers. */
-    gc_xr_sepcur = &mainthread(g)->nextgc;
+    setmref(g->gc.sweep, &mainthread(g)->nextgc);
     return;
   }
 
@@ -721,7 +711,7 @@ static void atomic(global_State *g, lua_State *L)
   t1 = gc_xr_us(); lj_gc_xr_atomic_us[5] = (int)(t1 - t0); t0 = t1;
 
   /* All marking done, clear weak tables. */
-  gc_clearweak(gcref(g->gc.weak));
+  gc_clearweak(gcref(g->gc.weak), NULL);
   lj_gc_xr_atomic_us[4] = (int)(gc_xr_us() - t0);
 
   /* Prepare for sweep phase. */
@@ -756,24 +746,26 @@ static size_t gc_onestep(lua_State *L)
       return propagatemark(g);  /* Propagate one gray object. */
     g->gc.state = GCSatomic;  /* End of mark phase. */
     return 0;
-  case GCSatomic:
+  case GCSatomic: {
+    int separate_in_steps = lj_gc_xr_incsep;
     if (gcref(g->jit_L))  /* Don't run atomic phase on trace. */
       return LJ_MAX_MEM;
     if (gc_xr_deferred(g))
       return LJ_MAX_MEM;
-    gc_xr_sep_steps = lj_gc_xr_incsep;
     lj_gc_xr_udata[0] = lj_gc_xr_udata[1] = lj_gc_xr_udata[2] = 0;
-    atomic(g, L);
-    if (gc_xr_sep_steps) {
+    atomic(g, L, separate_in_steps);
+    if (separate_in_steps) {
       g->gc.state = GCSxrseparate;
       return 0;
     }
     g->gc.state = GCSsweepstring;  /* Start of sweep phase. */
     g->gc.sweepstr = 0;
     return 0;
+  }
   case GCSxrseparate: {
     size_t n = gc_xr_separate(g, 500);
-    if (gcref(*gc_xr_sepcur) == NULL) {
+    if (gcref(*mref(g->gc.sweep, GCRef)) == NULL) {
+      setmref(g->gc.sweep, &g->gc.root);
       g->gc.state = GCSsweepstring;  /* Start of sweep phase. */
       g->gc.sweepstr = 0;
     }
@@ -836,7 +828,7 @@ static size_t gc_onestep(lua_State *L)
 uint64_t lj_gc_xr_inline_us = 0;
 int lj_gc_xr_slow_states = 0; /* bit per GC state a step over 10 ms of those began in, LUA_GCXRSLOW */
 
-static int gc_step(lua_State *L);
+static int gc_step(lua_State *L, uint64_t deadline);
 
 /* Perform a limited amount of incremental GC steps. */
 int LJ_FASTCALL lj_gc_step(lua_State *L)
@@ -853,7 +845,7 @@ int LJ_FASTCALL lj_gc_step(lua_State *L)
     uint64_t us;
     if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&t0);
-    res = gc_step(L);
+    res = gc_step(L, 0);
     QueryPerformanceCounter(&t1);
     us = (uint64_t)(t1.QuadPart - t0.QuadPart) * 1000000 / (uint64_t)freq.QuadPart;
     lj_gc_xr_inline_us += us;
@@ -862,10 +854,10 @@ int LJ_FASTCALL lj_gc_step(lua_State *L)
     return res;
   }
 #endif
-  return gc_step(L);
+  return gc_step(L, 0);
 }
 
-static int gc_step(lua_State *L)
+static int gc_step(lua_State *L, uint64_t deadline)
 {
   global_State *g = G(L);
   MSize lim;
@@ -883,7 +875,11 @@ static int gc_step(lua_State *L)
       g->vmstate = ostate;
       return 1;  /* Finished a GC cycle. */
     }
-  } while ((int32_t)lim > 0);
+    if (deadline && g->gc.state == GCSfinalize && gcref(g->gc.mmudata) != NULL) {
+      g->vmstate = ostate;
+      return 2;  /* Leave callbacks to the VM owner on the main thread. */
+    }
+  } while ((int32_t)lim > 0 && (!deadline || gc_xr_us() < deadline));
   if (g->gc.debt < GCSTEPSIZE) {
     g->gc.threshold = g->gc.total + GCSTEPSIZE;
     g->vmstate = ostate;
@@ -894,6 +890,31 @@ static int gc_step(lua_State *L)
     g->vmstate = ostate;
     return 0;
   }
+}
+
+int lj_gc_xr_timedstep(lua_State *L, int budget_us)
+{
+  global_State *g = G(L);
+  const int old_inside = lj_gc_xr_inside, old_worker = lj_gc_xr_worker;
+  int res = 0;
+  uint64_t deadline = 0;
+#if LJ_TARGET_WINDOWS
+  if (budget_us > 0)
+    deadline = gc_xr_us() + (uint64_t)budget_us;
+#else
+  UNUSED(budget_us);
+#endif
+  lj_gc_xr_inside = lj_gc_xr_worker = 1;
+  do {
+    if (g->gc.state == GCSfinalize && gcref(g->gc.mmudata) != NULL) {
+      res = 2;
+      break;
+    }
+    res = gc_step(L, deadline);
+  } while (res <= 0 && deadline && gc_xr_us() < deadline);
+  lj_gc_xr_inside = old_inside;
+  lj_gc_xr_worker = old_worker;
+  return res > 0 ? res : 0;
 }
 
 /* Ditto, but fix the stack top first. */

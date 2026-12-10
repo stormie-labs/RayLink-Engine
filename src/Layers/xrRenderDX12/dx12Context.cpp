@@ -46,7 +46,13 @@ struct ContextStats
 	u64 frames, draws, dispatches, barrier_calls, barriers, pso_sets, root_sets, srv_tables, srv_table_hits,
 		srv_table_sets, sampler_tables, cbv_sets, rt_sets, vb_sets, ib_sets, vp_sets, sc_sets, clears, copies, submits;
 	// Threaded: the worker's time in commands, of that waiting for the GPU (a frame in flight free) and in Present
-	u64 worker_ticks, gpu_wait_ticks, present_ticks;
+	u64 worker_ticks, gpu_wait_ticks, allocator_waits, allocator_wait_max, present_ticks;
+};
+
+struct FenceWaitStats
+{
+	std::atomic<u64> calls{ 0 };
+	std::atomic<u64> ticks{ 0 };
 };
 
 static u64 Ticks()
@@ -182,6 +188,10 @@ struct Context::Impl : public Context::NativeRecorder
 	u64 stats_start_ticks = 0;
 	std::atomic<u64> caller_wait_ticks{ 0 }; // the calling thread waiting for the worker (counted always)
 	u64 caller_wait_start = 0;
+	FenceWaitStats pacing_waits, readback_waits;
+	u64 pacing_calls_start = 0, pacing_ticks_start = 0;
+	u64 readback_calls_start = 0, readback_ticks_start = 0;
+	std::atomic<bool> sample_caller_fence_waits{ false };
 	std::unordered_map<std::wstring, u64> stats_event_barriers;
 	UINT draws_since_submit = 0;
 	u32 submits_this_frame = 0, submits_last_frame = 0;
@@ -1149,10 +1159,18 @@ struct Context::Impl : public Context::NativeRecorder
 		recorded_frame.store(caller_frame, std::memory_order_release);
 		frame_fence[frame_index] = fence;
 		frame_index = (frame_index + 1) % kFrames;
-		const u64 wait_from = Ticks();
-		dev->WaitFence(frame_fence[frame_index]);
-		if (stats_on)
-			stats.gpu_wait_ticks += Ticks() - wait_from;
+		const u64 reuse_fence = frame_fence[frame_index];
+		if (!stats_on)
+			dev->WaitFence(reuse_fence);
+		else if (dev->Completed() < reuse_fence)
+		{
+			const u64 wait_from = Ticks();
+			dev->WaitFence(reuse_fence);
+			const u64 elapsed = Ticks() - wait_from;
+			stats.gpu_wait_ticks += elapsed;
+			++stats.allocator_waits;
+			stats.allocator_wait_max = (std::max)(stats.allocator_wait_max, elapsed);
+		}
 		allocator[frame_index]->Reset();
 		list->Reset(allocator[frame_index], nullptr);
 		const u64 completed = dev->Completed();
@@ -1185,6 +1203,7 @@ struct Context::Impl : public Context::NativeRecorder
 	void ReportStats()
 	{
 		stats_on = false;
+		sample_caller_fence_waits.store(false, std::memory_order_relaxed);
 		const ContextStats& t = stats;
 		const double n = double(t.frames ? t.frames : 1);
 		Msg("* [stat_dx12] per frame over %llu frames: %.0f draws, %.0f dispatches, %.0f barriers in %.0f calls, %.0f pipeline "
@@ -1194,6 +1213,13 @@ struct Context::Impl : public Context::NativeRecorder
 		    t.frames, t.draws / n, t.dispatches / n, t.barriers / n, t.barrier_calls / n, t.pso_sets / n, t.root_sets / n,
 		    t.srv_tables / n, t.srv_table_hits / n, t.srv_table_sets / n, t.sampler_tables / n, t.cbv_sets / n, t.rt_sets / n,
 		    t.vb_sets / n, t.ib_sets / n, t.vp_sets / n, t.sc_sets / n, t.clears / n, t.copies / n, t.submits / n);
+		Msg("* [stat_dx12] pending fence waits: frame allocator %llu (%.3f ms/frame, max %.3f ms); "
+		    "frame pacing %llu (%.3f ms/frame); CPU readback %llu (%.3f ms/frame)",
+		    t.allocator_waits, TicksMs(t.gpu_wait_ticks) / n, TicksMs(t.allocator_wait_max),
+		    pacing_waits.calls.load(std::memory_order_relaxed) - pacing_calls_start,
+		    TicksMs(pacing_waits.ticks.load(std::memory_order_relaxed) - pacing_ticks_start) / n,
+		    readback_waits.calls.load(std::memory_order_relaxed) - readback_calls_start,
+		    TicksMs(readback_waits.ticks.load(std::memory_order_relaxed) - readback_ticks_start) / n);
 		std::vector<std::pair<u64, std::wstring>> top;
 		for (const auto& e : stats_event_barriers)
 			top.emplace_back(e.second, e.first);
@@ -1971,12 +1997,16 @@ float Context::WaitGpuFrame(UINT back)
 	const u64 fence = m_impl->frame_fences[target % Impl::kFrameRing];
 	if (f.dev->Completed() >= fence)
 		return 0.f;
-	LARGE_INTEGER t0, t1, freq;
-	QueryPerformanceCounter(&t0);
+	const bool sample_wait = m_impl->sample_caller_fence_waits.load(std::memory_order_relaxed);
+	const u64 start = Ticks();
 	f.dev->WaitFence(fence);
-	QueryPerformanceCounter(&t1);
-	QueryPerformanceFrequency(&freq);
-	return float(double(t1.QuadPart - t0.QuadPart) * 1000.0 / double(freq.QuadPart));
+	const u64 elapsed = Ticks() - start;
+	if (sample_wait)
+	{
+		m_impl->pacing_waits.calls.fetch_add(1, std::memory_order_relaxed);
+		m_impl->pacing_waits.ticks.fetch_add(elapsed, std::memory_order_relaxed);
+	}
+	return float(TicksMs(elapsed));
 }
 
 //-------------------------------------------------------------------------------------------------------------------
@@ -2993,7 +3023,15 @@ HRESULT Context::Map(Resource* res, UINT sub, D3D11_MAP type, UINT flags, D3D11_
 				}
 				if (pending)
 					f.Synchronize();
+				const bool sample_wait = m_impl->sample_caller_fence_waits.load(std::memory_order_relaxed) &&
+				    f.dev->Completed() < fence;
+				const u64 wait_from = sample_wait ? Ticks() : 0;
 				f.dev->WaitFence(fence);
+				if (sample_wait)
+				{
+					m_impl->readback_waits.calls.fetch_add(1, std::memory_order_relaxed);
+					m_impl->readback_waits.ticks.fetch_add(Ticks() - wait_from, std::memory_order_relaxed);
+				}
 			}
 			D3D12_RANGE range = { SIZE_T(l.offset), SIZE_T(l.offset + u64(l.depth_pitch) * l.depth) };
 			void* p = nullptr;
@@ -3336,6 +3374,11 @@ void Context::StartStats(float seconds)
 		c.stats_end_ms = GetTickCount64() + u64(seconds * 1000.f);
 		c.stats_start_ticks = Ticks();
 		c.caller_wait_start = c.caller_wait_ticks.load();
+		c.pacing_calls_start = c.pacing_waits.calls.load(std::memory_order_relaxed);
+		c.pacing_ticks_start = c.pacing_waits.ticks.load(std::memory_order_relaxed);
+		c.readback_calls_start = c.readback_waits.calls.load(std::memory_order_relaxed);
+		c.readback_ticks_start = c.readback_waits.ticks.load(std::memory_order_relaxed);
+		c.sample_caller_fence_waits.store(true, std::memory_order_relaxed);
 		c.stats_on = true;
 		Msg("* [stat_dx12] measuring for %.0f s", seconds);
 	});

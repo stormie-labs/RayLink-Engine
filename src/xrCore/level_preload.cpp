@@ -27,6 +27,7 @@ string64 s_level = "";
 std::thread s_thread;
 std::atomic<bool> s_stop{false};
 std::atomic<bool> s_done{false};
+std::atomic<bool> s_active{false};
 u64 s_read_bytes = 0, s_taken_bytes = 0;
 u32 s_taken = 0;
 float s_read_ms = 0.f;
@@ -54,45 +55,52 @@ void stop_thread()
 		s_thread.join();
 }
 
-void run(std::string level)
+void run(std::string level, u64 budget)
 {
 	SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
 	CTimer timer;
 	timer.Start();
 	string_path folder;
-	xr_sprintf(folder, "%s\\", level.c_str());
-	xr_vector<LPSTR>* files = FS.file_list_open("$game_levels$", folder, FS_ListFiles | FS_RootOnly);
+	string_path relative_folder;
+	xr_sprintf(relative_folder, "%s\\", level.c_str());
+	FS.update_path(folder, "$game_levels$", relative_folder);
+	FS_FileSet files;
+	FS.file_list(files, folder, FS_ListFiles | FS_RootOnly, "*");
 	u64 total = 0;
-	u32 count = 0;
-	const u64 budget = u64(_max(budget_mb, 0)) << 20;
-	if (files)
+	u64 skipped_bytes = 0;
+	u32 count = 0, skipped = 0;
+	for (const FS_File& file : files)
 	{
-		for (LPSTR name : *files)
+		if (s_stop)
+			break;
+		// Collision data uses its own cache in appdata.
+		if (strstr(file.name.c_str(), ".cform") || file.size <= 0)
+			continue;
+		// Opening an archive member may already decompress it. Check the indexed size first.
+		if (u64(file.size) > budget - total)
 		{
-			if (s_stop)
-				break;
-			// The collision model comes from appdata\cform_cache; spawn and graph data aren't per level
-			if (strstr(name, ".cform") || strchr(name, '\\'))
-				continue;
-			string_path rel, full;
-			xr_sprintf(rel, "%s\\%s", level.c_str(), name);
-			FS.update_path(full, "$game_levels$", rel);
-			IReader* R = FS.r_open(full);
-			if (!R)
-				continue;
-			const u32 size = u32(R->length());
-			if (size && total + size <= budget)
-			{
-				void* data = xr_malloc(size);
-				CopyMemory(data, R->pointer(), size);
-				total += size;
-				++count;
-				std::lock_guard<std::mutex> lock(s_lock);
-				s_files[key_of(full)] = {data, size};
-			}
-			FS.r_close(R);
+			++skipped;
+			skipped_bytes += file.size;
+			continue;
 		}
-		FS.file_list_close(files);
+		string_path full;
+		xr_sprintf(full, "%s%s", folder, file.name.c_str());
+		IReader* R = FS.r_open(full);
+		if (!R)
+			continue;
+		const int length = R->length();
+		// Keep the budget even if a loose file changed since the index was read.
+		if (!s_stop && length > 0 && u64(length) <= budget - total)
+		{
+			const u32 size = u32(length);
+			void* data = xr_malloc(size);
+			CopyMemory(data, R->pointer(), size);
+			total += size;
+			++count;
+			std::lock_guard<std::mutex> lock(s_lock);
+			s_files[key_of(full)] = {data, size};
+		}
+		FS.r_close(R);
 	}
 	std::lock_guard<std::mutex> lock(s_lock);
 	s_read_bytes = total;
@@ -100,13 +108,17 @@ void run(std::string level)
 	s_done = true;
 	Msg("* Level preload: %s, %u files, %.0f MB read ahead in %.0f ms%s", level.c_str(), count, double(total) / 1048576.0,
 	    s_read_ms, s_stop ? " (stopped)" : "");
+	if (skipped)
+		Msg("* Level preload: %s, budget skipped %u files (%.1f MiB) before opening them",
+		    level.c_str(), skipped, double(skipped_bytes) / 1048576.0);
 }
 }
 
 void start(LPCSTR level)
 {
-	if (!enabled || !level || !level[0])
+	if (!enabled || budget_mb <= 0 || !level || !level[0])
 		return;
+	const u64 budget = u64(budget_mb) << 20;
 	{
 		std::lock_guard<std::mutex> lock(s_lock);
 		s_last_asked = GetTickCount64();
@@ -117,17 +129,18 @@ void start(LPCSTR level)
 	std::lock_guard<std::mutex> lock(s_lock);
 	free_all();
 	xr_strcpy(s_level, level);
+	s_active.store(true, std::memory_order_release);
 	s_stop = false;
 	s_done = false;
 	s_read_bytes = s_taken_bytes = 0;
 	s_taken = 0;
 	Msg("* Level preload: reading %s ahead (near its level changer)", level);
-	s_thread = std::thread(run, std::string(level));
+	s_thread = std::thread(run, std::string(level), budget);
 }
 
 IReader* take(LPCSTR full_path)
 {
-	if (!s_level[0])
+	if (!s_active.load(std::memory_order_acquire))
 		return nullptr;
 	std::lock_guard<std::mutex> lock(s_lock);
 	auto it = s_files.find(key_of(full_path));
@@ -151,6 +164,7 @@ void loaded(LPCSTR level)
 		    double(s_taken_bytes) / 1048576.0, double(s_read_bytes - _min(s_read_bytes, s_taken_bytes)) / 1048576.0);
 	free_all();
 	s_level[0] = 0;
+	s_active.store(false, std::memory_order_release);
 }
 
 LPCSTR pending()
@@ -164,6 +178,7 @@ void shutdown()
 	std::lock_guard<std::mutex> lock(s_lock);
 	free_all();
 	s_level[0] = 0;
+	s_active.store(false, std::memory_order_release);
 }
 
 void expire(u32 ms)
@@ -175,5 +190,6 @@ void expire(u32 ms)
 	Msg("* Level preload: %s not needed for %u s, freed", s_level, ms / 1000);
 	free_all();
 	s_level[0] = 0;
+	s_active.store(false, std::memory_order_release);
 }
 }

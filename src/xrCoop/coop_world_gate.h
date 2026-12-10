@@ -113,6 +113,10 @@ inline Need need_of(Msg type)
 	case Msg::PlayerAnim:
 	case Msg::PlayerShot:
 	case Msg::VoiceFrame: // voice from a world that has been replaced is stale
+	case Msg::VoiceRadioState:
+	case Msg::VoiceRadioSync:
+	case Msg::VoiceRadioTrunk:
+	case Msg::VoiceRadioDelivery:
 	case Msg::PlayerGrenade:
 	case Msg::PlayerHit: // a hit of a world that is gone must not hurt the next one
 	case Msg::EntitySnapshot: // unreliable lane

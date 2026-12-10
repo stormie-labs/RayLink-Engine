@@ -26,11 +26,10 @@ public:
 	virtual void Release();
 
 #ifdef USE_DX11
-	// Tree instancing (r4_tree_instancing, r__dsgraph_render.cpp): trees with the same instance_key draw the same
-	// geometry and share one draw, each with its own constants (instance_rows float4: m_xform, m_xform_v, c_scale,
-	// c_bias, c_sun as the shader reads them)
+	// The key groups candidates for a shared draw. Verify their geometry before using the instanced shader.
 	static const u32 instance_rows = 9;
 	virtual u64 instance_key(float LOD) { return 0; } // 0: not instanced
+	virtual bool same_instance_geometry(const FTreeVisual& other) const;
 	void write_instance(Fvector4* rows) const;
 	virtual void render_instances(float LOD, u32 count) {} // the shared constants (this tree's), then count instances
 protected:
@@ -76,6 +75,7 @@ public:
 	virtual void Render(float LOD); // LOD - Level Of Detail  [0.0f - min, 1.0f - max], Ignored
 #ifdef USE_DX11
 	virtual u64 instance_key(float LOD);
+	bool same_instance_geometry(const FTreeVisual& other) const override;
 	virtual void render_instances(float LOD, u32 count);
 #endif
 	virtual void Load(LPCSTR N, IReader* data, u32 dwFlags);

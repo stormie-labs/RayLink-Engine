@@ -40,6 +40,7 @@ using namespace luabind;
 class_<CScriptGameObject> script_register_game_object2(class_<CScriptGameObject> &&instance)
 {
 	return std::move(instance)
+		.def("is_valid", &CScriptGameObject::is_valid)
 		.def("add_sound",
 		     SAFE_WRAP((u32 (CScriptGameObject::*)(LPCSTR, u32, ESoundTypes, u32, u32, u32))(&CScriptGameObject::add_sound)))
 		.def("add_sound",

@@ -297,7 +297,6 @@ void CActor::IR_OnMouseWheel(int direction)
         }
     }
 #endif
-
 	if (mouseWheelInvertZoom) {
 		if (inventory().Action((direction > 0) ? (u16)kWPN_ZOOM_DEC : (u16)kWPN_ZOOM_INC, CMD_START)) return;
 	} else {

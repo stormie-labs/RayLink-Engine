@@ -1350,6 +1350,8 @@ int psLua_GCPause = 0;
 // lua_gc_finalize_us: with the paced parallel GC the finalizers (their __gc: game code) run on the main thread at the
 // start of the level's frame, for up to this many microseconds a frame, not on the parallel GC's thread
 int psLua_GCFinalizeUs = 1000;
+// Zero keeps the original paced worker loop. A positive value bounds each native slice between GC steps.
+int psLua_GCWorkerSliceUs = 0;
 extern BOOL psLua_ParallelGC;
 extern BOOL psLua_ParallelGC_debug;
 
@@ -1408,6 +1410,13 @@ int CLevel::LuaGC()
         return lua_gc(L, LUA_GCSTEP, psLua_ParallelGCStep);
     if (!lua_gc(L, LUA_GCXRDUE, 90))
         return 1; // nothing to do yet
+    if (psLua_GCWorkerSliceUs)
+    {
+        const int result = lua_gc(L, LUA_GCXRTIMEDSTEP, psLua_GCWorkerSliceUs);
+        if (result == 1)
+            lua_gc_cycle_log(L);
+        return result > 0 ? 1 : 0;
+    }
     const u64 until = CPU::QPC() + CPU::qpc_freq / 2000;
     do
     {
@@ -1424,9 +1433,13 @@ int CLevel::LuaGC()
 }
 void CLevel::LuaGCDebug()
 {
-    static int mem_kb = 0;
-    mem_kb = lua_gc(ai().script_engine().lua(), LUA_GCCOUNT, 0);
-    Msg("[Lua] CLevel::LuaGCDebug mem_kb %llu, times performed %d", mem_kb, Device.LuaGCCount);
+    lua_State* L = ai().script_engine().lua();
+    const int heap_kb = lua_gc(L, LUA_GCCOUNT, 0);
+    const int heap_bytes = lua_gc(L, LUA_GCCOUNTB, 0);
+    const int debt_kb = lua_gc(L, LUA_GCXRDEBTKB, 0);
+    const int due = lua_gc(L, LUA_GCXRDUE, 90);
+    Msg("[Lua GC] heap=%d KB + %d B, debt=%d KB, due_at_90%%=%d, frame_gc_calls=%d",
+        heap_kb, heap_bytes, debt_kb, due, Device.LuaGCCount);
 }
 
 #ifdef DEBUG_PRECISE_PATH
@@ -1450,7 +1463,7 @@ void CLevel::OnRender()
 	if (game && CurrentGameUI() && &CurrentGameUI()->GetPdaMenu() != nullptr)
 	{
 		CUIPdaWnd* pda = &CurrentGameUI()->GetPdaMenu();
-		if (psActorFlags.test(AF_3D_PDA) && pda->IsShown())
+		if (psActorFlags.test(AF_3D_PDA) && pda->IsShown() && Render->BeginPdaUI())
 		{
 			ps_r4_hdr10_pda = 1; // !!! HACK !!!
 
@@ -1492,7 +1505,7 @@ void CLevel::OnRender()
 				if (is_top)
 					cursor->OnRender();
 			}
-			Render->RenderToTarget(Render->rtPDA);
+			Render->EndPdaUI();
 
 			ps_r4_hdr10_pda = 0;
 		}

@@ -15,7 +15,8 @@ struct Info
 // Reads the header; false for files this loader can't handle
 bool info(const void* data, size_t length, Info& out);
 
-// skip: mip levels to drop (at most all but one; block-compressed top levels stay multiples of 4). Returns the texture
+// skip: mip levels to drop (at most all but one). DXT top levels with partial blocks are decoded to RGBA8.
+// Returns the texture
 // (STAGING with CPU write when staging, else IMMUTABLE), its mip count and the levels skipped
 ID3DBaseTexture* load(const void* data, size_t length, int skip, bool staging, u32& mips_out, int& skipped);
 

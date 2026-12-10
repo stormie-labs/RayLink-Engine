@@ -14,6 +14,7 @@ private:
 		u32 dwTimeForExecute;
 		u32 dwTimeOfLastExecute;
 		ISheduled* Object;
+		u64 predicted_update_ticks = 0;
 
 		IC bool operator <(Item& I)
 		{

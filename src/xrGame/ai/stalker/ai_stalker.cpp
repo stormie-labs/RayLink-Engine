@@ -1155,13 +1155,22 @@ void CAI_Stalker::shedule_Update(u32 DT)
 			{
 				animation().play_delayed_callbacks();
 
-				::luabind::functor<bool> funct;
-				float distance = Actor()->Position().distance_to(Position());
-				auto luaObject = lua_game_object();
-				if (luaObject && distance < NPCsLookAtActorMinDistance && ai().script_engine().functor("_G.CNPCBeforeLookAtActor", funct))
+				const Fvector& actor_position = Actor()->Position();
+				const Fvector& stalker_position = Position();
+				const float look_at_distance = NPCsLookAtActorMinDistance;
+				if (actor_position.distance_to_sqr(stalker_position) <= _sqr(look_at_distance + 0.001f))
 				{
-					PROF_EVENT("lua/_G.CNPCBeforeLookAtActor");
-					LookAtActorLuaResult = funct(luaObject, distance);
+					const float distance = actor_position.distance_to(stalker_position);
+					if (distance < look_at_distance)
+					{
+						::luabind::functor<bool> funct;
+						auto luaObject = lua_game_object();
+						if (luaObject && ai().script_engine().functor("_G.CNPCBeforeLookAtActor", funct))
+						{
+							PROF_EVENT("lua/_G.CNPCBeforeLookAtActor");
+							LookAtActorLuaResult = funct(luaObject, distance);
+						}
+					}
 				}
 
 #ifndef USE_SCHEDULER_IN_AGENT_MANAGER
@@ -1661,9 +1670,13 @@ void CAI_Stalker::LookAtActor(CBoneInstance* headBone) {
 	if (!NPCsLookAtActor)
 		return LookAtActorSoftReset(headBone);
 
-	// soft reset if far enough
-	float distance = Actor()->Position().distance_to(Position());
-	if (distance > NPCsLookAtActorMinDistance)
+	// Reject distant stalkers before calculating the exact distance.
+	const Fvector& actor_position = Actor()->Position();
+	const Fvector& stalker_position = Position();
+	const float look_at_distance = NPCsLookAtActorMinDistance;
+	if (actor_position.distance_to_sqr(stalker_position) > _sqr(look_at_distance + 0.001f))
+		return LookAtActorSoftReset(headBone);
+	if (actor_position.distance_to(stalker_position) > look_at_distance)
 		return LookAtActorSoftReset(headBone);
 
 	// soft reset if can't see actor

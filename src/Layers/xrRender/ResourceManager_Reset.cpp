@@ -106,8 +106,12 @@ void mdump(C c)
 		Msg("*        : %3d: %s", I->second->dwReference.load(std::memory_order_relaxed), I->second->cName.c_str());
 }
 
+extern xr_task_group textures_load_tasks;
+
 CResourceManager::~CResourceManager()
 {
+	textures_load_tasks.wait();
+	m_prefetched.clear();
 	DestroyNecessaryTextures();
 	Dump(false);
 }

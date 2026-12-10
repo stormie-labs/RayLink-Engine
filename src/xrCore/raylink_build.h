@@ -2,13 +2,13 @@
 #pragma once
 
 #ifndef RAYLINK_BUILD
-#define RAYLINK_BUILD 0
+#define RAYLINK_BUILD 73
 #endif
 
 #ifndef RAYLINK_COOP_BUILD_DATE
-#define RAYLINK_COOP_BUILD_DATE "Dec  4 2026"
+#define RAYLINK_COOP_BUILD_DATE "Dec  9 2026"
 #endif
 
 #ifndef RAYLINK_COOP_BUILD_TIME
-#define RAYLINK_COOP_BUILD_TIME "16:14:03"
+#define RAYLINK_COOP_BUILD_TIME "14:54:25"
 #endif

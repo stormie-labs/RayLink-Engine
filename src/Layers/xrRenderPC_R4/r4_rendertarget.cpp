@@ -712,25 +712,14 @@ CRenderTarget::CRenderTarget(LPCSTR name, u32 width, u32 height)
 
 		rt_dof = createUnique(r2_RT_dof, w, h, RImplementation.o.dx11_hdr10 ? D3DFMT_A16B16G16R16F : D3DFMT_A8R8G8B8);
 
-		// pip rt_secondVP format must match rt_Generic_0/rt_Color so phase_svp_capture's CopyResource
-		// (and the legacy fakescope copy) have matching formats, else D3D rejects the copy
-		// pip the SVP rt_secondVP is the eval OUTPUT, pin it to display-res (svp_height) so a render-
-		// extent SVP upsamples into it, at gate 0 the SVP target already is svp_height so this is a no-op
-		// pip rt_secondVP follows the SVP target (render extent), the DLSS stub copies the scene into it and
-		// the scope lens upscales it. Ascii repoints out_rtv to a display-res UAV target for the real eval
-		u32 svp_out_w = w;
-		u32 svp_out_h = h;
-		// pip DLSS output usually needs a UAV, add it ONLY on the SVP rt_secondVP at gate != 0. a BGRA
-		// (A8R8G8B8) target cannot take a typed UAV on many GPUs, so create it only on the UAV-safe HDR
-		// format, Ascii must pick a UAV-capable SVP output for real DLSS. gate 0 keeps the stock target
+		// The scope captures Generic_0, whose format can differ from the albedo target.
 		m_svp_dlss_built = (!isMain && ps_r__svp_dlss != 0);
-		bool svp_uav = (m_svp_dlss_built && rt_Color->fmt == D3DFMT_A16B16G16R16F);
-		if (RImplementation.o.dx11_hdr10) {
-			rt_secondVP = createUnique(r2_RT_secondVP, svp_out_w, svp_out_h, rt_Color->fmt, 1, svp_uav); //--#SM+#-- +SecondVP+
-			rt_ui_pda = createUnique(r2_RT_ui, isMain ? m_upscale_output_w : w, isMain ? m_upscale_output_h : h, D3DFMT_A2R10G10B10); // NOTE: this is a hack to use DXGI R10G10B10A2_UNORM
-		} else {
-			rt_secondVP = createUnique(r2_RT_secondVP, svp_out_w, svp_out_h, rt_Color->fmt, 1, svp_uav); //--#SM+#-- +SecondVP+
-			rt_ui_pda = createUnique(r2_RT_ui, isMain ? m_upscale_output_w : w, isMain ? m_upscale_output_h : h, D3DFMT_A8R8G8B8);
+		const bool svp_uav = m_svp_dlss_built && rt_Generic_0->fmt == D3DFMT_A16B16G16R16F;
+		rt_secondVP = createUnique(r2_RT_secondVP, w, h, rt_Generic_0->fmt, 1, svp_uav);
+		if (isMain)
+		{
+			const D3DFORMAT format = RImplementation.o.dx11_hdr10 ? D3DFMT_A2R10G10B10 : D3DFMT_A8R8G8B8;
+			rt_ui_pda = createUnique(r2_RT_ui, m_upscale_output_w, m_upscale_output_h, format);
 		}
 
 		// DX12 samples the base level until a native mip generator is available.
@@ -1242,7 +1231,7 @@ CRenderTarget::CRenderTarget(LPCSTR name, u32 width, u32 height)
 			desc.CPUAccessFlags = 0;
 			desc.MiscFlags = 0;
 
-			D3D_SUBRESOURCE_DATA subData;
+			D3D_SUBRESOURCE_DATA subData = {};
 
 			subData.pSysMem = tempData;
 			subData.SysMemPitch = desc.Width * 2;
@@ -1362,7 +1351,7 @@ CRenderTarget::CRenderTarget(LPCSTR name, u32 width, u32 height)
 			desc.CPUAccessFlags = 0;
 			desc.MiscFlags = 0;
 
-			D3D_SUBRESOURCE_DATA subData[TEX_jitter_count];
+			D3D_SUBRESOURCE_DATA subData[TEX_jitter_count] = {};
 
 			for (int it = 0; it < TEX_jitter_count - 1; it++)
 			{
@@ -1545,7 +1534,9 @@ int ps_r4_post_pingpong = 1;
 
 void CRenderTarget::post_chain_begin()
 {
-	m_post_chain = ps_r4_post_pingpong && !RImplementation.o.dx10_msaa && rt_Color->dwWidth == rt_Generic_0->dwWidth &&
+	// The scope uses separate shader aliases. Keep their surfaces stable throughout post-processing.
+	m_post_chain = this == RImplementation.TargetMain && ps_r4_post_pingpong &&
+		!RImplementation.o.dx10_msaa && rt_Color->dwWidth == rt_Generic_0->dwWidth &&
 		rt_Color->dwHeight == rt_Generic_0->dwHeight && rt_Color->fmt == rt_Generic_0->fmt;
 	m_post_swaps = 0;
 }

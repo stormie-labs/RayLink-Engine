@@ -297,6 +297,20 @@
 		<text>Максимальное расстояние движения тумана (scope_fog_travel)</text>
 	</string>
 
+	<!-- Picture in Picture -->
+	<string id="ui_mm_menu_pip">
+		<text>PiP (картинка в картинке)</text>
+	</string>
+	<string id="ui_mm_pip_modded_exes">
+		<text>PiP (картинка в картинке)</text>
+	</string>
+	<string id="ui_mm_modded_exes_visual_pip_r__svpscope">
+		<text>Система прицелов PiP (r__svpscope)</text>
+	</string>
+	<string id="ui_mm_modded_exes_visual_pip_r__svpscope_desc">
+		<text>Выкл. — штатные прицелы; вкл. — рендер через объектив прицела отдельной PiP-картинкой.</text>
+	</string>
+
 	<!-- Particles -->
 	<string id="ui_mm_particles_modded_exes">
 		<text>Партикли</text>
@@ -1747,5 +1761,17 @@
 
 	<string id="ui_mm_modded_exes_optimizations_unstable_text">
 		<text>Опции ниже нестабильны и приводят к багам и вылетам, включать их не рекомендуется</text>
+	</string>
+	<string id="ui_mm_video_advanced_svp_hip_lens">
+		<text>Эффект линзы от бедра</text>
+	</string>
+	<string id="ui_mm_video_advanced_svp_hip_lens_desc">
+		<text>Показывает отражения и загрязнение на линзе прицела, когда оружие опущено.</text>
+	</string>
+	<string id="ui_mm_video_advanced_svp_performance_profile">
+		<text>&#1055;&#1088;&#1086;&#1092;&#1080;&#1083;&#1100; &#1087;&#1088;&#1086;&#1080;&#1079;&#1074;&#1086;&#1076;&#1080;&#1090;&#1077;&#1083;&#1100;&#1085;&#1086;&#1089;&#1090;&#1080; PiP</text>
+	</string>
+	<string id="ui_mm_video_advanced_svp_performance_profile_desc">
+		<text>&#1042;&#1082;&#1083;. &#1087;&#1088;&#1080;&#1084;&#1077;&#1085;&#1103;&#1077;&#1090; PiP Performance; &#1074;&#1099;&#1082;&#1083;. &#1074;&#1086;&#1089;&#1089;&#1090;&#1072;&#1085;&#1072;&#1074;&#1083;&#1080;&#1074;&#1072;&#1077;&#1090; &#1079;&#1085;&#1072;&#1095;&#1077;&#1085;&#1080;&#1103;, &#1089;&#1086;&#1093;&#1088;&#1072;&#1085;&#1077;&#1085;&#1085;&#1099;&#1077; &#1076;&#1086; &#1074;&#1082;&#1083;&#1102;&#1095;&#1077;&#1085;&#1080;&#1103;. &#1054;&#1073;&#1097;&#1072;&#1103; &#1087;&#1086;&#1089;&#1090;&#1086;&#1073;&#1088;&#1072;&#1073;&#1086;&#1090;&#1082;&#1072; &#1085;&#1077; &#1084;&#1077;&#1085;&#1103;&#1077;&#1090;&#1089;&#1103;.</text>
 	</string>
 </string_table>

@@ -6,7 +6,8 @@
 // being updated and the Lua frames. At the end a report to logs\lua_sample_<time>.txt: time per object section and per
 // Lua function (its own and with what it calls), the slowest stacks; for all updates and for the long ones. 0 ends it
 // early.
-// stat_luabind_objects 1 / 0: the luabind objects scripts make (each a userdata the Lua GC finalizes) by class, to the log
+// stat_luabind_objects 1 / 0: the luabind objects scripts make (each a userdata the Lua GC finalizes) by class, to the log;
+// the report includes net uncollected objects since the capture began, not the live total
 namespace lua_sampler
 {
 	enum kind

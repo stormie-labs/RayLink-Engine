@@ -6,6 +6,7 @@
 #include "../../xrEngine/svp_gameplay_cvars.h"
 #if defined(USE_DX11)
 #include "../../../gamedata/shaders/r3/scope_defines.h" // SCOPE_PHASE_* (kept in sync with the shader)
+#include "../xrRender/svp_console.h"
 #include "svp_physical_optics.h" // pip physical aperture math (exit pupil, virtual eye follower)
 #include "svp_optics.h"
 #endif
@@ -1614,7 +1615,13 @@ void CRenderTarget::phase_3DSSReticle()
 
 			{ PIX_EVENT(SCOPE_PHASE_RETICLE); draw_scope(s_scope_color_write, []() { RCache.set_c("scope_phase", SCOPE_PHASE_RETICLE); }); }
 			{ PIX_EVENT(SCOPE_PHASE_SHADOW);  draw_scope(s_scope_color_write, []() { RCache.set_c("scope_phase", SCOPE_PHASE_SHADOW); }); }
-			{ PIX_EVENT(SCOPE_PHASE_LENS);    draw_scope(s_scope_color_write, []() { RCache.set_c("scope_phase", SCOPE_PHASE_LENS); }); }
+			// The raise factor keeps the lens effect through the ADS transition and works with unmagnified optics.
+			const bool raised = g_pGamePersistent && g_pGamePersistent->m_pGShaderConstants->hud_params.x > EPS;
+			if (svp || raised || ps_r__svp_lens_shooter_hip)
+			{
+				PIX_EVENT(SCOPE_PHASE_LENS);
+				draw_scope(s_scope_color_write, []() { RCache.set_c("scope_phase", SCOPE_PHASE_LENS); });
+			}
 
 			// The focus depth belongs only to a real SVP image
 			if (svp)

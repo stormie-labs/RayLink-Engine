@@ -15,6 +15,7 @@
 #include "xrCoop/coop_validate.h"
 #include "xrCoop/coop_ids.h"
 #include "xrCoop/coop_player_touch_rules.h" // TZ P75: drop_stale
+#include "xrCoop/coop_voice_position.h"
 
 #include "Level.h"
 #include "Actor.h"
@@ -45,6 +46,9 @@ struct Sample
 {
 	State s;
 	u64 local_time = 0; // sender time mapped to our clock
+	u64 received_at = 0;
+	u32 world_epoch = 0;
+	u32 world_generation = 0;
 };
 
 struct Track
@@ -111,6 +115,9 @@ void push_sample(u16 avatar, const State& s)
 	Sample smp;
 	smp.s = s;
 	smp.local_time = u64(s64(s.time_ms) + t.clock_offset);
+	smp.received_at = now;
+	smp.world_epoch = mgr().session().world_epoch();
+	smp.world_generation = join::world_generation();
 	t.samples.push_back(smp);
 	while (t.samples.size() > kMaxSamples)
 		t.samples.pop_front();
@@ -350,6 +357,22 @@ bool reported_position(u16 avatar_id, Fvector& pos, u64& age_ms)
 	pos = last.s.pos;
 	const u64 now = mgr().now_ms();
 	age_ms = now > last.local_time ? now - last.local_time : 0;
+	return true;
+}
+
+bool reported_position_for_voice(u16 avatar_id, Fvector& pos, u64& mapped_age_ms, u64& received_age_ms)
+{
+	auto it = g_tracks.find(avatar_id);
+	if (it == g_tracks.end() || it->second.samples.empty())
+		return false;
+	const Sample& last = it->second.samples.back();
+	if (!voice_position::belongs_to_world(last.world_epoch, last.world_generation,
+			mgr().session().world_epoch(), join::world_generation()))
+		return false;
+	pos = last.s.pos;
+	const u64 now = mgr().now_ms();
+	mapped_age_ms = now > last.local_time ? now - last.local_time : 0;
+	received_age_ms = now > last.received_at ? now - last.received_at : 0;
 	return true;
 }
 

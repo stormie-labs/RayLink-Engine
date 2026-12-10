@@ -25,6 +25,8 @@
 #include "coop/coop_players.h" // coop: own_condition_held
 #include "coop/coop_ai.h" // coop: player_down
 #include "coop/coop_health_ledger.h" // coop: the condition in the own actor's health ledger
+#include "coop/coop_debug.h"
+#include "coop/coop_manager.h"
 
 #define MAX_SATIETY					1.0f
 #define START_SATIETY				0.5f
@@ -490,6 +492,14 @@ void CActorCondition::UpdateRadiation()
 
 void CActorCondition::UpdateSatiety()
 {
+	if (coop::mgr().active() && coop::health_ledger::is_own_condition(this) &&
+		(coop::debug::flags(coop::mgr().self()) & coop::debug::kFlagNeeds))
+	{
+		m_fSatiety = 1.f;
+		m_fSatietyChange = 0.f;
+		return;
+	}
+
 	float v_satiety_power = IsSleeping() ? m_fV_SatietyPowerSleep : m_fV_SatietyPower;
 	
 	if (!IsGameTypeSingle())

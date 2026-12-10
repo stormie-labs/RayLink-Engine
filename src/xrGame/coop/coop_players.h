@@ -110,6 +110,8 @@ bool avatar_view(u16 avatar_id, float& yaw, float& pitch);
 // Host or map server: where a player's own machine last said he stands (his newest PlayerState) and how old that is. False
 // when he never reported here (live 2026-11-08: the hit journal compares it with his character here).
 bool reported_position(u16 avatar_id, Fvector& pos, u64& age_ms);
+// Voice diagnostics need actual receive age as well as interpolation's mapped-clock age.
+bool reported_position_for_voice(u16 avatar_id, Fvector& pos, u64& mapped_age_ms, u64& received_age_ms);
 // Host or map server: the speed (m/s) of the player's actor as his newest PlayerState says (|vel|). False when he never
 // reported here. Build 51: a burning fuzz / liana wakes by the speed of who walks in it, and a driven avatar's capsule
 // has none of its own (CHairsZone::CheckForAwaking).

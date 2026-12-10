@@ -592,6 +592,7 @@ attachable_hud_item::~attachable_hud_item()
 void attachable_hud_item::load(const shared_str& sect_name)
 {
 	m_sect_name = sect_name;
+	const u64 started = g_bEnableStatGather ? CPU::QPC() : 0;
 
 	// Visual
 	LPCSTR visual_name = pSettings->r_string(sect_name, "item_visual");
@@ -608,8 +609,19 @@ void attachable_hud_item::load(const shared_str& sect_name)
     }    
 
 	m_attach_place_idx = pSettings->r_u16(sect_name, "attach_place_idx");
+	const u64 model_end = started ? CPU::QPC() : 0;
 	m_measures.load(sect_name, m_model);
+	const u64 measures_end = started ? CPU::QPC() : 0;
 	m_hand_motions = m_parent->get_hand_motions(*sect_name);
+	if (started)
+	{
+		const u64 motions_end = CPU::QPC();
+		const double ms_per_tick = 1000.0 / double(CPU::qpc_freq);
+		if (double(motions_end - started) * ms_per_tick > 5.0)
+			Msg("* [HUD load] %s: model %.1f ms, measures %.1f ms, hand motions %.1f ms",
+			    sect_name.c_str(), double(model_end - started) * ms_per_tick,
+			    double(measures_end - model_end) * ms_per_tick, double(motions_end - measures_end) * ms_per_tick);
+	}
 
     // demonized: shell particles for hud
     // An explicitly empty setting disables particles instead of using the weapon default.

@@ -740,10 +740,12 @@ bool Device::Impl::UploadInitial(Resource* res, const D3D12_RESOURCE_DESC& desc,
 			const u8* src = static_cast<const u8*>(init[s].pSysMem);
 			if (!src)
 				continue;
+			const UINT slice_pitch = fp.Footprint.Depth > 1 ? init[s].SysMemSlicePitch : 0;
+			const UINT row_pitch = rows[s] > 1 ? init[s].SysMemPitch : 0;
 			for (UINT z = 0; z < fp.Footprint.Depth; ++z)
 				for (UINT r = 0; r < rows[s]; ++r)
 					memcpy(dst + fp.Offset + u64(z) * fp.Footprint.RowPitch * rows[s] + u64(r) * fp.Footprint.RowPitch,
-					       src + size_t(z) * init[s].SysMemSlicePitch + size_t(r) * init[s].SysMemPitch, size_t(row_bytes[s]));
+					       src + size_t(z) * slice_pitch + size_t(r) * row_pitch, size_t(row_bytes[s]));
 		}
 	upload->Unmap(0, nullptr);
 
@@ -1222,6 +1224,18 @@ static D3D12_RESOURCE_DESC TextureDesc12(const Resource* t)
 	return rd;
 }
 
+static bool FitsInitialTextureData(const D3D11_SUBRESOURCE_DATA& data, UINT64 row_bytes, UINT rows, UINT depth)
+{
+	if (!data.pSysMem || !row_bytes || !rows || !depth)
+		return false;
+	if (rows > 1 && data.SysMemPitch < row_bytes)
+		return false;
+	if (depth == 1)
+		return true;
+	const UINT64 slice_bytes = rows > 1 ? UINT64(rows - 1) * data.SysMemPitch + row_bytes : row_bytes;
+	return data.SysMemSlicePitch >= slice_bytes;
+}
+
 // The common part of texture creation: GPU resource, staging memory or readback buffer, initial data
 static HRESULT CreateTextureCommon(Device* device, Resource* t, const D3D11_SUBRESOURCE_DATA* init)
 {
@@ -1230,6 +1244,28 @@ static HRESULT CreateTextureCommon(Device* device, Resource* t, const D3D11_SUBR
 	D3D12_RESOURCE_DESC rd = TextureDesc12(t);
 	t->m_planes = FormatPlaneCount(d3d, t->m_format);
 	t->m_subresources = t->m_mips * t->ArraySize() * t->m_planes;
+
+	if (init)
+	{
+		// D3D11 initial data supplies one layout per mip and layer.
+		if (t->m_planes != 1 || !t->m_subresources)
+			return E_INVALIDARG;
+		D3D12_RESOURCE_DESC source_desc = rd;
+		source_desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+		const UINT count = t->m_subresources;
+		std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints(count);
+		std::vector<UINT> rows(count);
+		std::vector<UINT64> row_bytes(count);
+		UINT64 total = 0;
+		d3d->GetCopyableFootprints(&source_desc, 0, count, 0, footprints.data(), rows.data(), row_bytes.data(), &total);
+		if (total == UINT64(-1))
+			return E_INVALIDARG;
+		for (UINT s = 0; s < count; ++s)
+		{
+			if (!FitsInitialTextureData(init[s], row_bytes[s], rows[s], footprints[s].Footprint.Depth))
+				return E_INVALIDARG;
+		}
+	}
 
 	if (t->m_usage == D3D11_USAGE_STAGING)
 	{
@@ -1294,10 +1330,12 @@ static HRESULT CreateTextureCommon(Device* device, Resource* t, const D3D11_SUBR
 					const u8* src = static_cast<const u8*>(init[s].pSysMem);
 					if (!src)
 						continue;
+					const UINT slice_pitch = l.depth > 1 ? init[s].SysMemSlicePitch : 0;
+					const UINT row_pitch = l.rows > 1 ? init[s].SysMemPitch : 0;
 					for (UINT z = 0; z < l.depth; ++z)
 						for (UINT r = 0; r < l.rows; ++r)
 							memcpy(t->m_cpu_data.data() + l.offset + size_t(z) * l.depth_pitch + size_t(r) * l.row_pitch,
-							       src + size_t(z) * init[s].SysMemSlicePitch + size_t(r) * init[s].SysMemPitch, l.row_bytes);
+							       src + size_t(z) * slice_pitch + size_t(r) * row_pitch, l.row_bytes);
 				}
 			}
 		}

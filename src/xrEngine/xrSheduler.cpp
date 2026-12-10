@@ -426,6 +426,42 @@ BOOL SchedulerLog = FALSE;
 void (*g_sheduled_update_hook)(LPCSTR name) = nullptr;
 extern ENGINE_API IGame_Level* g_pGameLevel;
 
+namespace
+{
+struct SchedulerCostStats
+{
+	u32 updates = 0, predicted_updates = 0;
+	u64 predicted_ticks = 0, measured_ticks = 0, absolute_error_ticks = 0, max_error_ticks = 0;
+
+	void Observe(u64& prediction, u64 elapsed_ticks)
+	{
+		++updates;
+		const u64 sample = (std::max)(u64(1), elapsed_ticks);
+		if (prediction)
+		{
+			const u64 error = prediction > sample ? prediction - sample : sample - prediction;
+			++predicted_updates;
+			predicted_ticks += prediction;
+			measured_ticks += sample;
+			absolute_error_ticks += error;
+			max_error_ticks = (std::max)(max_error_ticks, error);
+		}
+		prediction = prediction ? (3 * prediction + sample) / 4 : sample;
+	}
+
+	void Report(LPCSTR lane, u32 max_lateness_ms) const
+	{
+		if (!updates)
+			return;
+		const double ms_per_tick = 1000.0 / double(CPU::qpc_freq);
+		Msg("* [Scheduler shadow] %s: %u predicted / %u updated, predicted %.3f ms, actual %.3f ms, "
+		    "absolute error %.3f ms (max %.3f ms), overdue %u ms",
+		    lane, predicted_updates, updates, predicted_ticks * ms_per_tick, measured_ticks * ms_per_tick,
+		    absolute_error_ticks * ms_per_tick, max_error_ticks * ms_per_tick, max_lateness_ms);
+	}
+};
+}
+
 void CSheduler::ProcessStep()
 {
 	// Normal priority
@@ -465,6 +501,9 @@ void CSheduler::ProcessStep()
 
 	static xr_vector<Item> ItemsProcessed;
 	ItemsProcessed.clear();
+	const bool predict_cost = SchedulerLog != FALSE;
+	SchedulerCostStats cost_stats;
+	u32 max_lateness_ms = 0;
 	int i = 0;
 	{
 		for (i = 0; i < ItemsBatch.size(); ++i)
@@ -495,16 +534,18 @@ void CSheduler::ProcessStep()
 			u32 dwUpdate = dwMin + iFloor(float(dwMax - dwMin) * scale);
 			clamp(dwUpdate, u32(_max(dwMin, u32(20))), dwMax);
 
-			const u64 t0 = g_bEnableStatGather ? CPU::QPC() : 0;
+			const bool gather_stats = g_bEnableStatGather != FALSE;
+			const u64 t0 = gather_stats || predict_cost ? CPU::QPC() : 0;
 			if (g_sheduled_update_hook)
 				g_sheduled_update_hook(T.scheduled_name.c_str());
 			T.Object->shedule_Update(clampr(Elapsed, u32(1), u32(_max(u32(T.Object->shedule.t_max), u32(1000)))));
 			if (g_sheduled_update_hook)
 				g_sheduled_update_hook(nullptr);
 			// A long one to the log (stat_frame_pacing): which object
-			if (t0)
+			const u64 elapsed_ticks = t0 ? CPU::QPC() - t0 : 0;
+			if (gather_stats)
 			{
-				const double ms = double(CPU::QPC() - t0) * 1000.0 / double(CPU::qpc_freq);
+				const double ms = double(elapsed_ticks) * 1000.0 / double(CPU::qpc_freq);
 				if (ms > 20.0)
 					Msg("* [Scheduler] %.1f ms: %s", ms, T.scheduled_name.c_str());
 			}
@@ -515,13 +556,20 @@ void CSheduler::ProcessStep()
 			TNext.dwTimeOfLastExecute = dwTime;
 			TNext.Object = T.Object;
 			TNext.scheduled_name = T.Object->shedule_Name();
+			if (predict_cost)
+			{
+				TNext.predicted_update_ticks = T.predicted_update_ticks;
+				cost_stats.Observe(TNext.predicted_update_ticks, elapsed_ticks);
+				max_lateness_ms = (std::max)(max_lateness_ms, dwTime - T.dwTimeForExecute);
+			}
 			ItemsProcessed.push_back(std::move(TNext));
 
 			m_current_step_obj = NULL;
 		}
 	}
 
-	if (SchedulerLog)
+	if (predict_cost)
+	{
 		Msg("Sheduler: cycles_start[%llu] cycles_limit[%llu] qpc_freq[%llu] Target[%f] psShedulerReaction[%f] NewTarget[%f] ItemsCount[%d] ItemsBatch[%d], ItemsActuallyProcessed [%d]",
 			cycles_start,
 			cycles_limit,
@@ -532,6 +580,8 @@ void CSheduler::ProcessStep()
 			ItemsCount,
 			ItemsBatch.size(),
 			i);
+		cost_stats.Report("normal", max_lateness_ms);
+	}
 	
 	// Reinsertion
 	{
@@ -616,6 +666,8 @@ void CSheduler::UpdateRT()
 	// Realtime priority
 	m_processing_nowRT = true;
 	u32 dwTime = Device.dwTimeGlobal;
+	const bool predict_cost = SchedulerLog != FALSE;
+	SchedulerCostStats cost_stats;
 	for (u32 it = 0; it < ItemsRT.size(); it++)
 	{
 		Item& T = ItemsRT[it];
@@ -631,17 +683,23 @@ void CSheduler::UpdateRT()
 		VERIFY(T.Object->dbg_startframe != Device.dwFrame);
 		T.Object->dbg_startframe = Device.dwFrame;
 #endif
-		const u64 t0 = g_bEnableStatGather ? CPU::QPC() : 0;
+		const bool gather_stats = g_bEnableStatGather != FALSE;
+		const u64 t0 = gather_stats || predict_cost ? CPU::QPC() : 0;
 		T.Object->shedule_Update(Elapsed);
-		if (t0)
+		const u64 elapsed_ticks = t0 ? CPU::QPC() - t0 : 0;
+		if (gather_stats)
 		{
-			const double ms = double(CPU::QPC() - t0) * 1000.0 / double(CPU::qpc_freq);
+			const double ms = double(elapsed_ticks) * 1000.0 / double(CPU::qpc_freq);
 			if (ms > 20.0)
 				Msg("* [Scheduler] %.1f ms: %s (realtime)", ms, T.scheduled_name.c_str());
 		}
+		if (predict_cost)
+			cost_stats.Observe(T.predicted_update_ticks, elapsed_ticks);
 		T.dwTimeOfLastExecute = dwTime;
 	}
 	m_processing_nowRT = false;
+	if (predict_cost)
+		cost_stats.Report("realtime", 0);
 }
 
 void CSheduler::UpdateDeferred()

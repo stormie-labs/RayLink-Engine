@@ -3,6 +3,7 @@
 #pragma hdrstop
 
 #include "dx12DDS.h"
+#include "../../3rd party/NVTT/src/nvtt/squish/squish.h"
 #include <wincodec.h>
 #pragma comment(lib, "ole32.lib")
 
@@ -275,7 +276,9 @@ bool parse(const void* data, size_t length, Layout& l)
 			// fall through: loaded as a 2D texture of height 1
 		case D3D11_RESOURCE_DIMENSION_TEXTURE2D:
 			l.cube = (dx10.misc & D3D11_RESOURCE_MISC_TEXTURECUBE) != 0;
-			l.layers = _max(dx10.array_size, 1u) * (l.cube ? 6 : 1);
+			if (!dx10.array_size || dx10.array_size > D3D11_REQ_TEXTURE2D_ARRAY_AXIS_DIMENSION / (l.cube ? 6u : 1u))
+				return false;
+			l.layers = dx10.array_size * (l.cube ? 6u : 1u);
 			break;
 		case D3D11_RESOURCE_DIMENSION_TEXTURE3D:
 			l.volume = true;
@@ -417,31 +420,73 @@ ID3DBaseTexture* load(const void* data, size_t length, int skip, bool staging, u
 	Layout l;
 	if (!parse(data, length, l) || l.mips > 16)
 		return nullptr;
-
-	// The data: the mip chains of all layers (volumes: each mip with its depth slices), tightly packed
-	size_t needed = 0;
-	u32 pitch;
-	for (u32 a = 0; a < l.layers; ++a)
-		for (u32 m = 0; m < l.mips; ++m)
-			needed += surface_bytes(l, _max(l.width >> m, 1u), _max(l.height >> m, 1u), l.src_bytes, pitch) *
-				(l.volume ? _max(l.depth >> m, 1u) : 1u);
-	if (length - l.offset < needed)
+	const u32 max_extent = l.volume ? D3D11_REQ_TEXTURE3D_U_V_OR_W_DIMENSION : D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION;
+	const u32 extent = _max(_max(l.width, l.height), l.depth);
+	if (extent > max_extent || (extent >> (l.mips - 1)) == 0 || (l.cube && l.width != l.height))
 		return nullptr;
 
-	// Keep at least one level, and block-compressed top levels a multiple of 4
+	// The data: the mip chains of all layers (volumes: each mip with its depth slices), tightly packed
+	size_t bytes_left = length - l.offset;
+	u32 pitch;
+	for (u32 a = 0; a < l.layers; ++a)
+	{
+		for (u32 m = 0; m < l.mips; ++m)
+		{
+			const size_t bytes = surface_bytes(l, _max(l.width >> m, 1u), _max(l.height >> m, 1u), l.src_bytes, pitch) *
+				(l.volume ? _max(l.depth >> m, 1u) : 1u);
+			if (bytes > bytes_left)
+				return nullptr;
+			bytes_left -= bytes;
+		}
+	}
+
+	// Keep an aligned top mip for GPU block compression whenever possible.
 	skip = _max(0, _min(skip, int(l.mips) - 1));
 	while (skip > 0 && l.bc && (((l.width >> skip) & 3) || ((l.height >> skip) & 3)))
 		--skip;
 
+	const u32 width = _max(l.width >> skip, 1u), height = _max(l.height >> skip, 1u);
+	DXGI_FORMAT format = l.format;
+	int dxt_decode = 0;
+	if (l.bc && ((width | height) & 3u))
+	{
+		// Legacy DDS files can end in a partial block even at their original size.
+		switch (format)
+		{
+		case DXGI_FORMAT_BC1_TYPELESS:
+		case DXGI_FORMAT_BC1_UNORM:
+		case DXGI_FORMAT_BC1_UNORM_SRGB:
+			dxt_decode = squish::kDxt1;
+			break;
+		case DXGI_FORMAT_BC2_TYPELESS:
+		case DXGI_FORMAT_BC2_UNORM:
+		case DXGI_FORMAT_BC2_UNORM_SRGB:
+			dxt_decode = squish::kDxt3;
+			break;
+		case DXGI_FORMAT_BC3_TYPELESS:
+		case DXGI_FORMAT_BC3_UNORM:
+		case DXGI_FORMAT_BC3_UNORM_SRGB:
+			dxt_decode = squish::kDxt5;
+			break;
+		default:
+			return nullptr;
+		}
+		const bool srgb = format == DXGI_FORMAT_BC1_UNORM_SRGB || format == DXGI_FORMAT_BC2_UNORM_SRGB ||
+			format == DXGI_FORMAT_BC3_UNORM_SRGB;
+		format = srgb ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM;
+	}
+
+	const u32 dst_bytes = dxt_decode ? 4 : l.dst_bytes;
+	const bool convert_pixels = dxt_decode || l.conv != ConvNone;
 	const u32 new_mips = l.mips - u32(skip);
 	xr_vector<D3D11_SUBRESOURCE_DATA> init(size_t(new_mips) * l.layers);
 	xr_vector<u8> converted;
-	if (l.conv != ConvNone)
+	if (convert_pixels)
 	{
 		size_t total = 0;
 		for (u32 a = 0; a < l.layers; ++a)
 			for (u32 m = u32(skip); m < l.mips; ++m)
-				total += size_t(_max(l.width >> m, 1u)) * _max(l.height >> m, 1u) * (l.volume ? _max(l.depth >> m, 1u) : 1u) * l.dst_bytes;
+				total += size_t(_max(l.width >> m, 1u)) * _max(l.height >> m, 1u) * (l.volume ? _max(l.depth >> m, 1u) : 1u) * dst_bytes;
 		converted.resize(total);
 	}
 	const u8* src = static_cast<const u8*>(data) + l.offset;
@@ -455,7 +500,7 @@ ID3DBaseTexture* load(const void* data, size_t length, int skip, bool staging, u
 			if (m >= u32(skip))
 			{
 				D3D11_SUBRESOURCE_DATA& sd = init[a * new_mips + (m - skip)];
-				if (l.conv == ConvNone)
+				if (!convert_pixels)
 				{
 					sd.pSysMem = src;
 					sd.SysMemPitch = pitch;
@@ -464,18 +509,23 @@ ID3DBaseTexture* load(const void* data, size_t length, int skip, bool staging, u
 				else
 				{
 					u8* dst = converted.data() + out_offset;
-					convert(l.conv, src, dst, size_t(w) * h * d);
 					sd.pSysMem = dst;
-					sd.SysMemPitch = w * l.dst_bytes;
-					sd.SysMemSlicePitch = w * h * l.dst_bytes;
-					out_offset += size_t(w) * h * d * l.dst_bytes;
+					sd.SysMemPitch = w * dst_bytes;
+					sd.SysMemSlicePitch = sd.SysMemPitch * h;
+					if (dxt_decode)
+					{
+						for (u32 z = 0; z < d; ++z)
+							squish::DecompressImage(dst + size_t(z) * sd.SysMemSlicePitch, w, h, src + z * (size / d), dxt_decode);
+					}
+					else
+						convert(l.conv, src, dst, size_t(w) * h * d);
+					out_offset += size_t(sd.SysMemSlicePitch) * d;
 				}
 			}
 			src += size;
 		}
 	}
 
-	const u32 width = _max(l.width >> skip, 1u), height = _max(l.height >> skip, 1u);
 	const UINT usage = staging ? D3D11_USAGE_STAGING : D3D11_USAGE_IMMUTABLE;
 	const UINT bind = staging ? 0 : D3D11_BIND_SHADER_RESOURCE;
 	const UINT cpu = staging ? D3D11_CPU_ACCESS_WRITE : 0;
@@ -487,7 +537,7 @@ ID3DBaseTexture* load(const void* data, size_t length, int skip, bool staging, u
 		desc.Height = height;
 		desc.Depth = _max(l.depth >> skip, 1u);
 		desc.MipLevels = new_mips;
-		desc.Format = l.format;
+		desc.Format = format;
 		desc.Usage = D3D11_USAGE(usage);
 		desc.BindFlags = bind;
 		desc.CPUAccessFlags = cpu;
@@ -503,7 +553,7 @@ ID3DBaseTexture* load(const void* data, size_t length, int skip, bool staging, u
 		desc.Height = height;
 		desc.MipLevels = new_mips;
 		desc.ArraySize = l.layers;
-		desc.Format = l.format;
+		desc.Format = format;
 		desc.SampleDesc.Count = 1;
 		desc.Usage = D3D11_USAGE(usage);
 		desc.BindFlags = bind;

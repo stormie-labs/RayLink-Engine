@@ -16,7 +16,7 @@ namespace coop
 {
 // Bump on any incompatible change of any message layout. Hello takes only this number, so an older peer never reaches a reader
 // (no branch for one); what each version changed: docs/PROTOCOL_HISTORY.md.
-constexpr uint32_t kProtocolVersion = 38; // 38 adds map-local VoiceFrame; the handshake compares content under both peers' declarations.
+constexpr uint32_t kProtocolVersion = 42; // Adds authoritative radio tuning snapshots.
 // The most seats that play the wire carries: a server's 16 clients (its own seat plays no character, SessionConfig::host_plays;
 // limits::client_capacity). How many a session has is its mode's: the start says
 // SessionConfig::max_players (no default: co-op 8, the host + 7 with the Steam lobby unchanged; the server 16) and the Welcome
@@ -232,7 +232,11 @@ enum class Msg : uint16_t
 	VehicleInput = 0x01F2, // driver -> decider: u16 car, u8 seq, u16 held, u8 edges, [i16 yaw, i16 pitch] (Unreliable, sequenced)
 	VehicleState = 0x01F3, // decider -> the players of the level: u16 car, u8 flags, u8 rpm, i8 gear, u8 health, u8 fuel, u8 damage
 	                       // (Reliable)
-	VoiceFrame = 0x0200, // player -> level authority -> nearby players, unreliable: u16 speaker, u16 sequence, f32 position[3], 20 ms mu-law audio
+	VoiceFrame = 0x0200, // Player input and map-local delivery, unreliable (coop_voice_radio.h).
+	VoiceRadioState = 0x0201, // Player's tuning intent to the level authority, reliable.
+	VoiceRadioTrunk = 0x0202, // Validated tuning or audio from a map server to the world server.
+	VoiceRadioDelivery = 0x0203, // World server to a player on another map, unreliable.
+	VoiceRadioSync = 0x0204, // Level authority to a player: tuned/effective frequency and routing revision.
 };
 
 // Human-readable name for logs and stats ("Hello", "PlayerState", ...).

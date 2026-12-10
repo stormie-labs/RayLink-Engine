@@ -96,6 +96,7 @@ extern int psLua_ParallelGC_CallAmount;
 extern int psLua_ParallelGC_Paced;
 extern int psLua_GCPause;
 extern int psLua_GCFinalizeUs;
+extern int psLua_GCWorkerSliceUs;
 extern float g_alife_scheduled_budget_ms;
 extern BOOL psLua_ParallelGC_debug;
 extern BOOL psLua_ParallelGC;
@@ -2965,6 +2966,7 @@ void CCC_RegisterCommands()
 	CMD4(CCC_Integer, "lua_parallel_gc_paced", &psLua_ParallelGC_Paced, 0, 2);
 	CMD4(CCC_Integer, "lua_gc_pause", &psLua_GCPause, 0, 1000);
 	CMD4(CCC_Integer, "lua_gc_finalize_us", &psLua_GCFinalizeUs, 100, 20000);
+	CMD4(CCC_Integer, "lua_gc_worker_slice_us", &psLua_GCWorkerSliceUs, 0, 5000);
 	CMD4(CCC_Float, "alife_scheduled_budget_ms", &g_alife_scheduled_budget_ms, 0.f, 100.f);
 
 	CMD4(CCC_Integer, "lua_debug", &lua_debug, 0, 1);

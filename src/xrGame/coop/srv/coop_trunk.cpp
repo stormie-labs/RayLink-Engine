@@ -7,6 +7,7 @@
 #include "xrCoop/coop_mode.h"
 #include "xrCoop/srv/coop_session_srv.h"
 #include "xrCoop/srv/coop_srv_departure_rules.h"
+#include "xrCoop/coop_voice_radio.h"
 
 // The trunk between the host's process and a map server. A client talks to the host's process alone,
 // on the one port, and his network code does not know a map server exists:
@@ -150,6 +151,81 @@ void trunk_server_on_tunnel(PeerId from, Reader& r)
 	if (from != kHostPeer || !is_map_server() || !m.read(r))
 		return;
 	srv::SessionSrv(mgr().session()).virtual_receive(m.peer, tunnel_lane(m.flags), m.packet.data(), m.packet.size());
+}
+
+namespace
+{
+struct RemoteRadio
+{
+	voice_radio::Radio radio;
+	u64 seen = 0;
+	u16 level = kNoLevel;
+	PeerId bridge = kInvalidPeer;
+	PlayerKey player{};
+};
+std::array<RemoteRadio, kMaxPeerSlots> radio_directory{};
+
+bool radio_is_current(const RemoteRadio& entry, const PeerInfo& player, u64 now)
+{
+	return entry.radio.kind == voice_radio::Kind::Walkie && entry.player == player.key &&
+		now - entry.seen <= voice_radio::kStateLifeMs && levels::level_of_player(player.id) == entry.level &&
+		entry.bridge == bridge_of(entry.level);
+}
+}
+
+void trunk_reset_voice_radio()
+{
+	radio_directory.fill({});
+}
+
+void trunk_host_on_voice_radio(PeerId from, Reader& r)
+{
+	if (!is_bridge(from) || !mgr().is_host())
+		return;
+	const u16 level = level_of_bridge(from);
+	const u8 op = r.u8();
+	const PeerId speaker = r.u32();
+	if (level == kNoLevel || speaker == kHostPeer || speaker >= kMaxPeerSlots || levels::level_of_player(speaker) != level)
+		return;
+	Session& session = mgr().session();
+	const PeerInfo* peer = session.peer(speaker);
+	if (!peer || !peer->plays || peer->state != PeerState::Joined)
+		return;
+	voice_radio::Radio tx;
+	if (!tx.read(r))
+		return;
+	const u64 now = mgr().now_ms();
+	RemoteRadio& entry = radio_directory[speaker];
+	if (op == 0 && r.remaining() == 0)
+	{
+		entry = {tx, now, level, from, peer->key};
+		return;
+	}
+	if (op != 1 || !radio_is_current(entry, *peer, now) || tx.kind != voice_radio::Kind::Walkie ||
+		tx.frequency != entry.radio.frequency || tx.revision != entry.radio.revision)
+		return;
+	voice_radio::Output frame;
+	frame.speaker = speaker;
+	frame.sequence = r.u16();
+	if (!r.bytes(frame.samples.data(), frame.samples.size()) || r.remaining() != 0)
+		return;
+	frame.paths = voice_radio::RadioPath;
+	frame.kind = voice_radio::Kind::Walkie;
+	frame.frequency = tx.frequency;
+	session.for_each_joined([&](const PeerInfo& listener) {
+		if (!listener.plays || listener.id == kHostPeer || listener.id >= kMaxPeerSlots)
+			return;
+		const RemoteRadio& receiver = radio_directory[listener.id];
+		if (receiver.level == level || !radio_is_current(receiver, listener, now) || receiver.radio.frequency != tx.frequency)
+			return;
+		frame.quality = voice_radio::quantize(voice_radio::signal(0.f, tx, receiver.radio, false));
+		if (frame.quality == 0)
+			return;
+		frame.revision = receiver.radio.revision;
+		Writer payload(28 + frame.samples.size());
+		frame.write(payload);
+		session.send(listener.id, Lane::Unreliable, Msg::VoiceRadioDelivery, payload);
+	});
 }
 
 namespace

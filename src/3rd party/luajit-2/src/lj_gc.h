@@ -58,6 +58,7 @@ LJ_FUNC void lj_gc_freeall(global_State *g);
 LJ_FUNCA int LJ_FASTCALL lj_gc_step(lua_State *L);
 LJ_DATA int lj_gc_xr_defer, lj_gc_xr_inside, lj_gc_xr_incsep, lj_gc_xr_worker;
 LJ_FUNC int lj_gc_xr_finalize(lua_State *L, int budget_us);
+LJ_FUNC int lj_gc_xr_timedstep(lua_State *L, int budget_us);
 LJ_DATA uint64_t lj_gc_xr_inline_us;
 LJ_DATA int lj_gc_xr_slow_states;
 LJ_DATA int lj_gc_xr_atomic_us[6];

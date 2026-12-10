@@ -2,6 +2,7 @@
 #pragma hdrstop
 
 #include <process.h>
+#include <array>
 
 // mmsystem.h
 #define MMNOSOUND
@@ -246,6 +247,61 @@ void Detect()
 
 bool g_initialize_cpu_called = false;
 
+static void LogCpuTopology()
+{
+	DWORD size = 0;
+	if (GetLogicalProcessorInformationEx(RelationAll, nullptr, &size) ||
+	    GetLastError() != ERROR_INSUFFICIENT_BUFFER || !size)
+	{
+		Msg("* [CPU topology] extended inventory unavailable");
+		return;
+	}
+
+	xr_vector<u8> buffer(size);
+	if (!GetLogicalProcessorInformationEx(RelationAll,
+	        reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buffer.data()), &size))
+	{
+		Msg("* [CPU topology] extended inventory unavailable (error %lu)", GetLastError());
+		return;
+	}
+
+	std::array<unsigned, 256> efficiency_classes{};
+	unsigned physical = 0, smt = 0, l3_domains = 0;
+	for (DWORD offset = 0; offset < size;)
+	{
+		const auto& record = *reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buffer.data() + offset);
+		if (size - offset < 2 * sizeof(DWORD) || record.Size < 2 * sizeof(DWORD) || record.Size > size - offset)
+		{
+			Msg("* [CPU topology] invalid inventory record");
+			return;
+		}
+		if (record.Relationship == RelationProcessorCore)
+		{
+			++physical;
+			++efficiency_classes[record.Processor.EfficiencyClass];
+			if (record.Processor.Flags & LTP_PC_SMT)
+				++smt;
+		}
+		else if (record.Relationship == RelationCache && record.Cache.Level == 3)
+			++l3_domains;
+		offset += record.Size;
+	}
+
+	const WORD groups = GetActiveProcessorGroupCount();
+	Msg("* [CPU topology] groups %u, physical cores %u, logical processors %lu, SMT cores %u, L3 entries %u",
+	    unsigned(groups), physical, GetActiveProcessorCount(ALL_PROCESSOR_GROUPS), smt, l3_domains);
+	for (unsigned index = 0; index < efficiency_classes.size(); ++index)
+	{
+		if (efficiency_classes[index])
+			Msg("* [CPU topology] efficiency class %u: %u cores", index, efficiency_classes[index]);
+	}
+
+	DWORD_PTR process_affinity = 0, system_affinity = 0;
+	if (groups == 1 && GetProcessAffinityMask(GetCurrentProcess(), &process_affinity, &system_affinity))
+		Msg("* [CPU topology] process affinity 0x%llx of 0x%llx",
+		    static_cast<unsigned long long>(process_affinity), static_cast<unsigned long long>(system_affinity));
+}
+
 //------------------------------------------------------------------------------------
 void _initialize_cpu(void)
 {
@@ -284,6 +340,7 @@ void _initialize_cpu(void)
 
 	Msg("* CPU features: %s", features);
 	Msg("* CPU cores/threads: %d/%d\n", CPU::ID.n_cores, CPU::ID.n_threads);
+	LogCpuTopology();
 
 	Fidentity.identity(); // Identity matrix
 	Didentity.identity(); // Identity matrix

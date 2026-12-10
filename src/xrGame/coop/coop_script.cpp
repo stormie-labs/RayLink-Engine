@@ -664,9 +664,115 @@ int l_voice_speaking(lua_State* L)
 	return 1;
 }
 
+int l_voice_peer_speaking(lua_State* L)
+{
+	double peer = 0;
+	if (!mgr().active() || !lua_api::arg_whole(L, 1, 0, double(kInvalidPeer - 1), peer))
+	{
+		lua_pushboolean(L, false);
+		return 1;
+	}
+	const PeerId id = PeerId(peer);
+	const bool known = id == mgr().self() || mgr().session().peer(id) != nullptr;
+	lua_pushboolean(L, known && voice::is_peer_speaking(id));
+	return 1;
+}
+
 int l_voice_self_speaking(lua_State* L)
 {
 	lua_pushboolean(L, voice::is_local_speaking());
+	return 1;
+}
+
+int l_voice_tune_radio(lua_State* L)
+{
+	double item = 0, frequency = 0;
+	const bool valid = lua_api::arg_whole(L, 1, 0, double(kNoId), item) &&
+		lua_api::arg_whole(L, 2, 0, double(voice_radio::kMaxFrequency), frequency);
+	lua_pushboolean(L, valid && voice::tune_radio(u16(item), u16(frequency)));
+	return 1;
+}
+
+int l_voice_radio_panel_requested(lua_State* L)
+{
+	lua_pushboolean(L, voice::take_radio_panel_request());
+	return 1;
+}
+
+int l_voice_radio_status(lua_State* L)
+{
+	lua_createtable(L, 0, 8);
+	lua_pushboolean(L, voice::radio_transmitting()); lua_setfield(L, -2, "tx");
+	lua_pushinteger(L, voice::radio_signal()); lua_setfield(L, -2, "signal");
+	lua_pushinteger(L, voice::microphone_db()); lua_setfield(L, -2, "level");
+	lua_pushinteger(L, voice::speech_range()); lua_setfield(L, -2, "range");
+	lua_pushinteger(L, voice::radio_tuned_frequency()); lua_setfield(L, -2, "tuned_frequency");
+	lua_pushinteger(L, voice::radio_effective_frequency()); lua_setfield(L, -2, "effective_frequency");
+	lua_pushinteger(L, voice::radio_event()); lua_setfield(L, -2, "event");
+	return 1;
+}
+
+int l_voice_radio_set_events(lua_State* L)
+{
+	if (!lua_isboolean(L, 1) || !lua_isboolean(L, 2))
+	{
+		lua_pushboolean(L, false);
+		return 1;
+	}
+	lua_pushboolean(L, voice::set_radio_events(lua_toboolean(L, 1) != 0, lua_toboolean(L, 2) != 0));
+	return 1;
+}
+
+int l_voice_radio_steps(lua_State* L)
+{
+	lua_pushinteger(L, voice::take_radio_steps());
+	return 1;
+}
+
+int l_voice_peer_radio_speaking(lua_State* L)
+{
+	double peer = 0;
+	lua_pushboolean(L, lua_api::arg_whole(L, 1, 0, double(kMaxPeerSlots - 1), peer) &&
+		voice::is_peer_radio_speaking(PeerId(peer)));
+	return 1;
+}
+
+int l_voice_calibration_capture(lua_State* L)
+{
+	voice::set_calibration_capture(lua_toboolean(L, 1) != 0);
+	return 0;
+}
+
+int l_voice_player_volume(lua_State* L)
+{
+	double peer = 0;
+	if (!mgr().active() || !lua_api::arg_whole(L, 1, 0, double(kInvalidPeer - 1), peer))
+	{
+		lua_pushnil(L);
+		return 1;
+	}
+	const PeerId id = PeerId(peer);
+	if (id != mgr().self() && !mgr().session().peer(id))
+	{
+		lua_pushnil(L);
+		return 1;
+	}
+	lua_pushnumber(L, lua_Number(voice::player_volume(id)));
+	return 1;
+}
+
+int l_voice_set_player_volume(lua_State* L)
+{
+	double peer = 0, volume = 0;
+	if (!mgr().active() || !lua_api::arg_whole(L, 1, 0, double(kInvalidPeer - 1), peer) ||
+		!lua_api::arg_whole(L, 2, 0, 200, volume))
+	{
+		lua_pushboolean(L, 0);
+		return 1;
+	}
+	const PeerId id = PeerId(peer);
+	const bool known = id == mgr().self() || mgr().session().peer(id) != nullptr;
+	lua_pushboolean(L, known && voice::set_player_volume(id, int(volume)));
 	return 1;
 }
 
@@ -2063,7 +2169,17 @@ void register_raw(lua_State* L)
 	g_mode_stamp.bump(); // a new Lua state: a level starts or is loaded
 	static const luaL_Reg fns[] = {
 		{"voice_speaking", &l_voice_speaking},
+		{"voice_peer_speaking", &l_voice_peer_speaking},
 		{"voice_self_speaking", &l_voice_self_speaking},
+		{"voice_tune_radio", &l_voice_tune_radio},
+		{"voice_radio_panel_requested", &l_voice_radio_panel_requested},
+		{"voice_radio_steps", &l_voice_radio_steps},
+		{"voice_radio_status", &l_voice_radio_status},
+		{"voice_radio_set_events", &l_voice_radio_set_events},
+		{"voice_peer_radio_speaking", &l_voice_peer_radio_speaking},
+		{"voice_calibration_capture", &l_voice_calibration_capture},
+		{"voice_player_volume", &l_voice_player_volume},
+		{"voice_set_player_volume", &l_voice_set_player_volume},
 		{"voice_devices", &l_voice_devices},
 		{"players", &l_players},
 		{"server_link", &l_server_link},

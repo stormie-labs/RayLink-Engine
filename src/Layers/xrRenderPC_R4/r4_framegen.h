@@ -24,7 +24,9 @@ struct FrameParams
 	Fmatrix view, project; // unjittered (XeSS)
 };
 
-// The swap chain for CHW: AMD's frame interpolation swap chain when r4_framegen is on (false: create DXGI's)
+// The configured provider, given the availability of per-frame depth and motion vectors.
+u32 swap_chain_mode();
+// The swap chain for CHW (false: create the native DXGI chain).
 bool create_swap_chain(IDXGIFactory* factory, ID3D12CommandQueue* queue, HWND hwnd, const DXGI_SWAP_CHAIN_DESC1* desc,
                        const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fullscreen, IDXGISwapChain1** out);
 bool active();
