@@ -240,7 +240,7 @@ bool set_initial(u16 id, const initial::State& s, const char*& why)
 		}
 		if (box)
 		{
-			box->m_boxCurr = s.ammo;
+			box->SetAmmoCount(s.ammo);
 			if (box->m_pInventory)
 				box->m_pInventory->InvalidateState();
 		}

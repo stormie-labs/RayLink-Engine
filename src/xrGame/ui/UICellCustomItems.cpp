@@ -20,6 +20,14 @@ namespace detail
 } //namespace detail 
 
 CUIInventoryCellItem::CUIInventoryCellItem(CInventoryItem* itm)
+	: m_layer_layout_valid(false),
+	  m_layer_last_heading(false),
+	  m_layer_last_width(0.0f),
+	  m_layer_last_height(0.0f),
+	  m_layer_last_kx(0.0f),
+	  m_text_last_count(0),
+	  m_text_last_helper_count(0),
+	  m_text_cache_valid(false)
 {
 	m_pData = (void*)itm;
 
@@ -99,6 +107,11 @@ void CUIInventoryCellItem::OnAfterChild(CUIDragDropListEx* parent_list)
 		(*it)->m_icon = InitLayer((*it)->m_icon, (*it)->m_name, (*it)->offset, parent_list->GetVerticalPlacement(),
 		                          (*it)->m_scale);
 	}
+	m_layer_last_heading = Heading();
+	m_layer_last_width = GetWidth();
+	m_layer_last_height = GetHeight();
+	m_layer_last_kx = UI().get_current_kx();
+	m_layer_layout_valid = true;
 }
 
 #include <eatable_item.h>
@@ -207,6 +220,7 @@ void CUIInventoryCellItem::RemoveLayer(SIconLayer* layer)
 		{
 			DetachChild((*it)->m_icon);
 			m_layers.erase(it);
+			m_layer_layout_valid = false;
 			return;
 		}
 	}
@@ -216,10 +230,12 @@ void CUIInventoryCellItem::CreateLayer(LPCSTR section, Fvector2 offset, float sc
 {
 	SIconLayer* layer = xr_new<SIconLayer>();
 	layer->m_name = section;
+	layer->m_icon = NULL;
 	layer->offset = offset;
 	//layer->m_color = color;
 	layer->m_scale = scale;
 	m_layers.push_back(layer);
+	m_layer_layout_valid = false;
 }
 
 CUIStatic* CUIInventoryCellItem::InitLayer(CUIStatic* s, LPCSTR section, Fvector2 addon_offset, bool b_rotate,
@@ -301,11 +317,27 @@ CUIStatic* CUIInventoryCellItem::InitLayer(CUIStatic* s, LPCSTR section, Fvector
 //-Alundaio
 void CUIInventoryCellItem::Update()
 {
-	bool b = Heading();
 	inherited::Update();
 
 	inherited::UpdateConditionProgressBar(); //Alundaio
 	UpdateItemText();
+
+	const bool heading = Heading();
+	const float width = GetWidth();
+	const float height = GetHeight();
+	const float kx = UI().get_current_kx();
+	if (!m_layer_layout_valid || m_layer_last_heading != heading ||
+		m_layer_last_width != width || m_layer_last_height != height || m_layer_last_kx != kx)
+	{
+		for (xr_vector<SIconLayer*>::iterator it = m_layers.begin(); m_layers.end() != it; ++it)
+			(*it)->m_icon = InitLayer((*it)->m_icon, (*it)->m_name, (*it)->offset, heading, (*it)->m_scale);
+
+		m_layer_last_heading = heading;
+		m_layer_last_width = width;
+		m_layer_last_height = height;
+		m_layer_last_kx = kx;
+		m_layer_layout_valid = true;
+	}
 
 	u32 color = GetTextureColor();
 	if (IsHelper() && !ChildsCount())
@@ -318,22 +350,17 @@ void CUIInventoryCellItem::Update()
 	}
 
 	SetTextureColor(color);
-
-	for (xr_vector<SIconLayer*>::iterator it = m_layers.begin(); m_layers.end() != it; ++it)
-	{
-		(*it)->m_icon = InitLayer((*it)->m_icon, (*it)->m_name, (*it)->offset, Heading(), (*it)->m_scale);
-		(*it)->m_icon->SetTextureColor(color);
-	}
 }
 
 void CUIInventoryCellItem::UpdateItemText()
 {
-	const u32 helper_count = (u32)std::count_if(m_childs.begin(), m_childs.end(), detail::is_helper_pred())
-	                         + IsHelper()
-		                         ? 1
-		                         : 0;
+	const u32 helper_count = ((u32)std::count_if(m_childs.begin(), m_childs.end(), detail::is_helper_pred()) +
+	                          (IsHelper() ? 1 : 0));
 
 	const u32 count = ChildsCount() + 1 - helper_count;
+
+	if (m_text_cache_valid && m_text_last_count == count && m_text_last_helper_count == helper_count)
+		return;
 
 	string32 str;
 
@@ -341,18 +368,26 @@ void CUIInventoryCellItem::UpdateItemText()
 	{
 		xr_sprintf(str, "x%d", count);
 		m_text->TextItemControl()->SetText(str);
-		m_text->Show(true);
+		if (!m_text->IsShown())
+			m_text->Show(true);
 	}
 	else
 	{
 		xr_sprintf(str, "");
 		m_text->TextItemControl()->SetText(str);
-		m_text->Show(false);
+		if (m_text->IsShown())
+			m_text->Show(false);
 	}
+
+	m_text_last_count = count;
+	m_text_last_helper_count = helper_count;
+	m_text_cache_valid = true;
 }
 
 CUIAmmoCellItem::CUIAmmoCellItem(CWeaponAmmo* itm)
-	: inherited(itm)
+	: inherited(itm),
+	  m_ammo_last_total(0),
+	  m_ammo_cache_valid(false)
 {
 }
 
@@ -392,15 +427,21 @@ u32 CUIAmmoCellItem::CalculateAmmoCount()
 
 void CUIAmmoCellItem::UpdateItemText()
 {
-	m_text->Show(false);
+	if (m_text->IsShown())
+		m_text->Show(false);
 	if (!m_custom_draw)
 	{
 		const u32 total = CalculateAmmoCount();
-
-		string32 str;
-		xr_sprintf(str, "%d", total);
-		m_text->TextItemControl()->SetText(str);
-		m_text->Show(true);
+		if (!m_ammo_cache_valid || m_ammo_last_total != total)
+		{
+			string32 str;
+			xr_sprintf(str, "%d", total);
+			m_text->TextItemControl()->SetText(str);
+			m_ammo_last_total = total;
+			m_ammo_cache_valid = true;
+		}
+		if (!m_text->IsShown())
+			m_text->Show(true);
 	}
 }
 

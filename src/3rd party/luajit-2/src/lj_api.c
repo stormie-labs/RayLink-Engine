@@ -1319,6 +1319,9 @@ LUA_API int lua_gc(lua_State *L, int what, int data)
     res = debt_kb > 0x7fffffff ? 0x7fffffff : (int)debt_kb;
     break;
   }
+  case LUA_GCXRUDATABYTES:
+    res = g->udata_bytes > 0x7fffffff ? 0x7fffffff : (int)g->udata_bytes;
+    break;
   default:
     res = -1;  /* Invalid option. */
   }

@@ -232,7 +232,8 @@ void CUICellItem::UpdateConditionProgressBar()
 
 					if (max_uses < 10)
 					{
-						m_pConditionState->ShowBackground(false);
+						if (m_pConditionState->IsShownBackground())
+							m_pConditionState->ShowBackground(false);
 					}
 
 					if (remaining_uses < 1)
@@ -248,7 +249,8 @@ void CUICellItem::UpdateConditionProgressBar()
 						cond = ((float)remaining_uses * 0.1f) - 0.05f;
 					}
 
-					m_pConditionState->m_bUseGradient = false;
+					if (m_pConditionState->m_bUseGradient)
+						m_pConditionState->m_bUseGradient = false;
 				}
 			}
 
@@ -261,13 +263,22 @@ void CUICellItem::UpdateConditionProgressBar()
 			float x = 1.f;
 			float y = itm_grid_size.y * (cell_size.y + cell_space.y) - m_pConditionState->GetHeight() - 2.f;
 
-			m_pConditionState->SetWndPos(Fvector2().set(x, y));
-			m_pConditionState->SetProgressPos(iCeil(cond * 13.0f) / 13.0f);
-			m_pConditionState->Show(true);
+			const Fvector2& current_pos = m_pConditionState->GetWndPos();
+			if (current_pos.x != x || current_pos.y != y)
+				m_pConditionState->SetWndPos(Fvector2().set(x, y));
+
+			float progress = iCeil(cond * 13.0f) / 13.0f;
+			clamp(progress, m_pConditionState->GetRange_min(), m_pConditionState->GetRange_max());
+			if (m_pConditionState->GetProgressPos() != progress)
+				m_pConditionState->SetProgressPos(progress);
+
+			if (!m_pConditionState->IsShown())
+				m_pConditionState->Show(true);
 			return;
 		}
 	}
-	m_pConditionState->Show(false);
+	if (m_pConditionState->IsShown())
+		m_pConditionState->Show(false);
 }
 
 bool CUICellItem::EqualTo(CUICellItem* itm)

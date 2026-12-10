@@ -17,6 +17,7 @@
 #include "Level_Bullet_Manager.h"
 #include "script_process.h"
 #include "script_engine.h"
+#include "../xrCoop/coop_lua_gc_budget.h"
 #include "script_engine_space.h"
 #include "team_base_zone.h"
 #include "infoportion.h"
@@ -1352,6 +1353,7 @@ int psLua_GCPause = 0;
 int psLua_GCFinalizeUs = 1000;
 // Zero keeps the original paced worker loop. A positive value bounds each native slice between GC steps.
 int psLua_GCWorkerSliceUs = 0;
+int psLua_GCAdaptiveBudget = 0;
 extern BOOL psLua_ParallelGC;
 extern BOOL psLua_ParallelGC_debug;
 
@@ -1388,6 +1390,13 @@ bool CLevel::Load(u32 dwNum)
 // demonized: called from Device, via Device.LuaGC pointer
 int CLevel::LuaGC()
 {
+    static coop::lua_gc_budget::Controller adaptive_budget;
+    static bool adaptive_was_enabled = false;
+    static u64 last_adaptive_report = 0;
+    const bool adaptive_enabled = psLua_GCAdaptiveBudget != 0;
+    if (adaptive_enabled && !adaptive_was_enabled)
+        adaptive_budget.reset();
+    adaptive_was_enabled = adaptive_enabled;
     lua_State* L = ai().script_engine().lua();
     // The atomic phase (one step, ~30 ms) only here, while the frame renders, never in a script that allocates
     lua_gc(L, LUA_GCXRDEFER, psLua_ParallelGC_Paced);
@@ -1410,6 +1419,27 @@ int CLevel::LuaGC()
         return lua_gc(L, LUA_GCSTEP, psLua_ParallelGCStep);
     if (!lua_gc(L, LUA_GCXRDUE, 90))
         return 1; // nothing to do yet
+    if (adaptive_enabled)
+    {
+        const int slice_us = adaptive_budget.slice_us();
+        const u64 t0 = CPU::QPC();
+        const int result = lua_gc(L, LUA_GCXRTIMEDSTEP, slice_us);
+        const int elapsed_us = int(double(CPU::QPC() - t0) * 1000000.0 / double(CPU::qpc_freq));
+        const int debt_kb = lua_gc(L, LUA_GCXRDEBTKB, 0);
+        const int heap_kb = lua_gc(L, LUA_GCCOUNT, 0);
+        const int userdata_kb = lua_gc(L, LUA_GCXRUDATABYTES, 0) >> 10;
+        adaptive_budget.observe(elapsed_us, debt_kb, heap_kb, userdata_kb);
+        if (g_bEnableStatGather && Device.LuaGCCount == 1 &&
+            (!last_adaptive_report || t0 - last_adaptive_report >= CPU::qpc_freq))
+        {
+            Msg("* [Lua GC adaptive] requested %.3f ms, actual %.3f ms, heap %d KB, userdata %d KB, debt %d KB",
+                slice_us / 1000.f, elapsed_us / 1000.f, heap_kb, userdata_kb, debt_kb);
+            last_adaptive_report = t0;
+        }
+        if (result == 1)
+            lua_gc_cycle_log(L);
+        return result > 0 ? 1 : 0;
+    }
     if (psLua_GCWorkerSliceUs)
     {
         const int result = lua_gc(L, LUA_GCXRTIMEDSTEP, psLua_GCWorkerSliceUs);

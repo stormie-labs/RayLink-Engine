@@ -426,15 +426,15 @@ static GCRef *gc_sweep(global_State *g, GCRef *p, uint32_t lim)
 }
 
 /* Check whether we can clear a key or a value slot from a table. */
-/* After the white flip, retain userdata whose finalizer will keep it alive. */
-static int gc_xr_mayclear_obj(global_State *g, cTValue *o)
+/* After the white flip, weak values to pending finalizers clear but weak keys retain them. */
+static int gc_xr_mayclear_obj(global_State *g, cTValue *o, int val)
 {
   GCobj *x = gcV(o);
   if (!isdead(g, x))
     return 0;
   if (tvisudata(o) && !isfinalized(udataV(o)) &&
       lj_meta_fastg(g, tabref(udataV(o)->metatable), MM_gc))
-    return 0;  /* To be finalized: kept. */
+    return val;  /* To be finalized: weak values are cleared, weak keys are kept. */
   return 1;
 }
 
@@ -445,7 +445,7 @@ static int gc_mayclear(global_State *after_flip, cTValue *o, int val)
       gc_mark_str(strV(o));  /* And need to be marked. */
       return 0;
     }
-    if (after_flip ? gc_xr_mayclear_obj(after_flip, o) : iswhite(gcV(o)))
+    if (after_flip ? gc_xr_mayclear_obj(after_flip, o, val) : iswhite(gcV(o)))
       return 1;  /* Object is about to be collected. */
     if (tvisudata(o) && val && isfinalized(udataV(o)))
       return 1;  /* Finalized userdata is dropped only from values. */
@@ -687,8 +687,8 @@ static void atomic(global_State *g, lua_State *L, int separate_in_steps)
   if (separate_in_steps) {
     /* neXt-Ray: the userdata to be finalized are separated after this, in GCSxrseparate's steps (walking all
        userdata, ~300k with GAMMA, took 30-50 ms here). Those still waiting for their finalizer from an earlier cycle
-       (a full GC in the finalize phase) are marked here, as gc_mark_mmudata does. Weak tables are cleared after the
-       flip, keeping their entries to userdata the separation will keep */
+       (a full GC in the finalize phase) are marked here, as gc_mark_mmudata does. Weak values to userdata awaiting
+       finalization are cleared here, while weak keys are kept, matching the legacy collector. */
     gc_mark_mmudata(g);
     gc_propagate_gray(g);
     lj_gc_xr_atomic_us[3] = (int)(gc_xr_us() - t0);

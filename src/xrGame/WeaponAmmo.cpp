@@ -108,6 +108,16 @@ CWeaponAmmo::~CWeaponAmmo(void)
 {
 }
 
+void CWeaponAmmo::SetAmmoCount(u16 count)
+{
+	count = m_boxSize > 0 ? _min(count, m_boxSize) : count;
+	if (m_boxCurr == count)
+		return;
+	m_boxCurr = count;
+	if (m_pInventory)
+		m_pInventory->NotifyWeightChanged(this);
+}
+
 void CWeaponAmmo::Load(LPCSTR section)
 {
 	inherited::Load(section);
@@ -137,7 +147,7 @@ void CWeaponAmmo::Load(LPCSTR section)
 	R_ASSERT(cartridge_param.fWallmarkSize>0);
 
 	m_boxSize = (u16)pSettings->r_s32(section, "box_size");
-	m_boxCurr = m_boxSize;
+	SetAmmoCount(m_boxSize);
 }
 
 BOOL CWeaponAmmo::net_Spawn(CSE_Abstract* DC)
@@ -145,10 +155,13 @@ BOOL CWeaponAmmo::net_Spawn(CSE_Abstract* DC)
 	BOOL bResult = inherited::net_Spawn(DC);
 	CSE_Abstract* e = (CSE_Abstract*)(DC);
 	CSE_ALifeItemAmmo* l_pW = smart_cast<CSE_ALifeItemAmmo*>(e);
-	m_boxCurr = l_pW->a_elapsed;
+	SetAmmoCount(l_pW->a_elapsed);
 
 	if (m_boxCurr > m_boxSize)
-		l_pW->a_elapsed = m_boxCurr = m_boxSize;
+	{
+		SetAmmoCount(m_boxSize);
+		l_pW->a_elapsed = m_boxCurr;
+	}
 
 	return bResult;
 }

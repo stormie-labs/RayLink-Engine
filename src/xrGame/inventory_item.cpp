@@ -13,6 +13,7 @@
 #include "pch_script.h"
 #include "inventory_item.h"
 #include "inventory_item_impl.h"
+#include "Inventory.h"
 #include "inventory.h"
 //#include "Physics.h"
 #include "physicsshellholder.h"
@@ -49,6 +50,7 @@ CInventoryItem::CInventoryItem()
 	m_flags.set(Fruck,TRUE);
 	m_flags.set(FRuckDefault,TRUE);
 	m_pInventory = NULL;
+	m_inventory_list_order = 0;
 
 	SetDropManual(FALSE);
 
@@ -70,8 +72,18 @@ CInventoryItem::CInventoryItem()
 	m_flags.set(FIsHelperItem,FALSE);
 }
 
+void CInventoryItem::SetWeight(float w)
+{
+	m_weight = w;
+	if (m_pInventory)
+		m_pInventory->NotifyWeightChanged(this);
+}
+
 CInventoryItem::~CInventoryItem()
 {
+	if (m_pInventory)
+		m_pInventory->ForgetDropTaskItem(this);
+
 	delete_data(m_net_updateData);
 
 #ifndef MASTER_GOLD
@@ -409,6 +421,8 @@ void CInventoryItem::net_Destroy()
 		for (TIItemContainer* list : lists)
 			listed = listed || (list && std::find(list->begin(), list->end(), this) != list->end());
 		const coop::container::Leftover left = coop::container::leftover_on_destroy(inv != nullptr, listed, in_slot);
+		if (inv)
+			inv->ForgetDropTaskItem(this);
 		if (left.unlist)
 		{
 			for (TIItemContainer* list : lists)
@@ -1270,7 +1284,10 @@ void CInventoryItem::reload(LPCSTR section)
 
 void CInventoryItem::reinit()
 {
+	if (m_pInventory)
+		m_pInventory->ForgetDropTaskItem(this);
 	m_pInventory = NULL;
+	m_inventory_list_order = 0;
 	m_ItemCurrPlace.type = eItemPlaceUndefined;
 }
 
@@ -1558,6 +1575,8 @@ u16 CInventoryItem::parent_id() const
 void CInventoryItem::SetDropManual(BOOL val)
 {
 	m_flags.set(FdropManual, val);
+	if (m_pInventory)
+		m_pInventory->SetDropTaskPending(this, val != FALSE);
 
 #ifdef DEBUG
 	if (!IsGameTypeSingle())

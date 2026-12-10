@@ -481,7 +481,7 @@ void CWeaponMagazined::UnloadMagazine(bool spawn_ammo)
 			{
 				coop::items::touch(l_pA); // coop: the item changed: its copies follow
 				u16 l_free = l_pA->m_boxSize - l_pA->m_boxCurr;
-				l_pA->m_boxCurr = l_pA->m_boxCurr + (l_free < l_it->second ? l_free : l_it->second);
+				l_pA->SetAmmoCount(l_pA->m_boxCurr + (l_free < l_it->second ? l_free : l_it->second));
 				l_it->second = l_it->second - (l_free < l_it->second ? l_free : l_it->second);
 			}
 		}

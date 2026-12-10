@@ -1637,7 +1637,7 @@ void CScriptGameObject::AmmoSetCount(u16 count)
 	if (!ammo)
 		return;
 
-	ammo->m_boxCurr = count;
+	ammo->SetAmmoCount(count);
 }
 
 u16 CScriptGameObject::AmmoBoxSize()

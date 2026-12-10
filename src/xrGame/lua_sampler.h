@@ -7,7 +7,8 @@
 // Lua function (its own and with what it calls), the slowest stacks; for all updates and for the long ones. 0 ends it
 // early.
 // stat_luabind_objects 1 / 0: the luabind objects scripts make (each a userdata the Lua GC finalizes) by class, to the log;
-// the report includes net uncollected objects since the capture began, not the live total
+// the report includes per-class made/collected rates and net uncollected count/rate within the capture, plus the
+// live luabind object_rep count from this library instance and estimated payload bytes (excluding allocator metadata)
 namespace lua_sampler
 {
 	enum kind

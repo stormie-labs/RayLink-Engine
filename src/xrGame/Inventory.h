@@ -153,6 +153,9 @@ public:
 
 	u32 ModifyFrame() const { return m_dwModifyFrame; }
 	void InvalidateState() { m_dwModifyFrame = Device.dwFrame; }
+	void SetDropTaskPending(PIItem item, bool pending);
+	void ForgetDropTaskItem(PIItem item);
+	void NotifyWeightChanged(PIItem item);
 	void Items_SetCurrentEntityHud(bool current_entity);
 	bool isBeautifulForActiveSlot(CInventoryItem* pIItem);
 protected:
@@ -180,13 +183,58 @@ protected:
 	//кадр на котором произошло последнее изменение в инвенторе
 	u32 m_dwModifyFrame;
 
+	struct SDropTaskOrder
+	{
+		u8 placement;
+		u64 sequence;
+
+		bool operator<(const SDropTaskOrder& other) const
+		{
+			return placement != other.placement ? placement < other.placement : sequence < other.sequence;
+		}
+	};
+	struct SDropTaskRequest
+	{
+		PIItem item;
+		u16 object_id;
+		u64 generation;
+	};
+	struct SDropTaskSnapshot
+	{
+		SDropTaskOrder order;
+		PIItem item;
+		u16 object_id;
+		u64 generation;
+	};
+
+	xr_map<SDropTaskOrder, SDropTaskRequest> m_pending_drop_items;
+	xr_map<PIItem, SDropTaskOrder> m_pending_drop_index;
+	u64 m_next_drop_order;
+	u64 m_next_drop_generation;
 	bool m_drop_last_frame;
 
 	bool m_change_after_deactivate;
 
+	void RemovePendingDropTask(PIItem item);
 	void SendActionEvent(u16 cmd, u32 flags);
+	void RebuildNativeItemIndexes();
+	void IndexNativeItem(PIItem item);
+	void UnindexNativeItem(PIItem item);
+	void UpdatePlacementIndex(PIItem item);
+	bool NativeItemIndexesCurrent() const;
+	void RebuildWeightCache();
 
 private:
+	xr_map<PIItem, float> m_item_weights;
+	xr_set<PIItem> m_dirty_weight_items;
+	bool m_weight_cache_valid;
+	xr_map<u16, PIItem> m_items_by_id;
+	xr_map<shared_str, TIItemContainer> m_items_by_section;
+	xr_map<CLASS_ID, TIItemContainer> m_items_by_class;
+	xr_map<u16, PIItem> m_items_by_slot;
+	TIItemContainer m_items_by_belt;
+	TIItemContainer m_items_by_ruck;
+	u32 m_native_index_all_size;
 	priority_group* m_slot2_priorities[qs_priorities_count];
 	priority_group* m_slot3_priorities[qs_priorities_count];
 

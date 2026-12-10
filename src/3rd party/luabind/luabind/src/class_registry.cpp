@@ -26,12 +26,15 @@
 #include <luabind/detail/class_rep.hpp>
 #include <luabind/detail/operator_id.hpp>
 #include <luabind/detail/garbage_collector.hpp>
+#include <luabind/detail/generation_cache.hpp>
 #include <shared_mutex>
+#include <atomic>
 #include <cstdint>
 
 namespace luabind { namespace detail {
 
     namespace {
+        std::atomic<std::uint64_t> class_registry_cache_epoch{1};
 
         void add_operator_to_metatable(lua_State* L, int op_index)
         {
@@ -210,6 +213,7 @@ namespace luabind { namespace detail {
         , m_lua_function_metatable(create_lua_function_metatable(L))
     {
         m_find_cache = new find_cache;
+        class_registry_cache_epoch.fetch_add(1, std::memory_order_release);
     }
 
     class_registry* class_registry::get_registry(lua_State* L)
@@ -252,6 +256,7 @@ namespace luabind { namespace detail {
         std::unique_lock<std::shared_mutex> write(m_find_cache->lock);
         for (find_cache::entry& e : m_find_cache->entries)
             e = find_cache::entry();
+        class_registry_cache_epoch.fetch_add(1, std::memory_order_release);
     }
 
     class_registry::~class_registry()
@@ -261,12 +266,22 @@ namespace luabind { namespace detail {
 
     class_rep* class_registry::find_class(LUABIND_TYPE_INFO info) const
     {
+        using thread_cache_type = generation_cache<class_registry, LUABIND_TYPE_INFO, class_rep*, 512>;
+        thread_cache_type& thread_cache = thread_cache_type::for_current_thread();
+        const std::uint64_t epoch = class_registry_cache_epoch.load(std::memory_order_acquire);
+        class_rep* cached = nullptr;
+        if (thread_cache.find(this, info, epoch, cached))
+            return cached;
+
         find_cache& c = *m_find_cache;
         const unsigned s = find_cache::slot(info);
         {
             std::shared_lock<std::shared_mutex> read(c.lock);
-            if (c.entries[s].info == info)
-                return c.entries[s].crep;
+            if (c.entries[s].info == info) {
+                cached = c.entries[s].crep;
+                thread_cache.store(this, info, epoch, cached);
+                return cached;
+            }
         }
 
         map_class<LUABIND_TYPE_INFO, class_rep*, cmp>::const_iterator i(
@@ -276,6 +291,8 @@ namespace luabind { namespace detail {
         std::unique_lock<std::shared_mutex> write(c.lock);
         c.entries[s].info = info;
         c.entries[s].crep = crep;
+        if (class_registry_cache_epoch.load(std::memory_order_acquire) == epoch)
+            thread_cache.store(this, info, epoch, crep);
         return crep;
     }
 

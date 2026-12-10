@@ -1004,7 +1004,7 @@ void apply_object(CInventoryItem* item, const ItemData& d, bool ammo_only)
 			const u16 n = _min(d.box, box->m_boxSize);
 			if (box->m_boxCurr != n)
 			{
-				box->m_boxCurr = n;
+				box->SetAmmoCount(n);
 				if (box->m_pInventory)
 					box->m_pInventory->InvalidateState();
 			}

@@ -9,6 +9,7 @@
 #include "pch_script.h"
 #include "inventory_item.h"
 #include "inventory_item_impl.h"
+#include "Inventory.h"
 
 #include "ai_object_location.h"
 #include "object_broker.h"
@@ -198,6 +199,9 @@ bool CInventoryItem::install_upgrade_impl(LPCSTR section, bool test)
 	result2 = process_if_exists_set(section, "immunities_sect_add", &CInifile::r_string, str, test);
 	if (result2 && !test)
 		CHitImmunity::AddImmunities(str, pSettings);
+
+	if (!test && m_pInventory)
+		m_pInventory->NotifyWeightChanged(this);
 
 	return result;
 }

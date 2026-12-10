@@ -3,14 +3,40 @@
 #include "UIScrollBar.h"
 #include "object_broker.h"
 #include "UICellItem.h"
+#include "UICellCustomItems.h"
 #include "UICursor.h"
 #include "../Level.h"
 //Alundaio
 #include "../Inventory.h"
 #include <dinput.h>
+#include <typeinfo>
 //-Alundaio
 
 CUIDragItem* CUIDragDropListEx::m_drag_item = NULL;
+
+namespace
+{
+CUIInventoryCellItem* indexable_inventory_cell(CUICellItem* item)
+{
+	if (!item || (typeid(*item) != typeid(CUIInventoryCellItem) &&
+		typeid(*item) != typeid(CUIAmmoCellItem) && typeid(*item) != typeid(CUIWeaponCellItem)))
+		return NULL;
+
+	CUIInventoryCellItem* inventory_cell = smart_cast<CUIInventoryCellItem*>(item);
+	return inventory_cell && inventory_cell->object() ? inventory_cell : NULL;
+}
+
+u32 first_set_bit(u64 bits)
+{
+	u32 bit = 0;
+	while ((bits & u64(1)) == 0)
+	{
+		bits >>= 1;
+		++bit;
+	}
+	return bit;
+}
+}
 
 void CUICell::Clear()
 {
@@ -572,6 +598,10 @@ CUICell& CUIDragDropListEx::GetCellAt(const Ivector2& pos)
 CUICellContainer::CUICellContainer(CUIDragDropListEx* parent)
 {
 	m_pParentDragDropList = parent;
+	m_occupancy_words_per_row = 0;
+	m_first_free_cell_index = 0;
+	m_occupancy_dirty = true;
+	m_occupancy_legacy_access = false;
 	hShader->create("hud\\fog_of_war", "ui\\ui_grid");
 	//	hShader_selected->create	( "hud\\fog_of_war", "ui_grid_selected" );
 	m_cellSpacing.set(0, 0);
@@ -611,6 +641,36 @@ bool CUICellContainer::AddSimilar(CUICellItem* itm)
 CUICellItem* CUICellContainer::FindSimilar(CUICellItem* itm)
 {
 	xrCriticalSectionGuard guard(csUi);
+	CUIInventoryCellItem* target_cell = indexable_inventory_cell(itm);
+	if (target_cell && m_unindexed_roots.empty())
+	{
+		const auto section = m_cells_by_section.find(target_cell->object()->m_section_id);
+		if (section == m_cells_by_section.end())
+			return NULL;
+
+		for (CUICellItem* i : section->second)
+		{
+			if (i == itm)
+				continue;
+			if (!i->EqualTo(itm))
+				continue;
+
+			PIItem iitem = (PIItem)i->m_pData;
+			if (iitem && iitem->m_pInventory)
+			{
+				if (iitem->m_pInventory->ItemFromSlot(iitem->BaseSlot()) == iitem)
+					continue;
+
+				if (pSettings->line_exist(iitem->m_section_id, "dont_stack") && pSettings->r_bool(
+					iitem->m_section_id, "dont_stack") == TRUE)
+					continue;
+			}
+
+			return i;
+		}
+		return NULL;
+	}
+
 	for (WINDOW_LIST_it it = m_ChildWndList.begin(); m_ChildWndList.end() != it; ++it)
 	{
 #ifdef DEBUG
@@ -643,6 +703,43 @@ CUICellItem* CUICellContainer::FindSimilar(CUICellItem* itm)
 	return NULL;
 }
 
+void CUICellContainer::IndexRoot(CUICellItem* itm)
+{
+	CUIInventoryCellItem* inventory_cell = indexable_inventory_cell(itm);
+	if (inventory_cell)
+		m_cells_by_section[inventory_cell->object()->m_section_id].push_back(itm);
+	else
+		m_unindexed_roots.push_back(itm);
+}
+
+void CUICellContainer::UnindexRoot(CUICellItem* itm)
+{
+	CUIInventoryCellItem* inventory_cell = indexable_inventory_cell(itm);
+	if (inventory_cell)
+	{
+		auto section = m_cells_by_section.find(inventory_cell->object()->m_section_id);
+		if (section == m_cells_by_section.end())
+		{
+			R_ASSERT2(false, "inventory section index is missing a root");
+			return;
+		}
+
+		cell_candidates::iterator candidate = std::find(section->second.begin(), section->second.end(), itm);
+		R_ASSERT2(candidate != section->second.end(), "inventory section index is missing a root");
+		if (candidate == section->second.end())
+			return;
+		section->second.erase(candidate);
+		if (section->second.empty())
+			m_cells_by_section.erase(section);
+		return;
+	}
+
+	cell_candidates::iterator candidate = std::find(m_unindexed_roots.begin(), m_unindexed_roots.end(), itm);
+	R_ASSERT2(candidate != m_unindexed_roots.end(), "inventory fallback index is missing a root");
+	if (candidate != m_unindexed_roots.end())
+		m_unindexed_roots.erase(candidate);
+}
+
 void CUICellContainer::PlaceItemAtPos(CUICellItem* itm, Ivector2& cell_pos)
 {
 	Ivector2 cs = itm->GetGridSize();
@@ -653,10 +750,11 @@ void CUICellContainer::PlaceItemAtPos(CUICellItem* itm, Ivector2& cell_pos)
 	{
 		for (int y = 0; y < cs.y; ++y)
 		{
-			CUICell& C = GetCellAt(Ivector2().set(x, y).add(cell_pos));
+			CUICell& C = GetCellAtUnchecked(Ivector2().set(x, y).add(cell_pos));
 			C.SetItem(itm, (x == 0 && y == 0));
 		}
 	}
+	UpdateOccupancyRegion(cell_pos, cs, true);
 	itm->SetWndSize(Fvector2().set((m_cellSize.x * cs.x), (m_cellSize.y * cs.y)));
 	if (!m_pParentDragDropList->GetVirtualCells())
 		itm->SetWndPos(Fvector2().set(((m_cellSpacing.x + m_cellSize.x) * cell_pos.x),
@@ -679,6 +777,7 @@ void CUICellContainer::PlaceItemAtPos(CUICellItem* itm, Ivector2& cell_pos)
 
 
 	AttachChild(itm);
+	IndexRoot(itm);
 	itm->OnAfterChild(m_pParentDragDropList);
 }
 
@@ -713,11 +812,13 @@ CUICellItem* CUICellContainer::RemoveItem(CUICellItem* itm, bool force_root)
 	for (int x = 0; x < cs.x; ++x)
 		for (int y = 0; y < cs.y; ++y)
 		{
-			CUICell& C = GetCellAt(Ivector2().set(x, y).add(pos));
+			CUICell& C = GetCellAtUnchecked(Ivector2().set(x, y).add(pos));
 			C.Clear();
 		}
 
+	UpdateOccupancyRegion(pos, cs, false);
 	itm->SetOwnerList(NULL);
+	UnindexRoot(itm);
 	DetachChild(itm);
 	return itm;
 }
@@ -726,27 +827,53 @@ Ivector2 CUICellContainer::FindFreeCell(const Ivector2& _size)
 {
 	Ivector2 tmp;
 	Ivector2 size = _size;
+	bool use_occupancy = !m_occupancy_legacy_access;
+	if (use_occupancy && m_occupancy_dirty)
+		RebuildOccupancyRows();
 
 	if (m_pParentDragDropList->GetVerticalPlacement())
 		std::swap(size.x, size.y);
 
-	for (tmp.y = 0; tmp.y <= m_cellsCapacity.y - size.y; ++tmp.y)
-		for (tmp.x = 0; tmp.x <= m_cellsCapacity.x - size.x; ++tmp.x)
-			if (IsRoomFree(tmp, _size))
-				return tmp;
+	if (use_occupancy && size.x == 1 && size.y == 1)
+	{
+		if (m_first_free_cell_index < m_cells.size())
+			return Ivector2().set(
+				static_cast<int>(m_first_free_cell_index % m_cellsCapacity.x),
+				static_cast<int>(m_first_free_cell_index / m_cellsCapacity.x));
+	}
+	else
+	{
+		for (tmp.y = 0; tmp.y <= m_cellsCapacity.y - size.y; ++tmp.y)
+			for (tmp.x = 0; tmp.x <= m_cellsCapacity.x - size.x; ++tmp.x)
+				if (use_occupancy ? IsRoomFreeFromOccupancy(tmp, size) : IsRoomFree(tmp, _size))
+					return tmp;
+	}
 
-	if (m_pParentDragDropList->IsAutoGrow())
+	if (m_pParentDragDropList->IsAutoGrow() && size.x <= m_cellsCapacity.x)
 	{
 		Grow();
-		return FindFreeCell(size);
+		return FindFreeCell(_size);
 	}
 	else
 	{
 		m_pParentDragDropList->Compact();
-		for (tmp.y = 0; tmp.y <= m_cellsCapacity.y - size.y; ++tmp.y)
-			for (tmp.x = 0; tmp.x <= m_cellsCapacity.x - size.x; ++tmp.x)
-				if (IsRoomFree(tmp, _size))
-					return tmp;
+		use_occupancy = !m_occupancy_legacy_access;
+		if (use_occupancy && m_occupancy_dirty)
+			RebuildOccupancyRows();
+		if (use_occupancy && size.x == 1 && size.y == 1)
+		{
+			if (m_first_free_cell_index < m_cells.size())
+				return Ivector2().set(
+					static_cast<int>(m_first_free_cell_index % m_cellsCapacity.x),
+					static_cast<int>(m_first_free_cell_index / m_cellsCapacity.x));
+		}
+		else
+		{
+			for (tmp.y = 0; tmp.y <= m_cellsCapacity.y - size.y; ++tmp.y)
+				for (tmp.x = 0; tmp.x <= m_cellsCapacity.x - size.x; ++tmp.x)
+					if (use_occupancy ? IsRoomFreeFromOccupancy(tmp, size) : IsRoomFree(tmp, _size))
+						return tmp;
+		}
 
 		R_ASSERT2(0, "there are no free room to place item");
 	}
@@ -757,13 +884,19 @@ bool CUICellContainer::HasFreeSpace(const Ivector2& _size)
 {
 	Ivector2 tmp;
 	Ivector2 size = _size;
+	const bool use_occupancy = !m_occupancy_legacy_access;
+	if (use_occupancy && m_occupancy_dirty)
+		RebuildOccupancyRows();
 
 	if (m_pParentDragDropList->GetVerticalPlacement())
 		std::swap(size.x, size.y);
 
+	if (use_occupancy && size.x == 1 && size.y == 1)
+		return m_first_free_cell_index < m_cells.size();
+
 	for (tmp.y = 0; tmp.y <= m_cellsCapacity.y - size.y; ++tmp.y)
 		for (tmp.x = 0; tmp.x <= m_cellsCapacity.x - size.x; ++tmp.x)
-			if (IsRoomFree(tmp, _size))
+			if (use_occupancy ? IsRoomFreeFromOccupancy(tmp, size) : IsRoomFree(tmp, _size))
 				return true;
 
 	return false;
@@ -782,10 +915,125 @@ bool CUICellContainer::IsRoomFree(const Ivector2& pos, const Ivector2& _size)
 		{
 			if (!ValidCell(tmp)) return false;
 
-			CUICell& C = GetCellAt(tmp);
+			CUICell& C = GetCellAtUnchecked(tmp);
 
 			if (!C.Empty()) return false;
 		}
+	return true;
+}
+
+void CUICellContainer::RebuildOccupancyRows()
+{
+	const u32 columns = m_cellsCapacity.x > 0 ? static_cast<u32>(m_cellsCapacity.x) : 0;
+	const u32 rows = m_cellsCapacity.y > 0 ? static_cast<u32>(m_cellsCapacity.y) : 0;
+	m_occupancy_words_per_row = (columns + 63) / 64;
+	const size_t word_count = static_cast<size_t>(m_occupancy_words_per_row) * rows;
+	m_occupancy_rows.resize(word_count);
+	std::fill(m_occupancy_rows.begin(), m_occupancy_rows.end(), u64(0));
+
+	for (u32 y = 0; y < rows; ++y)
+	{
+		const size_t cell_row = static_cast<size_t>(y) * columns;
+		const size_t word_row = static_cast<size_t>(y) * m_occupancy_words_per_row;
+		for (u32 x = 0; x < columns; ++x)
+		{
+			if (!m_cells[cell_row + x].Empty())
+				m_occupancy_rows[word_row + x / 64] |= u64(1) << (x % 64);
+		}
+	}
+	m_occupancy_dirty = false;
+	m_first_free_cell_index = FindFirstFreeCellIndex();
+}
+
+size_t CUICellContainer::FindFirstFreeCellIndex() const
+{
+	const u32 columns = m_cellsCapacity.x > 0 ? static_cast<u32>(m_cellsCapacity.x) : 0;
+	const u32 rows = m_cellsCapacity.y > 0 ? static_cast<u32>(m_cellsCapacity.y) : 0;
+	if (columns == 0)
+		return m_cells.size();
+
+	for (u32 y = 0; y < rows; ++y)
+	{
+		const size_t word_row = static_cast<size_t>(y) * m_occupancy_words_per_row;
+		for (u32 word = 0; word < m_occupancy_words_per_row; ++word)
+		{
+			const u32 remaining_columns = columns - word * 64;
+			const u32 valid_bits = remaining_columns < 64 ? remaining_columns : 64;
+			const u64 valid_mask = valid_bits == 64 ? ~u64(0) : (u64(1) << valid_bits) - 1;
+			const u64 free_bits = ~m_occupancy_rows[word_row + word] & valid_mask;
+			if (free_bits != 0)
+				return static_cast<size_t>(y) * columns + word * 64 + first_set_bit(free_bits);
+		}
+	}
+	return m_cells.size();
+}
+
+bool CUICellContainer::IsCellOccupiedFromOccupancy(size_t cell_index) const
+{
+	if (cell_index >= m_cells.size() || m_cellsCapacity.x <= 0)
+		return false;
+
+	const u32 columns = static_cast<u32>(m_cellsCapacity.x);
+	const u32 x = static_cast<u32>(cell_index % columns);
+	const u32 y = static_cast<u32>(cell_index / columns);
+	const size_t word_index = static_cast<size_t>(y) * m_occupancy_words_per_row + x / 64;
+	return (m_occupancy_rows[word_index] & (u64(1) << (x % 64))) != 0;
+}
+
+void CUICellContainer::UpdateOccupancyRegion(const Ivector2& pos, const Ivector2& size, bool occupied)
+{
+	if (m_occupancy_dirty || m_occupancy_legacy_access)
+		return;
+
+	for (int x = 0; x < size.x; ++x)
+		for (int y = 0; y < size.y; ++y)
+		{
+			const int cell_x = pos.x + x;
+			const int cell_y = pos.y + y;
+			const size_t word_index = static_cast<size_t>(cell_y) * m_occupancy_words_per_row + cell_x / 64;
+			const u64 mask = u64(1) << (cell_x % 64);
+			if (occupied)
+				m_occupancy_rows[word_index] |= mask;
+			else
+				m_occupancy_rows[word_index] &= ~mask;
+		}
+
+	const size_t first_cell_index = static_cast<size_t>(pos.y) * m_cellsCapacity.x + pos.x;
+	if (occupied)
+	{
+		if (first_cell_index <= m_first_free_cell_index)
+		{
+			while (m_first_free_cell_index < m_cells.size() &&
+				IsCellOccupiedFromOccupancy(m_first_free_cell_index))
+				++m_first_free_cell_index;
+		}
+	}
+	else if (first_cell_index < m_first_free_cell_index)
+		m_first_free_cell_index = first_cell_index;
+}
+
+bool CUICellContainer::IsRoomFreeFromOccupancy(const Ivector2& pos, const Ivector2& size) const
+{
+	if (size.x <= 0 || size.y <= 0)
+		return true;
+	if (pos.x < 0 || pos.y < 0 || pos.x + size.x > m_cellsCapacity.x || pos.y + size.y > m_cellsCapacity.y)
+		return false;
+
+	const int last_x = pos.x + size.x - 1;
+	const int first_word = pos.x / 64;
+	const int last_word = last_x / 64;
+	for (int y = pos.y; y < pos.y + size.y; ++y)
+	{
+		const size_t word_row = static_cast<size_t>(y) * m_occupancy_words_per_row;
+		for (int word = first_word; word <= last_word; ++word)
+		{
+			const int first_bit = word == first_word ? pos.x % 64 : 0;
+			const int last_bit = word == last_word ? last_x % 64 : 63;
+			const u64 mask = (~u64(0) << first_bit) & (~u64(0) >> (63 - last_bit));
+			if (m_occupancy_rows[word_row + word] & mask)
+				return false;
+		}
+	}
 	return true;
 }
 
@@ -811,6 +1059,7 @@ void CUICellContainer::SetCellsCapacity(const Ivector2& c)
 {
 	m_cellsCapacity = c;
 	m_cells.resize(c.x * c.y);
+	m_occupancy_dirty = true;
 	ReinitSize();
 }
 
@@ -833,6 +1082,12 @@ Ivector2 CUICellContainer::TopVisibleCell()
 
 CUICell& CUICellContainer::GetCellAt(const Ivector2& pos)
 {
+	m_occupancy_legacy_access = true;
+	return GetCellAtUnchecked(pos);
+}
+
+CUICell& CUICellContainer::GetCellAtUnchecked(const Ivector2& pos)
+{
 	R_ASSERT(ValidCell(pos));
 	CUICell& c = m_cells[m_cellsCapacity.x * pos.y + pos.x];
 	return c;
@@ -845,7 +1100,7 @@ Ivector2 CUICellContainer::GetItemPos(CUICellItem* itm)
 		{
 			Ivector2 p;
 			p.set(x, y);
-			if (GetCellAt(p).m_item == itm)
+			if (GetCellAtUnchecked(p).m_item == itm)
 				return p;
 		}
 
@@ -858,9 +1113,10 @@ u32 CUICellContainer::GetCellsInRange(const Irect& rect, UI_CELLS_VEC& res)
 	res.clear_not_free();
 	for (int x = rect.x1; x <= rect.x2; ++x)
 		for (int y = rect.y1; y <= rect.y2; ++y)
-			res.push_back(GetCellAt(Ivector2().set(x, y)));
+			res.push_back(GetCellAtUnchecked(Ivector2().set(x, y)));
 
-	std::unique(res.begin(), res.end());
+	const UI_CELLS_VEC_IT unique_end = std::unique(res.begin(), res.end());
+	res.erase(unique_end, res.end());
 	return res.size();
 }
 
@@ -897,8 +1153,11 @@ void CUICellContainer::ClearAll(bool bDestroy)
 		for (; it != it_e; ++it)
 			(*it).Clear();
 	}
+	m_occupancy_dirty = true;
 
 	xrCriticalSectionGuard guard(csUi);
+	m_cells_by_section.clear();
+	m_unindexed_roots.clear();
 	while (!m_ChildWndList.empty())
 	{
 		CUIWindow* w = m_ChildWndList.back();
@@ -997,7 +1256,7 @@ void CUICellContainer::Draw()
 			Ivector2 cpos;
 			cpos.set(x, y);
 			cpos.add(TopVisibleCell());
-			CUICell& ui_cell = GetCellAt(cpos);
+			CUICell& ui_cell = GetCellAtUnchecked(cpos);
 
 			u8 select_mode = 0;
 			if (!ui_cell.Empty())

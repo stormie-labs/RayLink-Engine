@@ -13,6 +13,7 @@
 #include "eatable_item.h"
 #include "xrmessages.h"
 #include "physic_item.h"
+#include "Inventory.h"
 #include "Level.h"
 #include "entity_alive.h"
 #include "EntityCondition.h"
@@ -34,6 +35,17 @@ CEatableItem::CEatableItem()
 
 CEatableItem::~CEatableItem()
 {
+}
+
+void CEatableItem::SetRemainingUses(u8 value)
+{
+	if (value > m_iMaxUses)
+		return;
+	if (m_iRemainingUses == value)
+		return;
+	m_iRemainingUses = value;
+	if (m_pInventory)
+		m_pInventory->NotifyWeightChanged(this);
 }
 
 DLL_Pure* CEatableItem::_construct()
@@ -65,7 +77,7 @@ void CEatableItem::load(IReader& packet)
 {
 	inherited::load(packet);
 
-	m_iRemainingUses = packet.r_u8();
+	SetRemainingUses(packet.r_u8());
 }
 
 void CEatableItem::save(NET_Packet& packet)
@@ -155,13 +167,9 @@ bool CEatableItem::UseBy(CEntityAlive* entity_alive)
 	if (m_iRemainingUses != (-1))
 	{
 		if (m_iRemainingUses > 0)
-		{
-			--m_iRemainingUses;
-		}
+			SetRemainingUses(static_cast<u8>(m_iRemainingUses - 1));
 		else
-		{
-			m_iRemainingUses = 0;
-		}
+			SetRemainingUses(0);
 	}
 
 	if (IsUsingCondition())

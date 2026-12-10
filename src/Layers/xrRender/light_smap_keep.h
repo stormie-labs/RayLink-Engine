@@ -8,7 +8,7 @@
 // drawn. It is drawn again when the lamp's size, transform or static capture change. Same shadows.
 // A lamp with trees among its casters is kept too when it is far enough from the camera, its map drawn again at an
 // interval (one such lamp per frame): the trees' sway in its shadow holds still in between.
-//   r4_light_smap_keep 0/1
+//   r4_light_smap_keep 0/1 (default 0)
 //   r4_light_smap_keep_trees <meters>: lamps with trees kept beyond this distance (20), 0 never
 //   r4_light_smap_keep_trees_refresh <seconds>: their maps drawn again after this long (1), 0 never
 //   r4_light_smap_keep_dynamic 0/1: lamps with dynamic casters kept too while those casters stay as they were drawn

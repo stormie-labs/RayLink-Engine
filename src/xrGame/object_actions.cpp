@@ -145,7 +145,7 @@ static bool try_advance_ammo(CWeapon const& weapon)
 			{
 				if (l_pAmmo->m_boxCurr < l_pAmmo->m_boxSize)
 				{
-					l_pAmmo->m_boxCurr = l_pAmmo->m_boxSize;
+					l_pAmmo->SetAmmoCount(l_pAmmo->m_boxSize);
 					return (true);
 				}
 			}
@@ -158,7 +158,7 @@ static bool try_advance_ammo(CWeapon const& weapon)
 			{
 				if (l_pAmmo->m_boxCurr < l_pAmmo->m_boxSize)
 				{
-					l_pAmmo->m_boxCurr = l_pAmmo->m_boxSize;
+					l_pAmmo->SetAmmoCount(l_pAmmo->m_boxSize);
 					return (true);
 				}
 			}

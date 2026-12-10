@@ -45,6 +45,7 @@ namespace luabind { namespace detail
 	static bool s_count_on = false;
 	static const unsigned kCountSlots = 1024;
 	static struct { const class_rep* crep; unsigned made, collected; } s_counts[kCountSlots];
+	static std::atomic<std::uint64_t> s_live_object_reps{0};
 
 	static void count(const class_rep* crep, bool made)
 	{
@@ -72,6 +73,15 @@ namespace luabind { namespace detail
 		for (unsigned i = 0; i < kCountSlots; ++i)
 			if (s_counts[i].crep)
 				row(s_counts[i].crep->name(), s_counts[i].made, s_counts[i].collected, ud);
+	}
+
+	void xr_live_object_counts(std::uint64_t* objects, std::uint64_t* payload_bytes)
+	{
+		const std::uint64_t live = s_live_object_reps.load(std::memory_order_relaxed);
+		if (objects)
+			*objects = live;
+		if (payload_bytes)
+			*payload_bytes = live * sizeof(object_rep);
 	}
 
 	// registry[&s_cache_key] = {[lightuserdata pointer] = object}; the pointers of destroyed objects wait in s_dead
@@ -148,6 +158,7 @@ namespace luabind { namespace detail
 		, m_destructor(dest)
 		, m_dependency_cnt(1)
 	{
+		s_live_object_reps.fetch_add(1, std::memory_order_relaxed);
 		if (s_count_on)
 			count(crep, true);
 		// if the object is owned by lua, a valid destructor must be given
@@ -167,6 +178,7 @@ namespace luabind { namespace detail
 		, m_destructor(0)
 		, m_dependency_cnt(1)
 	{
+		s_live_object_reps.fetch_add(1, std::memory_order_relaxed);
 		if (s_count_on)
 			count(crep, true);
 #ifdef TEST_GARBAGE_COLLECTOR
@@ -184,6 +196,7 @@ namespace luabind { namespace detail
 			Log(debug_test_destructor);
 #endif
 		if (m_flags & owner && m_destructor) m_destructor(m_object);
+		s_live_object_reps.fetch_sub(1, std::memory_order_relaxed);
 	}
 
 	void object_rep::remove_ownership()

@@ -176,6 +176,9 @@ class CUICellContainer : public CUIWindow
 
 private:
 	typedef CUIWindow inherited;
+	typedef xr_vector<CUICellItem*> cell_candidates;
+	xr_map<shared_str, cell_candidates> m_cells_by_section;
+	cell_candidates m_unindexed_roots;
 	ui_shader hShader;
 	UI_CELLS_VEC m_cells_to_draw;
 protected:
@@ -186,10 +189,21 @@ protected:
 	Ivector2 m_cellSpacing; //pixels	(width, height)
 
 	UI_CELLS_VEC m_cells;
+	xr_vector<u64> m_occupancy_rows;
+	u32 m_occupancy_words_per_row;
+	size_t m_first_free_cell_index;
+	bool m_occupancy_dirty;
+	bool m_occupancy_legacy_access;
 
 	void GetTexUVLT(Fvector2& uv, u32 col, u32 row, u8 select_mode);
 	void ReinitSize();
 	u32 GetCellsInRange(const Irect& rect, UI_CELLS_VEC& res);
+	CUICell& GetCellAtUnchecked(const Ivector2& pos);
+	void RebuildOccupancyRows();
+	size_t FindFirstFreeCellIndex() const;
+	bool IsCellOccupiedFromOccupancy(size_t cell_index) const;
+	void UpdateOccupancyRegion(const Ivector2& pos, const Ivector2& size, bool occupied);
+	bool IsRoomFreeFromOccupancy(const Ivector2& pos, const Ivector2& size) const;
 
 public:
 	CUICellContainer(CUIDragDropListEx* parent);
@@ -219,6 +233,8 @@ protected:
 
 	bool AddSimilar(CUICellItem* itm);
 	CUICellItem* FindSimilar(CUICellItem* itm);
+	void IndexRoot(CUICellItem* itm);
+	void UnindexRoot(CUICellItem* itm);
 
 	void PlaceItemAtPos(CUICellItem* itm, Ivector2& cell_pos);
 	CUICellItem* RemoveItem(CUICellItem* itm, bool force_root);

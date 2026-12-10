@@ -97,6 +97,7 @@ extern int psLua_ParallelGC_Paced;
 extern int psLua_GCPause;
 extern int psLua_GCFinalizeUs;
 extern int psLua_GCWorkerSliceUs;
+extern int psLua_GCAdaptiveBudget;
 extern float g_alife_scheduled_budget_ms;
 extern BOOL psLua_ParallelGC_debug;
 extern BOOL psLua_ParallelGC;
@@ -203,6 +204,8 @@ extern BOOL mt_TaskManager;
 extern BOOL mt_ui;
 extern int SchedulerBatchSize;
 extern BOOL SchedulerLog;
+extern BOOL SchedulerHeavyBackoff;
+extern BOOL SchedulerFairness;
 
 extern BOOL alifeObjectHangingLampIgnoreMatchConfiguration;
 extern BOOL duplicate_story_id_crash;
@@ -2967,6 +2970,7 @@ void CCC_RegisterCommands()
 	CMD4(CCC_Integer, "lua_gc_pause", &psLua_GCPause, 0, 1000);
 	CMD4(CCC_Integer, "lua_gc_finalize_us", &psLua_GCFinalizeUs, 100, 20000);
 	CMD4(CCC_Integer, "lua_gc_worker_slice_us", &psLua_GCWorkerSliceUs, 0, 5000);
+	CMD4(CCC_Integer, "lua_gc_adaptive_budget", &psLua_GCAdaptiveBudget, 0, 1);
 	CMD4(CCC_Float, "alife_scheduled_budget_ms", &g_alife_scheduled_budget_ms, 0.f, 100.f);
 
 	CMD4(CCC_Integer, "lua_debug", &lua_debug, 0, 1);
@@ -3507,6 +3511,8 @@ void CCC_RegisterCommands()
 
 	CMD4(CCC_Integer, "scheduler_batch_size", &SchedulerBatchSize, 32, 65536);
 	CMD4(CCC_Integer, "scheduler_log", &SchedulerLog, 0, 1);
+	CMD4(CCC_Integer, "scheduler_heavy_backoff", &SchedulerHeavyBackoff, 0, 1);
+	CMD4(CCC_Integer, "scheduler_priority_fairness", &SchedulerFairness, 0, 1);
 
 	CMD4(CCC_Integer, "spawn_antifreeze", &spawn_antifreeze, 0, 1);
 	CMD4(CCC_Integer, "spawn_antifreeze_debug", &spawn_antifreeze_debug, 0, 1);

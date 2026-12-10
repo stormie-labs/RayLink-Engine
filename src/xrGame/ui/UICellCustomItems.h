@@ -15,6 +15,14 @@ struct SIconLayer
 class CUIInventoryCellItem : public CUICellItem
 {
 	typedef CUICellItem inherited;
+	bool m_layer_layout_valid;
+	bool m_layer_last_heading;
+	float m_layer_last_width;
+	float m_layer_last_height;
+	float m_layer_last_kx;
+	u32 m_text_last_count;
+	u32 m_text_last_helper_count;
+	bool m_text_cache_valid;
 public:
 	CUIInventoryCellItem(CInventoryItem* itm);
 	virtual bool EqualTo(CUICellItem* itm);
@@ -44,6 +52,8 @@ public:
 class CUIAmmoCellItem : public CUIInventoryCellItem
 {
 	typedef CUIInventoryCellItem inherited;
+	u32 m_ammo_last_total;
+	bool m_ammo_cache_valid;
 protected:
 	virtual void UpdateItemText();
 public:

@@ -18,6 +18,7 @@ GCudata *lj_udata_new(lua_State *L, MSize sz, GCtab *env)
   ud->gct = ~LJ_TUDATA;
   ud->udtype = UDTYPE_USERDATA;
   ud->len = sz;
+  g->udata_bytes += sizeudata(ud);
   /* NOBARRIER: The GCudata is new (marked white). */
   setgcrefnull(ud->metatable);
   setgcref(ud->env, obj2gco(env));
@@ -29,6 +30,9 @@ GCudata *lj_udata_new(lua_State *L, MSize sz, GCtab *env)
 
 void LJ_FASTCALL lj_udata_free(global_State *g, GCudata *ud)
 {
-  lj_mem_free(g, ud, sizeudata(ud));
+  MSize size = sizeudata(ud);
+  lua_assert(g->udata_bytes >= size);
+  g->udata_bytes -= size;
+  lj_mem_free(g, ud, size);
 }
 

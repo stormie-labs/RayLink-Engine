@@ -423,6 +423,8 @@ void CSheduler::Pop()
 
 int SchedulerBatchSize = 256;
 BOOL SchedulerLog = FALSE;
+BOOL SchedulerHeavyBackoff = FALSE;
+BOOL SchedulerFairness = FALSE;
 void (*g_sheduled_update_hook)(LPCSTR name) = nullptr;
 extern ENGINE_API IGame_Level* g_pGameLevel;
 
@@ -431,7 +433,9 @@ namespace
 struct SchedulerCostStats
 {
 	u32 updates = 0, predicted_updates = 0;
+	u32 percentage_samples = 0;
 	u64 predicted_ticks = 0, measured_ticks = 0, absolute_error_ticks = 0, max_error_ticks = 0;
+	double absolute_percentage_error = 0.0;
 
 	void Observe(u64& prediction, u64 elapsed_ticks)
 	{
@@ -444,6 +448,11 @@ struct SchedulerCostStats
 			predicted_ticks += prediction;
 			measured_ticks += sample;
 			absolute_error_ticks += error;
+			if (sample)
+			{
+				absolute_percentage_error += 100.0 * double(error) / double(sample);
+				++percentage_samples;
+			}
 			max_error_ticks = (std::max)(max_error_ticks, error);
 		}
 		prediction = prediction ? (3 * prediction + sample) / 4 : sample;
@@ -454,10 +463,17 @@ struct SchedulerCostStats
 		if (!updates)
 			return;
 		const double ms_per_tick = 1000.0 / double(CPU::qpc_freq);
-		Msg("* [Scheduler shadow] %s: %u predicted / %u updated, predicted %.3f ms, actual %.3f ms, "
-		    "absolute error %.3f ms (max %.3f ms), overdue %u ms",
-		    lane, predicted_updates, updates, predicted_ticks * ms_per_tick, measured_ticks * ms_per_tick,
-		    absolute_error_ticks * ms_per_tick, max_error_ticks * ms_per_tick, max_lateness_ms);
+		if (percentage_samples)
+			Msg("* [Scheduler shadow] %s: %u predicted / %u updated, predicted %.3f ms, actual %.3f ms, "
+			    "absolute error %.3f ms (max %.3f ms), MAPE %.1f%%, overdue %u ms",
+			    lane, predicted_updates, updates, predicted_ticks * ms_per_tick, measured_ticks * ms_per_tick,
+			    absolute_error_ticks * ms_per_tick, max_error_ticks * ms_per_tick,
+			    absolute_percentage_error / double(percentage_samples), max_lateness_ms);
+		else
+			Msg("* [Scheduler shadow] %s: %u predicted / %u updated, predicted %.3f ms, actual %.3f ms, "
+			    "absolute error %.3f ms (max %.3f ms), MAPE n/a, overdue %u ms",
+			    lane, predicted_updates, updates, predicted_ticks * ms_per_tick, measured_ticks * ms_per_tick,
+			    absolute_error_ticks * ms_per_tick, max_error_ticks * ms_per_tick, max_lateness_ms);
 	}
 };
 }
@@ -466,15 +482,20 @@ void CSheduler::ProcessStep()
 {
 	// Normal priority
 	u32 dwTime = Device.dwTimeGlobal;
+	const bool predict_cost = SchedulerLog != FALSE;
+	const u64 step_t0 = predict_cost ? CPU::QPC() : 0;
 	static xr_vector<Item> ItemsBatch;
 	ItemsBatch.clear();
-	u32 ItemsCount = Items.size();
+	u32 ItemsCount = 0;
+	u32 due_selected = 0;
+	u32 due_pending = 0;
 	float target = psShedulerTarget;
 
     u32 batchSize = g_pGameLevel && g_pGameLevel->schedulerFlush ? 65536 : SchedulerBatchSize;
 
 	{
 		xrSRWLockGuard g(ItemsLock);
+		ItemsCount = static_cast<u32>(Items.size());
 		while (!Items.empty() && Top().dwTimeForExecute < dwTime && ItemsBatch.size() < batchSize)
 		{
 			// Optional: Also stop collecting if we are already out of time
@@ -484,6 +505,8 @@ void CSheduler::ProcessStep()
 
 			// Add item to batch
 			Item& T = Top();
+			if (predict_cost)
+				++due_selected;
 			if (T.Object && T.Object->shedule_Needed())
 			{
 				ItemsBatch.push_back(std::move(T));
@@ -499,9 +522,21 @@ void CSheduler::ProcessStep()
 		return;
 	}
 
+	if (SchedulerFairness != FALSE && ItemsBatch.size() > 1)
+	{
+		std::stable_sort(ItemsBatch.begin(), ItemsBatch.end(),
+			[](const Item& left, const Item& right)
+			{
+				if (left.Object == NULL)
+					return false;
+				if (right.Object == NULL)
+					return true;
+				return left.dwTimeOfLastExecute < right.dwTimeOfLastExecute;
+			});
+	}
+
 	static xr_vector<Item> ItemsProcessed;
 	ItemsProcessed.clear();
-	const bool predict_cost = SchedulerLog != FALSE;
 	SchedulerCostStats cost_stats;
 	u32 max_lateness_ms = 0;
 	int i = 0;
@@ -535,7 +570,8 @@ void CSheduler::ProcessStep()
 			clamp(dwUpdate, u32(_max(dwMin, u32(20))), dwMax);
 
 			const bool gather_stats = g_bEnableStatGather != FALSE;
-			const u64 t0 = gather_stats || predict_cost ? CPU::QPC() : 0;
+			const bool heavy_backoff = SchedulerHeavyBackoff != FALSE;
+			const u64 t0 = gather_stats || predict_cost || heavy_backoff ? CPU::QPC() : 0;
 			if (g_sheduled_update_hook)
 				g_sheduled_update_hook(T.scheduled_name.c_str());
 			T.Object->shedule_Update(clampr(Elapsed, u32(1), u32(_max(u32(T.Object->shedule.t_max), u32(1000)))));
@@ -552,14 +588,27 @@ void CSheduler::ProcessStep()
 
 			// Fill item structure
 			Item TNext;
-			TNext.dwTimeForExecute = dwTime + dwUpdate;
 			TNext.dwTimeOfLastExecute = dwTime;
 			TNext.Object = T.Object;
 			TNext.scheduled_name = T.Object->shedule_Name();
-			if (predict_cost)
+			if (heavy_backoff)
+			{
+				TNext.backoff = T.backoff;
+				const double actual_cost_us = CPU::qpc_freq
+					? double(elapsed_ticks) * 1000000.0 / double(CPU::qpc_freq) : 0.0;
+				const u32 clamped_cost_us = actual_cost_us >= double(u32(-1))
+					? u32(-1) : static_cast<u32>(actual_cost_us);
+				dwUpdate = scheduler_backoff::adjust_interval(
+					TNext.backoff, true, clamped_cost_us, dwUpdate, dwMin, dwMax);
+			}
+			TNext.dwTimeForExecute = dwTime + dwUpdate;
+			if (predict_cost || heavy_backoff)
 			{
 				TNext.predicted_update_ticks = T.predicted_update_ticks;
 				cost_stats.Observe(TNext.predicted_update_ticks, elapsed_ticks);
+			}
+			if (predict_cost)
+			{
 				max_lateness_ms = (std::max)(max_lateness_ms, dwTime - T.dwTimeForExecute);
 			}
 			ItemsProcessed.push_back(std::move(TNext));
@@ -568,21 +617,10 @@ void CSheduler::ProcessStep()
 		}
 	}
 
-	if (predict_cost)
-	{
-		Msg("Sheduler: cycles_start[%llu] cycles_limit[%llu] qpc_freq[%llu] Target[%f] psShedulerReaction[%f] NewTarget[%f] ItemsCount[%d] ItemsBatch[%d], ItemsActuallyProcessed [%d]",
-			cycles_start,
-			cycles_limit,
-			CPU::qpc_freq,
-			target,
-			psShedulerReaction,
-			psShedulerTarget,
-			ItemsCount,
-			ItemsBatch.size(),
-			i);
-		cost_stats.Report("normal", max_lateness_ms);
-	}
-	
+	const u32 batch_count = static_cast<u32>(ItemsBatch.size());
+	const u32 processed_count = static_cast<u32>(ItemsProcessed.size());
+	const u32 deferred_count = batch_count - static_cast<u32>(i);
+
 	// Reinsertion
 	{
 		// Strategy
@@ -630,7 +668,32 @@ void CSheduler::ProcessStep()
 			// Heapify
 			std::make_heap(Items.begin(), Items.end());
 		}
+
+		if (predict_cost && !Items.empty() && Top().dwTimeForExecute < dwTime)
+			due_pending = 1;
 		ItemsProcessed.clear();
+	}
+
+	if (predict_cost)
+	{
+		const double elapsed_ms = double(CPU::QPC() - step_t0) * 1000.0 / double(CPU::qpc_freq);
+		const double budget_ms = double(cycles_limit - cycles_start) * 1000.0 / double(CPU::qpc_freq);
+		Msg("Sheduler: cycles_start[%llu] cycles_limit[%llu] qpc_freq[%llu] Target[%f] psShedulerReaction[%f] NewTarget[%f] ItemsCount[%u] ItemsBatch[%u] ItemsActuallyProcessed[%u] dueSelected[%u] deferred[%u] duePendingAfter[%u] budgetMs[%.3f] stepMs[%.3f]",
+			cycles_start,
+			cycles_limit,
+			CPU::qpc_freq,
+			target,
+			psShedulerReaction,
+			psShedulerTarget,
+			ItemsCount,
+			batch_count,
+			processed_count,
+			due_selected,
+			deferred_count,
+			due_pending,
+			budget_ms,
+			elapsed_ms);
+		cost_stats.Report("normal", max_lateness_ms);
 	}
 	
 	// always try to decrease target

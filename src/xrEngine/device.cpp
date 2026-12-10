@@ -676,15 +676,26 @@ void CRenderDevice::on_idle()
 
 	// pip wall time of the secondary task join, read by the fps audit overlay
 	{
+		extern BOOL SchedulerLog;
 		extern int ps_r__svp_stats;
 		extern float svp_stats_join_ms;
 		const bool timed = ps_r__svp_stats != 0;
+		const bool scheduler_timed = SchedulerLog != FALSE;
 		CTimer join_timer;
 		if (timed) join_timer.Start();
+		const u64 scheduler_wait_t0 = scheduler_timed ? CPU::QPC() : 0;
 		PROF_EVENT("Wait for secondary tasks");
 		mt_timed t(mt_t_wait);
+		const u32 active_before_wait = secondary_tasks.active_count();
 		secondary_tasks.wait();
+		const u32 active_after_wait = secondary_tasks.active_count();
 		if (timed) svp_stats_join_ms = join_timer.GetElapsed_ms_f();
+		if (scheduler_timed)
+		{
+			const double wait_ms = double(CPU::QPC() - scheduler_wait_t0) * 1000.0 / double(CPU::qpc_freq);
+			Msg("Scheduler: secondaryWaitMs[%.3f] secondaryActiveBefore[%u] secondaryActiveAfter[%u]",
+			    wait_ms, active_before_wait, active_after_wait);
+		}
 	}
 	script_sound_deferred::drain();
 

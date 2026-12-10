@@ -444,7 +444,10 @@ namespace lua_sampler
 			{
 				luabind::detail::xr_count_objects(true);
 				m_start = CPU::QPC();
-				Msg("* [luabind] counting objects");
+				std::uint64_t live = 0, payload_bytes = 0;
+				luabind::detail::xr_live_object_counts(&live, &payload_bytes);
+				Msg("* [luabind] counting objects; live object_rep userdata in this library instance %llu, payload estimate %.2f MiB",
+					static_cast<unsigned long long>(live), payload_bytes / (1024.0 * 1024.0));
 				return;
 			}
 			luabind::detail::xr_count_objects(false);
@@ -464,11 +467,17 @@ namespace lua_sampler
 			u64 made = 0, collected = 0, net_uncollected = 0;
 			for (const row& r : rows)
 				made += r.made, collected += r.collected, net_uncollected += r.net_uncollected;
-			Msg("* [luabind] %.0f s: %llu objects made, %llu collected, %llu net uncollected in capture",
-				s, made, collected, net_uncollected);
+			const double rate = s > 0.0 ? 1.0 / s : 0.0;
+			std::uint64_t live = 0, payload_bytes = 0;
+			luabind::detail::xr_live_object_counts(&live, &payload_bytes);
+			Msg("* [luabind] %.1f s: %llu objects made (%.1f/s), %llu collected (%.1f/s), %llu net uncollected (%.1f/s) in capture",
+				s, made, double(made) * rate, collected, double(collected) * rate, net_uncollected, double(net_uncollected) * rate);
+			Msg("* [luabind] live object_rep userdata in this library instance %llu, payload estimate %.2f MiB (excludes allocator metadata)",
+				static_cast<unsigned long long>(live), payload_bytes / (1024.0 * 1024.0));
 			for (u32 i = 0; i < rows.size() && i < 30; ++i)
-				Msg("* [luabind] %9u made %9u collected %9u net uncollected  %s",
-					rows[i].made, rows[i].collected, rows[i].net_uncollected, rows[i].name.c_str());
+				Msg("* [luabind] %9u made (%7.1f/s) %9u collected (%7.1f/s) %9u net uncollected (%7.1f/s) %s",
+					rows[i].made, double(rows[i].made) * rate, rows[i].collected, double(rows[i].collected) * rate,
+					rows[i].net_uncollected, double(rows[i].net_uncollected) * rate, rows[i].name.c_str());
 		}
 		virtual void Info(TInfo& I) { xr_strcpy(I, "1 counts luabind objects by class, 0 logs the counts"); }
 		virtual void Save(IWriter*) {}

@@ -24,6 +24,7 @@
 
 #include <luabind/config.hpp>
 #include <luabind/detail/ref.hpp>
+#include <cstdint>
 
 namespace luabind { namespace detail
 {
@@ -35,6 +36,8 @@ namespace luabind { namespace detail
 	// by class, reset when it is turned on
 	LUABIND_API void xr_count_objects(bool on);
 	LUABIND_API void xr_object_counts(void (*row)(const char* name, unsigned made, unsigned collected, void* ud), void* ud);
+	// Live object_rep userdata created by this luabind library instance and its payload size; allocator metadata is excluded.
+	LUABIND_API void xr_live_object_counts(std::uint64_t* objects, std::uint64_t* payload_bytes);
 
 	// neXt-Ray: the script objects of a class set xr_set_cached() made once per C++ object (pointer_converter): kept in
 	// the registry by pointer and pushed again, until the object's destructor calls xr_pointer_cache_forget (any thread;

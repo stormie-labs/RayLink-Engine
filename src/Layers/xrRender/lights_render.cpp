@@ -14,7 +14,7 @@ extern int ps_r2_shadow_omnipart_vischeck;
 // Lamp shadow maps kept between frames, see light_smap_keep.h
 namespace light_smap_keep
 {
-	int ps_keep = 1;
+	int ps_keep = 0;
 	int ps_keep_trees = 20; // r4_light_smap_keep_trees: meters from the camera beyond which a lamp with trees is kept, 0 never
 	int ps_keep_dynamic = 1; // r4_light_smap_keep_dynamic: dynamic casters that are where and as they were drawn are kept too
 	float ps_keep_trees_refresh = 1.f; // r4_light_smap_keep_trees_refresh: seconds between redraws of such a map, 0 never

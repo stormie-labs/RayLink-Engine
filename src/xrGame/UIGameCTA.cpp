@@ -430,7 +430,7 @@ void TryToDefuseGrenadeLauncher(CWeaponMagazinedWGrenade const* weapon,
 
 	CWeaponAmmo* temp_ammo = smart_cast<CWeaponAmmo*>(*temp_iter);
 	R_ASSERT2(temp_ammo, "failed to create ammo after defusing weapon");
-	temp_ammo->m_boxCurr = temp_ammo->m_boxSize;
+	temp_ammo->SetAmmoCount(temp_ammo->m_boxSize);
 }
 
 
@@ -493,7 +493,7 @@ void TryToDefuseWeapon(CWeapon const* weapon,
 
 	CWeaponAmmo* temp_ammo = smart_cast<CWeaponAmmo*>(*temp_iter);
 	R_ASSERT2(temp_ammo, "failed to create ammo after defusing weapon");
-	temp_ammo->m_boxCurr = temp_ammo->m_boxSize;
+	temp_ammo->SetAmmoCount(temp_ammo->m_boxSize);
 }
 
 void CUIGameCTA::AdditionalAmmoInserter(aditional_ammo_t::value_type const& sect_name)

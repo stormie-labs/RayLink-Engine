@@ -738,7 +738,7 @@ void CWeaponStatMgun::UnloadMagazine(bool spawn_ammo)
 			if (l_pA)
 			{
 				u16 l_free = l_pA->m_boxSize - l_pA->m_boxCurr;
-				l_pA->m_boxCurr = l_pA->m_boxCurr + (l_free < l_it->second ? l_free : l_it->second);
+				l_pA->SetAmmoCount(l_pA->m_boxCurr + (l_free < l_it->second ? l_free : l_it->second));
 				l_it->second = l_it->second - (l_free < l_it->second ? l_free : l_it->second);
 			}
 			if (l_it->second)

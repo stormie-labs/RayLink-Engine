@@ -90,6 +90,7 @@ public:
 	u16 m_boxCurr;
 	bool m_tracer;
 	bool m_4to1_tracer;
+	void SetAmmoCount(u16 count);
 
 public:
 	virtual CInventoryItem* can_make_killing(const CInventory* inventory) const;

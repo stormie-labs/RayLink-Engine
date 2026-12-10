@@ -539,6 +539,7 @@ typedef struct global_State {
   MRef jit_base;	/* Current JIT code L->base. */
   MRef ctype_state;	/* Pointer to C type state. */
   GCRef gcroot[GCROOT_MAX];  /* GC roots. */
+  MSize udata_bytes;	/* Live userdata bytes, including GC headers and payloads. */
 } global_State;
 
 #define mainthread(g)	(&gcref(g->mainthref)->th)

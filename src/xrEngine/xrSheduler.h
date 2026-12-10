@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ISheduled.h"
+#include "scheduler_backoff_policy.h"
 
 // Called around each scheduled object's update (its name, then nullptr): stat_lua_sample's "scheduled objects"
 ENGINE_API extern void (*g_sheduled_update_hook)(LPCSTR name);
@@ -15,6 +16,7 @@ private:
 		u32 dwTimeOfLastExecute;
 		ISheduled* Object;
 		u64 predicted_update_ticks = 0;
+		scheduler_backoff::State backoff;
 
 		IC bool operator <(Item& I)
 		{

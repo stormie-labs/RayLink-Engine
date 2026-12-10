@@ -249,6 +249,9 @@ LUA_API int  (lua_status) (lua_State *L);
 /* RayLink: run a background GC slice up to this many microseconds between GC steps.
    Same completion results as LUA_GCXRSTEP. A single indivisible step may overrun. */
 #define LUA_GCXRTIMEDSTEP	108
+/* RayLink: live userdata bytes in this VM (GC header + payload, excluding allocator metadata),
+   saturated at INT_MAX. */
+#define LUA_GCXRUDATABYTES	109
 
 LUA_API int (lua_gc) (lua_State *L, int what, int data);
 /* neXt-Ray: where L runs (the compiled trace's function or the interpreter's frames), for crash and hang reports */

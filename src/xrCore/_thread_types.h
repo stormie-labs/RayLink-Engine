@@ -15,7 +15,46 @@ using xr_atomic_s32 = std::atomic_int;
 using xr_atomic_bool = std::atomic_bool;
 
 // Tasks Redefinition
-using xr_task_group = concurrency::task_group;
+class xr_task_group
+{
+	concurrency::task_group m_group;
+	xr_atomic_u32 m_active_tasks;
+
+public:
+	xr_task_group() : m_active_tasks(0) {}
+
+	template<typename F>
+	void run(F&& f)
+	{
+		m_active_tasks.fetch_add(1, std::memory_order_relaxed);
+		std::function<void()> work = std::forward<F>(f);
+		m_group.run([this, work]()
+		{
+			try
+			{
+				work();
+			}
+			catch (...)
+			{
+				m_active_tasks.fetch_sub(1, std::memory_order_release);
+				throw;
+			}
+			m_active_tasks.fetch_sub(1, std::memory_order_release);
+		});
+	}
+
+	void wait()
+	{
+		if (m_active_tasks.load(std::memory_order_acquire) == 0)
+			return;
+		m_group.wait();
+	}
+
+	u32 active_count() const
+	{
+		return m_active_tasks.load(std::memory_order_acquire);
+	}
+};
 
 template <typename T, typename U>
 using xr_concurrent_unordered_map = concurrency::concurrent_unordered_map<T, U>;
