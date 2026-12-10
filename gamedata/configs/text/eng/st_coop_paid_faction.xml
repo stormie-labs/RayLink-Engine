@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="windows-1251"?>
+<string_table>
+  <string id="st_coop_paid_faction_offer"><text>Joining %s costs %d RU.</text></string>
+  <string id="st_coop_paid_faction_accept"><text>Pay to join</text></string>
+  <string id="st_coop_paid_faction_funds"><text>You do not have enough money to join this faction.</text></string>
+</string_table>

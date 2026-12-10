@@ -170,6 +170,12 @@ function load_allowed(stem)
 	if not ok or type(rec) ~= "table" then return true end
 	local v = type(rec.values) == "table" and rec.values["c|coop_world_server"] or nil
 	if v == true or tonumber(v) == 1 then return true end
+	-- Older dedicated autosaves can lack the world-server flag. Match the
+	-- per-world autosave ring and the dedicated service level in the save itself.
+	if type(id) == "string" and stem:match("^coop_auto_([%w%-]+)_%d+$") == id
+		and type(rec.at) == "table" and rec.at.level == "fake_start" then
+		return true
+	end
 	log("! the save '%s' is a world of a host who plays in it (game %s): a world server does not load it", tostring(stem), tostring(id))
 	return false, "the save '" .. tostring(stem) .. "' is a world whose host plays in it: a world server cannot run it (he would lose his character)"
 end

@@ -306,8 +306,13 @@ function ops.give(tm, id, t, from)
 			local fetch_key = template .. "_fetch"
 			local fetch, count = put[fetch_key], tonumber(put[fetch_key .. "_count"]) or 1
 			local offers = coop_quests_offer
-			if type(fetch) ~= "string" or not own[fetch_key] or count < 1 or count % 1 ~= 0
-				or not offers or offers.own_pick(template, put, nil) ~= true then return false end
+			local valid, reason
+			if offers then valid, reason = offers.own_pick(template, put, nil) end
+			if type(fetch) ~= "string" or not ini_sys:section_exist(fetch) or not own[fetch_key]
+				or count < 1 or count % 1 ~= 0 or valid ~= true then
+				log("#%s: fetch '%s' refused: %s", tostring(from), template, tostring(reason or "missing objective"))
+				return false
+			end
 			put = { [fetch_key] = fetch, [fetch_key .. "_count"] = count }
 			own = { [fetch_key] = true, [fetch_key .. "_count"] = true }
 			gbt = nil
@@ -1465,6 +1470,13 @@ function host_on_request(payload, from)
 	-- every object id his request names (the giver, the NPC of his talk, a bounty target) is a
 	-- whole number 1..65534 or none, before any use (level.object_by_id, alife_object, give_task, host_make)
 	t.g, t.sp, t.bt = host.obj_id(t.g), host.obj_id(t.sp), host.obj_id(t.bt)
+	if t.op == "faction_join" then
+		local facts, far = host.talk_facts(from)
+		local talking = t.sp and (far and facts and facts.partner == t.sp
+			or not far and api.talk_lock_of and api.talk_lock_of(from) == t.sp)
+		if player and talking then coop_srv_faction.buy_membership(from, t.sp) end
+		return
+	end
 	local id, op = t.i, t.op
 	local fn = type(op) == "string" and ops[op]
 	if type(id) ~= "string" or id == "" or not fn or not task_known(id) then

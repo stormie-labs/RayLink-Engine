@@ -1008,8 +1008,7 @@ local function categories()
 	if fetch_cats ~= nil then return fetch_cats or nil end
 	fetch_cats = false
 	local ok, cats = pcall(function()
-		local f = rawget(_G, "ini_file")
-		local ini = type(f) == "function" and f("items\\settings\\fetch_list.ltx") or nil
+		local ini = ini_file("items\\settings\\fetch_list.ltx")
 		if not ini then return nil end
 		local out = {}
 		for i = 0, ini:line_count("fetch_list") - 1 do

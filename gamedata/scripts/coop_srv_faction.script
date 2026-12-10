@@ -193,7 +193,9 @@ local function make_request()
 end
 
 local function on_word(t)
-	if t.k == "news" then
+	if t.k == "paid_funds" then
+		common.tip(coop_util.tr("st_coop_paid_faction_funds"))
+	elseif t.k == "news" then
 		common.tip(common.text("st_coop_faction_split_joined", common.cut(t.n), common.faction_name(t.f)))
 	end
 end
@@ -234,6 +236,77 @@ local function set(new_comm, now_flag)
 	common.tip(coop_util.tr("st_coop_faction_by_group"))
 end
 
+local function paid_dialog_enabled()
+	return api and api.levels and api.levels.split() and coop_mode.is_player_mirror()
+end
+
+local function membership(section, name)
+	local ini = task_manager.task_ini
+	for _, key in ipairs({ section, name, (name:gsub("%d+$", "")) }) do
+		local id = "drx_sl_" .. key .. "_cf_task_1"
+		if ini:section_exist(id) and ini:r_string_ex(id, "status_functor") == "drx_sl_money_task_status" then
+			local faction = (ini:r_string_ex(id, "on_complete") or ""):match("=drx_sl_change_factions%(([%w_]+)%)")
+			local price = tonumber((ini:r_string_ex(id, "on_init") or ""):match("_fetch:(%d+)%)"))
+			if common.known(faction) and price and price > 0 then return faction, price end
+		end
+	end
+end
+
+function paid_offer(a, b)
+	local npc = who_is_npc(a, b)
+	local faction, price
+	if npc then faction, price = membership(npc:section(), npc:name()) end
+	if not faction then return game.translate_string("st_no_available_task") end
+	return string.format(coop_util.tr("st_coop_paid_faction_offer"), common.faction_name(faction), price)
+end
+
+function can_buy(a, b)
+	local npc = who_is_npc(a, b)
+	return npc and membership(npc:section(), npc:name()) ~= nil
+end
+
+function request_membership(a, b)
+	local npc = who_is_npc(a, b)
+	if not (paid_dialog_enabled() and npc) then return end
+	local tasks = coop_tasks_base
+	tasks.send(tasks.EV_REQ, tasks.pack({ op = "faction_join", sp = tasks.to_host_id(npc:id()) }), 0)
+end
+
+function buy_membership(peer, npc_id)
+	if not (api.is_dedicated() and coop_mode.decides_world() and coop_mode.seat_plays(peer)) then return end
+	local id = api.avatar_of(peer)
+	local npc = alife_object(npc_id)
+	if not (id and character_exists(id) and npc and IsStalker(nil, npc:clsid()) and npc:alive()) then return end
+	local faction, price = membership(npc:section_name(), npc:name())
+	local old = split_faction_of_character(id)
+	if not (old and faction and old ~= faction and not game_relations.is_factions_enemies(old, faction) and store(true)) then return end
+	local balance = api.money_of(peer)
+	if type(balance) ~= "number" or balance < price then
+		common.send_word({ k = "paid_funds", f = faction }, peer)
+		return
+	end
+	if not api.money_grant(peer, -price) then return end
+	coop_tasks.with_recipient(peer, coop_tasks_rewards.send_personal, { k = "fx", f = "drx_sl_change_factions", p1 = faction })
+end
+
+local function patch_paid_dialog()
+	local dm = coop_util.module("dialog_manager")
+	local original = dm and dm.drx_sl_init_change_faction_dialog
+	if type(original) ~= "function" then return end
+	dm.drx_sl_init_change_faction_dialog = function(dialog, ...)
+		if not paid_dialog_enabled() then return original(dialog, ...) end
+		local function add(parent, id, label)
+			return dialog:AddPhrase(label, tostring(id), tostring(parent), -10000):GetPhraseScript()
+		end
+		add("", 0, "st_drx_sl_change_factions_request")
+		add(0, 1, "coop_srv_faction.paid_offer"):SetScriptText("coop_srv_faction.paid_offer")
+		local buy = add(1, 2, "st_coop_paid_faction_accept")
+		buy:AddPrecondition("coop_srv_faction.can_buy")
+		buy:AddAction("coop_srv_faction.request_membership")
+		add(1, 3, "dm_universal_actor_exit")
+	end
+end
+
 local FLOW = {
 	faction_of_character = split_faction_of_character,
 	on_forward = on_forward,
@@ -249,6 +322,7 @@ function on_game_start()
 	installed = true
 	coop_mode.when_srv(function()
 		common = coop_faction.register_faction_change_flow(FLOW)
+		patch_paid_dialog()
 		local initialized = false
 		local function init_record()
 			-- coop.members() needs the engine's host session to enumerate the saved characters.

@@ -17,7 +17,7 @@ end
 
 function template_of(id)
 	if type(id) ~= "string" then return nil end
-	return id:match("^(simulation_task_%d+)dq[1-9]%d*$")
+	return id:match("^([%w_]+_task_%d+)dq[1-9]%d*$")
 end
 
 function allows(id)
@@ -138,7 +138,8 @@ function spawn_stash(id, objective)
 	if not box then return false end
 	local item = alife():create(objective.section, box.position, box.m_level_vertex_id, box.m_game_vertex_id, box.id)
 	if not item then return false end
-	local identity = "coop_dq_" .. id
+	-- The serial is allocated once per world, across all templates.
+	local identity = "coop_dq_simulation_task_" .. id:match("dq([1-9]%d*)$")
 	if not api.quest_stash_bind(item.id, box.id, identity) then
 		alife_release(item)
 		return false
@@ -265,8 +266,9 @@ function install_task_ini()
 			if method == "r_string_to_condlist" then
 				local source = ini:r_string_ex(template, key) or default
 				if source then
-					if key == "on_complete" and objective_kind(id) == "stash" then
+					if objective_kind(id) == "stash" then
 						source = source:gsub("=remove_item%(drx_sl_quest_item_%d+%)", "")
+						source = source:gsub("[+-]drx_sl_quest_item_task_%d+_started", "")
 					end
 					source = source:gsub("[%w_]+", function(token)
 						if token == template or token:sub(1, #template + 1) == template .. "_" then

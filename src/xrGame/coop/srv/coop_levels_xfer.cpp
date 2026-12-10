@@ -2535,6 +2535,20 @@ bool xfer_offline_pending()
 
 void xfer_print_status()
 {
+	if ((is_world_server() || is_map_server()) && g_pGameLevel && Level().Server)
+	{
+		const auto& server = *Level().Server;
+		const u32 first = is_map_server() ? leader_ids_of(mapserver::bridge_index(mgr().self())) : 0;
+		const u32 count = is_map_server() ? kLeaderIdsEach : kLeaderIdFirst;
+		if (first || is_world_server())
+		{
+			u32 free = 0;
+			for (u32 id = first; id < first + count; ++id)
+				free += server.IsFreeID(u16(id)) ? 1 : 0;
+			::Msg("[coop] levels: object id range [%u, %u): %u free of %u (%s)",
+			    first, first + count, free, count, is_map_server() ? "map's fixed slice" : "world below fixed slices");
+		}
+	}
 	if (mgr().is_host())
 	{
 		const xfer::Ledger::Counters c = g.keeper.ledger().counters();
