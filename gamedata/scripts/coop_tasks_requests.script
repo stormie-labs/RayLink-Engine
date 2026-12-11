@@ -57,8 +57,8 @@ function host.item_short(tm, id)
 		-- the stock delivery functor saves the table again with item_1_id: the host's own write (host.fact_of)
 		local var = host.fact_of(id)
 		if type(var) ~= "table" or type(var.item_1_id) ~= "number" then return "the task has no parcel" end
-		if not coop_tasks_items.party_holds_id(var.item_1_id, var.item_1_sec) then return "nobody of the group holds its parcel" end
-	elseif sf == "actor_has_fetch_item" then
+		if not coop_tasks_items.party_holds_id(var.item_1_id, var.item_1_sec, id) then return "nobody of the group holds its parcel" end
+	elseif kind == "fetch" or sf == "actor_has_fetch_item" then
 		local n, need, foreign = host.fetch_units(id)
 		if foreign then return "its fetch item is a client's word, not the host's" end
 		if not n and coop_alpha_quests.enabled() then return "the server has no fetch objective" end

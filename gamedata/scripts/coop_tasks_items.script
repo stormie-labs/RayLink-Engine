@@ -27,12 +27,15 @@ local function quest_record(id)
 	local checks = rawget(_G, "coop_quests_party")
 	id = id or (host.ctx and host.ctx.task) or (checks and checks.checking_task())
 	local rec = id and host.aud_rec(id)
-	return rec and rec.k == "alpha_party" and rec or nil
+	if rec and rec.k == "alpha_party" then return rec, true end
+	-- A dedicated instance without its audience must not fall back to the whole session.
+	return nil, coop_alpha_quests.template_of(id) ~= nil
 end
 
 local function party(id)
-	local rec = quest_record(id)
+	local rec, scoped = quest_record(id)
 	local out = {}
+	if scoped and (not rec or rec.fin) then return out end
 	-- the actor of a dedicated host or of a map server is nobody's character
 	if db and db.actor and coop_mode.actor_is_player() and (not rec or rec.inn[db.actor:id()]) then out[1] = { obj = db.actor, peer = self_peer(), self = true } end
 	if not active() then return out end
@@ -95,7 +98,7 @@ function party_object(section)
 end
 
 -- True if the item `item_id` (of `section`, if given) is held by a player character on this machine.
-function party_holds_id(item_id, section)
+function party_holds_id(item_id, section, task_id)
 	if type(item_id) ~= "number" then return false end
 	local o = level.object_by_id(item_id)
 	local pid
@@ -109,7 +112,7 @@ function party_holds_id(item_id, section)
 		if not se or (section and se:section_name() ~= section) then return false end
 		pid = se.parent_id
 	end
-	for _, h in ipairs(party()) do
+	for _, h in ipairs(party(task_id)) do
 		if h.obj:id() == pid then return true end
 	end
 	return false
@@ -124,7 +127,7 @@ function host.fetch_units(task_id)
 	if foreign then return 0, 1, true end
 	if type(sec) ~= "string" then return nil end
 	local need = tonumber((host.fact_of(task_id .. "_fetch_count"))) or 1
-	local min_cond = FETCH_MIN_COND[task_id]
+	local min_cond = FETCH_MIN_COND[coop_alpha_quests.template_of(task_id) or task_id]
 	local n = party_count(sec, min_cond, task_id)
 	if coop_alpha_quests.template_of(task_id) and coop_alpha_quests.objective_kind(task_id) == "fetch" then
 		local credit = load_var(db.actor, task_id .. "_dq_fetch_credit")
@@ -134,6 +137,18 @@ function host.fetch_units(task_id)
 		for _, cont in ipairs(CONTAINERS) do n = n + party_count(sec .. "_" .. cont, nil, task_id) end
 	end
 	return n, need
+end
+
+function refresh_alpha_item_stage(tsk, id)
+	if not coop_alpha_quests.template_of(id) or tsk.stage == 255
+		or tsk.status == "completed" or tsk.status == "fail" then return end
+	local kind = coop_alpha_quests.objective_kind(id)
+	if kind == "stash" then
+		tsk.stage = coop_alpha_quests.stash_ready(id) and 1 or 0
+	elseif kind == "fetch" then
+		local n, need = host.fetch_units(id)
+		tsk.stage = n and n >= need and 1 or 0
+	end
 end
 
 -------------------------------------------------------------------------------
@@ -154,10 +169,11 @@ function consume_alpha_fetch(id)
 	local cost = ini_sys:r_float_ex(sec, "cost")
 	if type(cost) ~= "number" then return false end
 	local condition_matters = max_uses == 1 and not IsItem("device", sec) and not IsItem("battery", sec)
+	local min_cond = FETCH_MIN_COND[coop_alpha_quests.template_of(id)]
 	local plan, seen = {}, {}
 	for _, holder in ipairs(party(id)) do
 		holder.obj:iterate_inventory(function(_, item)
-			if left <= 0 or item:section() ~= sec then return end
+			if left <= 0 or item:section() ~= sec or (min_cond and (item:condition() or 1) < min_cond) then return end
 			local item_id = item:id()
 			local entity = alife_object(item_id)
 			if seen[item_id] or not entity or entity.parent_id ~= holder.obj:id() then return end
@@ -718,6 +734,11 @@ function patch_party_items()
 		local orig = tsf[name]
 		if type(orig) ~= "function" then return end
 		tsf[name] = function(tsk, task_id)
+			if tsk and world_active() and coop_alpha_quests.template_of(task_id) then
+				local kind = coop_alpha_quests.objective_kind(task_id)
+				if kind == "fetch" then return refresh_alpha_item_stage(tsk, task_id) end
+				if kind == "stash" then return orig(tsk, task_id) end
+			end
 			local r = orig(tsk, task_id)
 			if r == nil and world_active() and has_clients() and tsk and tsk.stage ~= 1 then
 				local ok, err = pcall(after, tsk, task_id)
@@ -735,7 +756,7 @@ function patch_party_items()
 	end)
 	wrap_status("actor_has_fetch_weapon_warfare", function(tsk, task_id)
 		local sec = load_var(db.actor, task_id .. "_fetch")
-		if type(sec) == "string" and party_count(sec, 0.6) > 0 then
+		if type(sec) == "string" and party_count(sec, 0.6, task_id) > 0 then
 			tsk.stage = 1
 			stats.stage_by_party = stats.stage_by_party + 1
 		end
@@ -743,7 +764,7 @@ function patch_party_items()
 	wrap_status("drx_sl_quest_item_task_status", function(tsk, task_id)
 		local var = load_var(db.actor, task_id)
 		if type(var) == "table" and var.stash_created and var.stash_type
-			and party_count("drx_sl_quest_item_" .. tostring(var.stash_type)) > 0 then
+			and party_count("drx_sl_quest_item_" .. tostring(var.stash_type), nil, task_id) > 0 then
 			tsk.stage = 1
 			stats.stage_by_party = stats.stage_by_party + 1
 		end

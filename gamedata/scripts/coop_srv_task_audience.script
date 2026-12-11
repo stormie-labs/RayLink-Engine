@@ -435,6 +435,11 @@ local function on_character_detached(character, disconnected)
 			need_push = need_push or rec.pending
 			if peer and joins[peer] then joins[peer].refresh = true end
 			if not replacement or was_taker then ct.detach_alpha_quest_member(id, replacement) end
+			if replacement then
+				local tm = coop_tasks_base.tmgr()
+				local tsk = tm and tm.task_info and tm.task_info[id]
+				if tsk then coop_tasks_items.refresh_alpha_item_stage(tsk, id) end
+			end
 		end
 	end
 	if changed then coop_tasks_mirror.host_scan(false) end
