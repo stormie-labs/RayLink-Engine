@@ -25,6 +25,7 @@
 #include "xrServer_Objects_ALife_Items.h"
 #include "player_hud.h"
 #include "../../xrEngine/CameraBase.h"
+#include "../../xrEngine/GameMtlLib.h"
 #include "MainMenu.h"
 #include "xr_level_controller.h"
 #include "../../3rd party/rnnoise/include/rnnoise.h"
@@ -54,9 +55,11 @@ static_assert(kNoiseCaptureSamples == kSamples * 3, "RNNoise capture must downsa
 constexpr u32 kOutputChannels = 2;
 constexpr size_t kMuLawBytes = kSamples;
 constexpr u64 kAcousticSampleMs = 125;
+constexpr u64 kOutdoorSampleMs = 750;
+constexpr float kOutdoorResampleDistance = 1.25f;
 constexpr float kMouthHeight = 1.55f;
-constexpr float kVoiceWetSendScale = 0.75f;
-constexpr float kRadioWetSendScale = 0.65f;
+constexpr float kVoiceWetSendScale = 0.72f;
+constexpr float kRadioWetSendScale = 0.52f;
 constexpr u64 kPositionFreshMs = 500;
 constexpr size_t kMaxQueuedSamples = kSamples * 8; // 160 ms per speaker
 constexpr u64 kOutputIdleMs = 1500;
@@ -271,6 +274,16 @@ voice_reverb::EnvironmentGate g_listener_reverb_gate;
 float g_listener_reverb_send = 0.f;
 u32 g_listener_environment_id = 0;
 bool g_listener_environment_valid = false;
+const voice_reverb::AcousticProfile* g_voice_acoustic_profile = nullptr;
+struct OutdoorReflections
+{
+	voice_reverb::Parameters parameters{};
+	Fvector position{};
+	u64 sampled_at = 0;
+	float nearest = voice_reverb::kOutdoorReflectionRange;
+	bool sampled = false;
+};
+OutdoorReflections g_outdoor_reflections{};
 float g_voice_dry_rms = 0.f;
 float g_voice_wet_rms = 0.f;
 voice_reverb::Processor g_reverb_processor;
@@ -1141,14 +1154,8 @@ void invalidate_radio_playout()
 	}
 }
 
-void clear_world_playback()
+void clear_reverb()
 {
-	close_capture();
-	flush_output();
-	g_audio_by_peer.clear();
-	g_speaking_until.clear();
-	g_nearby_zones.clear();
-	g_audio_queue_timing = false;
 	g_reverb_environment_sampled = false;
 	g_reverb_environment_sampled_at = 0;
 	g_reverb_parameters = {};
@@ -1158,9 +1165,22 @@ void clear_world_playback()
 	g_listener_reverb_send = 0.f;
 	g_listener_environment_id = 0;
 	g_listener_environment_valid = false;
+	g_voice_acoustic_profile = nullptr;
+	g_outdoor_reflections = {};
 	g_voice_dry_rms = 0.f;
 	g_voice_wet_rms = 0.f;
 	g_reverb_processor.clear();
+}
+
+void clear_world_playback()
+{
+	close_capture();
+	flush_output();
+	g_audio_by_peer.clear();
+	g_speaking_until.clear();
+	g_nearby_zones.clear();
+	g_audio_queue_timing = false;
+	clear_reverb();
 	g_tuning_by_peer.fill({});
 	g_radio_event = rf::Event::None;
 	g_local_effective_frequency = 0;
@@ -1260,10 +1280,12 @@ void log_voice_trace(u64 now)
 	::Msg("[voice-radio] peer=%u state_rev=%u desired_freq=%u effective_freq=%u route_rev=%u event_epoch=%u tx=%u rx=%d rate_drops=%llu",
 		mgr().self(), g_local_tuning.revision, g_local_tuning.frequency, g_local_effective_frequency,
 		g_local_routing_revision, g_local_event_epoch, radio_transmitting() ? 1u : 0u, radio_signal(), radio_rate_drops);
-	::Msg("[voice-acoustic] backend=winmm efx=not-used provider=soundrender-get_environment sample_available=%u env=%u listener_send=%.3f wet=%.3f decay=%.3f diffusion=%.3f density=%.3f dry_rms=%.1f wet_rms=%.1f tail=%u",
+	::Msg("[voice-acoustic] backend=winmm efx=not-used provider=soundrender-get_environment map=%s sample_available=%u env=%u listener_send=%.3f wet=%.3f decay=%.3f predelay_ms=%.1f diffusion=%.3f density=%.3f outdoor_surface_m=%.1f dry_rms=%.1f wet_rms=%.1f tail=%u",
+		g_pGameLevel ? Level().name().c_str() : "-",
 		g_listener_environment_valid ? 1u : 0u, g_listener_environment_id, g_listener_reverb_send,
-		g_reverb_parameters.wet, g_reverb_parameters.decay_seconds, g_reverb_parameters.diffusion,
-		g_reverb_parameters.density, g_voice_dry_rms, g_voice_wet_rms,
+		g_reverb_parameters.wet, g_reverb_parameters.decay_seconds,
+		g_reverb_parameters.predelay_samples * (1000.f / kRate), g_reverb_parameters.diffusion,
+		g_reverb_parameters.density, g_outdoor_reflections.nearest, g_voice_dry_rms, g_voice_wet_rms,
 		g_reverb_processor.has_tail() ? 1u : 0u);
 
 	for (PeerId peer = 0; peer < kMaxPeerSlots; ++peer)
@@ -1291,6 +1313,48 @@ void log_voice_trace(u64 now)
 		g_voice_trace_counters.route_dropped, g_voice_trace_counters.malformed_frames,
 		u32(queued_sample_count()));
 	g_voice_trace_counters = {};
+}
+
+void update_reverb_environment(u64 now);
+
+bool update_outdoor_reflections(const Fvector& listener, u64 now)
+{
+	if (!g_listener_environment_valid || g_listener_reverb_send > 0.f ||
+		voice_reverb::is_indoor_environment(g_listener_environment_id) || !g_voice_acoustic_profile)
+		return false;
+
+	auto& outdoor = g_outdoor_reflections;
+	const bool moved = !outdoor.sampled ||
+		distance_squared(listener, outdoor.position) >= kOutdoorResampleDistance * kOutdoorResampleDistance;
+	if (!outdoor.sampled || now < outdoor.sampled_at || (moved && now - outdoor.sampled_at >= kOutdoorSampleMs))
+	{
+		const Fvector directions[] = {{1.f, 0.f, 0.f}, {-1.f, 0.f, 0.f}, {0.f, 0.f, 1.f}, {0.f, 0.f, -1.f}};
+		auto& space = Level().ObjectSpace;
+		float nearest = voice_reverb::kOutdoorReflectionRange;
+		for (const Fvector& direction : directions)
+		{
+			collide::rq_result hit;
+			if (!space.RayPick(listener, direction, voice_reverb::kOutdoorReflectionRange, collide::rqtStatic, hit, nullptr) ||
+				hit.O || hit.element < 0)
+				continue;
+			const CDB::TRI& triangle = space.GetStaticTris()[hit.element];
+			const SGameMtl* material = GMLib.GetMaterialByIdx(u16(triangle.material));
+			// Stock brick and concrete may be visibility-transparent while still absorbing direct sound.
+			if (material && voice_reverb::outdoor_reflective_surface(
+				material->Flags.test(SGameMtl::flPassable), material->fSndOcclusionFactor))
+				nearest = std::min(nearest, hit.range);
+		}
+		outdoor.parameters = voice_reverb::outdoor_parameters(nearest, *g_voice_acoustic_profile);
+		outdoor.position = listener;
+		outdoor.sampled_at = now;
+		outdoor.nearest = nearest;
+		outdoor.sampled = true;
+	}
+
+	if (outdoor.parameters.wet <= 0.f)
+		return false;
+	g_reverb_parameters = outdoor.parameters;
+	return true;
 }
 
 void queue_audio(const rf::Output& frame, bool loopback)
@@ -1383,6 +1447,12 @@ void queue_audio(const rf::Output& frame, bool loopback)
 			radio_distance_gain = pan.distance_gain;
 		}
 	}
+	bool outdoor = false;
+	if (!legacy && !loopback && ((acoustic && spatial > 0.f) || radio))
+	{
+		update_reverb_environment(now);
+		outdoor = update_outdoor_reflections(ears, now);
+	}
 	float room_send = 0.f;
 	if (acoustic && !legacy && !loopback)
 	{
@@ -1400,13 +1470,15 @@ void queue_audio(const rf::Output& frame, bool loopback)
 				if (environment)
 				{
 					audio.reverb_environment_valid = true;
-					audio.reverb_environment_id = environment->Environment;
-					audio.reverb_source_indoor = voice_reverb::is_indoor_environment(environment->Environment);
+					audio.reverb_environment_id = voice_reverb::environment_id(environment->Environment, *environment->name);
+					audio.reverb_source_indoor = voice_reverb::is_indoor_environment(audio.reverb_environment_id);
 				}
 			}
 		}
-		room_send = audio.reverb_gate.update(audio.reverb_source_indoor,
-			audio.reverb_environment_valid, now) * g_listener_reverb_send;
+		const float source_indoor = audio.reverb_gate.update(audio.reverb_source_indoor, audio.reverb_environment_valid, now);
+		room_send = source_indoor * g_listener_reverb_send;
+		if (outdoor && audio.reverb_environment_valid && !audio.reverb_source_indoor)
+			room_send = 1.f - source_indoor;
 	}
 	if (trace)
 	{
@@ -1441,6 +1513,7 @@ void queue_audio(const rf::Output& frame, bool loopback)
 		g_audio_queue_timing = true;
 	}
 	const float filter = !legacy && !loopback && g_occlusion ? 0.08f + 0.82f * audio.occlusion : 1.f;
+	const float radio_room_send = outdoor ? 1.f : g_listener_reverb_send;
 	for (size_t i = 0; i < frame.samples.size(); ++i)
 	{
 		const float pcm = float(decode_mulaw(frame.samples[i]));
@@ -1451,7 +1524,7 @@ void queue_audio(const rf::Output& frame, bool loopback)
 			0.f;
 		const float radio_sample = colored * audio.radio_gain;
 		const float acoustic_reverb = natural * room_send * kVoiceWetSendScale;
-		const float radio_reverb = radio ? radio_sample * g_listener_reverb_send * kRadioWetSendScale : 0.f;
+		const float radio_reverb = radio ? radio_sample * radio_room_send * kRadioWetSendScale : 0.f;
 		audio.queued.push_back({int(natural * left), int(natural * right),
 			int(radio_sample * audio.radio_pan_left), int(radio_sample * audio.radio_pan_right),
 			int(acoustic_reverb * left), int(acoustic_reverb * right),
@@ -1801,21 +1874,25 @@ void update_reverb_environment(u64 now)
 		environment = SoundRender->get_environment(listener);
 		if (environment)
 		{
+			if (!g_voice_acoustic_profile)
+				g_voice_acoustic_profile = &voice_reverb::acoustic_profile(Level().name().c_str());
 			valid = true;
 			g_listener_environment_valid = true;
-			g_listener_environment_id = environment->Environment;
-			indoor = voice_reverb::is_indoor_environment(environment->Environment);
+			g_listener_environment_id = voice_reverb::environment_id(environment->Environment, *environment->name);
+			indoor = voice_reverb::is_indoor_environment(g_listener_environment_id);
 		}
 	}
 
 	g_listener_reverb_send = g_listener_reverb_gate.update(indoor, valid, now);
 	if (valid && indoor)
 	{
+		if (g_outdoor_reflections.sampled)
+			g_outdoor_reflections = {};
 		const voice_reverb::Parameters target =
-			voice_reverb::parameters(environment->Environment, environment->Room, environment->Reverb,
+			voice_reverb::parameters(g_listener_environment_id, environment->Room, environment->Reverb,
 				environment->DecayTime, environment->RoomHF, environment->DecayHFRatio,
 				environment->Density, environment->EnvironmentDiffusion, environment->Reflections,
-				environment->ReflectionsDelay, environment->ReverbDelay);
+				environment->ReflectionsDelay, environment->ReverbDelay, *g_voice_acoustic_profile);
 		const float blend = g_have_indoor_reverb_parameters ? 0.2f : 1.f;
 		g_last_indoor_reverb_parameters = voice_reverb::blend(
 			g_last_indoor_reverb_parameters, target, blend);
@@ -1826,7 +1903,7 @@ void update_reverb_environment(u64 now)
 	{
 		g_last_indoor_reverb_parameters = {};
 		g_have_indoor_reverb_parameters = false;
-		g_reverb_parameters = {};
+		g_reverb_parameters = g_outdoor_reflections.parameters;
 	}
 }
 
@@ -2106,18 +2183,7 @@ void frame()
 		g_panel_key_was_down = radio_panel_key_down();
 		g_speaking_until.clear();
 		g_audio_queue_timing = false;
-		g_reverb_environment_sampled = false;
-		g_reverb_environment_sampled_at = 0;
-		g_reverb_parameters = {};
-		g_last_indoor_reverb_parameters = {};
-		g_have_indoor_reverb_parameters = false;
-		g_listener_reverb_gate.clear();
-		g_listener_reverb_send = 0.f;
-		g_listener_environment_id = 0;
-		g_listener_environment_valid = false;
-		g_voice_dry_rms = 0.f;
-		g_voice_wet_rms = 0.f;
-		g_reverb_processor.clear();
+		clear_reverb();
 		if (g_voice_world_ready)
 			close_output();
 		return;
@@ -2210,18 +2276,7 @@ void reset_world()
 	g_mic_db = -96;
 	g_player_volumes.clear();
 	g_audio_queue_timing = false;
-	g_reverb_environment_sampled = false;
-	g_reverb_environment_sampled_at = 0;
-	g_reverb_parameters = {};
-	g_last_indoor_reverb_parameters = {};
-	g_have_indoor_reverb_parameters = false;
-	g_listener_reverb_gate.clear();
-	g_listener_reverb_send = 0.f;
-	g_listener_environment_id = 0;
-	g_listener_environment_valid = false;
-	g_voice_dry_rms = 0.f;
-	g_voice_wet_rms = 0.f;
-	g_reverb_processor.clear();
+	clear_reverb();
 	g_voice_lifecycle.clear();
 	g_voice_world_ready = false;
 	g_voice_trace_peers.fill({});
