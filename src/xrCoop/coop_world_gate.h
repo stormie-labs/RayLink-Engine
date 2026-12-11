@@ -137,6 +137,7 @@ inline Need need_of(Msg type)
 	case Msg::VoiceAudio: // a frame of an unloaded level is stale
 	case Msg::VoiceRadioState:
 	case Msg::VoiceRadioSync:
+	case Msg::VoiceRadioTrunk: // tuning is refreshed and in-flight audio expires with its world
 	case Msg::VoiceRadioDelivery:
 	case Msg::VehicleInput: // the driver sends his keys again at a change and every 200 ms
 	case Msg::VehicleState: // the decider sends a car's state again; a car of a world that is gone is nobody's
