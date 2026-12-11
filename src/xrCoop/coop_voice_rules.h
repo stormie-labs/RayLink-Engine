@@ -17,7 +17,8 @@ namespace voice
 {
 constexpr uint32_t kRate = 16000;
 constexpr size_t kSamples = 320; // 20 ms, mono
-constexpr size_t kMaxQueuedSamples = kSamples * 8;
+constexpr size_t kMaxQueuedFrames = 8;
+using ReverbSend = std::array<int32_t, kSamples>;
 constexpr uint64_t kSpeakingHoldMs = 300;
 constexpr uint64_t kStreamIdleMs = 1500;
 constexpr float kRadius = 28.f;
@@ -162,16 +163,23 @@ class Vad
 // Identity and locality are established before enqueue. Time and capacity bound both audio and the speaking list.
 class Mixer
 {
+	struct QueuedFrame
+	{
+		Pcm pcm;
+		float reverb_send;
+	};
+
 	struct Stream
 	{
 		uint16_t local = kNoId;
 		uint32_t sequence = 0;
 		uint64_t received = 0;
-		std::deque<int16_t> pcm;
+		std::deque<QueuedFrame> frames;
 	};
 
   public:
-	bool enqueue(const Audio& a, uint16_t local, uint32_t map, uint64_t now, float gain, bool self, bool loopback)
+	bool enqueue(const Audio& a, uint16_t local, uint32_t map, uint64_t now, float gain, bool self, bool loopback,
+		float reverb_send = 0.f)
 	{
 		if (a.frame.map != map || local == kNoId || (self && !loopback) || muted(local) || !std::isfinite(gain) ||
 			gain <= 0.f)
@@ -193,30 +201,41 @@ class Mixer
 		s.local = local;
 		s.sequence = a.frame.sequence;
 		s.received = now;
-		for (uint8_t byte : a.frame.audio)
+		QueuedFrame frame;
+		frame.reverb_send = std::isfinite(reverb_send) ? std::clamp(reverb_send, 0.f, 1.f) : 0.f;
+		for (size_t i = 0; i < kSamples; ++i)
 		{
-			s.pcm.push_back(int16_t(std::clamp(float(decode_mulaw(byte)) * gain, -32768.f, 32767.f)));
+			frame.pcm[i] = int16_t(std::clamp(float(decode_mulaw(a.frame.audio[i])) * gain, -32768.f, 32767.f));
 		}
-		while (s.pcm.size() > kMaxQueuedSamples)
+		s.frames.push_back(frame);
+		while (s.frames.size() > kMaxQueuedFrames)
 		{
-			s.pcm.pop_front();
+			s.frames.pop_front();
 		}
 		return true;
 	}
-	bool mix(Pcm& out, uint64_t now)
+	bool mix(Pcm& out, uint64_t now, ReverbSend* reverb = nullptr)
 	{
 		expire(now);
+		if (reverb)
+			reverb->fill(0);
 		std::array<int32_t, kSamples> sum{};
 		bool any = false;
 		for (auto& entry : m_streams)
 		{
-			auto& q = entry.second.pcm;
-			for (size_t i = 0; i < kSamples && !q.empty(); ++i)
+			auto& frames = entry.second.frames;
+			if (frames.empty())
+				continue;
+			const auto& frame = frames.front();
+			for (size_t i = 0; i < kSamples; ++i)
+				sum[i] += frame.pcm[i];
+			if (reverb && frame.reverb_send > 0.f)
 			{
-				sum[i] += q.front();
-				q.pop_front();
-				any = true;
+				for (size_t i = 0; i < kSamples; ++i)
+					(*reverb)[i] += int32_t(float(frame.pcm[i]) * frame.reverb_send);
 			}
+			frames.pop_front();
+			any = true;
 		}
 		for (size_t i = 0; i < kSamples; ++i)
 		{

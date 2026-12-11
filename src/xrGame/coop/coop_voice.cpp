@@ -2,6 +2,7 @@
 #include "stdafx.h"
 #include "coop_voice.h"
 #include "xrCoop/coop_voice_rules.h"
+#include "xrCoop/coop_voice_reverb.h"
 #include "xrCoop/coop_hash.h"
 #include "xrCoop/coop_mode.h"
 #include "coop_manager.h"
@@ -12,6 +13,8 @@
 #include "../../xrEngine/XR_IOConsole.h"
 #include "../../xrEngine/xr_ioc_cmd.h"
 #include "../../xrEngine/xr_input.h"
+#include "../../xrEngine/GameMtlLib.h"
+#include "../../xrSound/Sound.h"
 #include "Level.h"
 #include "Actor.h"
 #include "MainMenu.h"
@@ -28,9 +31,17 @@ namespace
 {
 constexpr u64 kDeviceRetryMs = 3000;
 constexpr u64 kPositionFreshMs = 500;
+constexpr u64 kAcousticSampleMs = 125;
+constexpr u64 kOutdoorSampleMs = 750;
+constexpr float kOutdoorMovement = 1.25f;
+constexpr float kVoiceHeight = 1.55f;
+constexpr float kReverbSendScale = 0.72f;
+constexpr size_t kStereoChannels = 2;
+static_assert(kRate == voice_reverb::kSampleRate && kSamples == voice_reverb::kFrameSamples);
 int g_enabled = 1, g_muted = 0, g_volume = 100, g_mode = 0, g_threshold = 650;
 int g_input_index = -1, g_output_index = -1, g_self_loopback = 0;
 int g_open_input_index = -2, g_open_output_index = -2;
+int g_reverb_enabled = 1, g_previous_reverb = 1;
 u64 g_input_retry_at = 0, g_output_retry_at = 0, g_last_tx = 0, g_last_audio_at = 0;
 u64 g_tx_frames = 0, g_rx_frames = 0, g_bad_frames = 0;
 u32 g_tx_sequence = 0, g_revision = 0;
@@ -49,6 +60,54 @@ u64 g_devices_checked = 0;
 bool g_devices_known = false;
 Vad g_vad;
 Mixer g_mixer;
+
+struct AcousticSample
+{
+	u64 sampled_at = 0;
+	u32 id = 0;
+	bool sampled = false;
+	bool valid = false;
+	voice_reverb::EnvironmentGate gate;
+
+	bool due(u64 now) const { return !sampled || now < sampled_at || now - sampled_at >= kAcousticSampleMs; }
+	bool indoor() const { return valid && voice_reverb::is_indoor_environment(id); }
+
+	void sample(const Fvector& position, u64 now, SoundEnvironmentSample& result)
+	{
+		sampled = true;
+		sampled_at = now;
+		valid = sample_sound_environment(position, result);
+		id = valid ? voice_reverb::environment_id(result.id, result.name) : 0;
+	}
+};
+
+struct SourceAcoustics
+{
+	u16 character = kNoId;
+	AcousticSample environment;
+};
+
+struct OutdoorReflections
+{
+	Fvector position{};
+	u64 sampled_at = 0;
+	float nearest = voice_reverb::kOutdoorReflectionRange;
+	voice_reverb::Parameters parameters{};
+	bool sampled = false;
+};
+
+AcousticSample g_listener_environment;
+std::array<SourceAcoustics, kMaxPeerSlots> g_source_environments;
+OutdoorReflections g_outdoor_reflections;
+const voice_reverb::AcousticProfile* g_acoustic_profile = nullptr;
+voice_reverb::Parameters g_reverb_parameters;
+voice_reverb::Processor g_reverb;
+float g_listener_reverb_send = 0.f;
+bool g_have_indoor_parameters = false;
+u32 g_audio_world_generation = 0;
+u32 g_audio_world_epoch = 0;
+u64 g_reverb_blocks = 0;
+bool g_output_stereo = false;
 size_t g_capture_next = 0;
 struct CaptureBuffer
 {
@@ -59,7 +118,7 @@ struct CaptureBuffer
 struct OutputBuffer
 {
 	WAVEHDR header{};
-	Pcm samples{};
+	std::array<int16_t, kSamples * kStereoChannels> samples{};
 	bool prepared = false;
 };
 HWAVEIN g_capture_device = nullptr;
@@ -195,6 +254,7 @@ void close_output()
 	waveOutClose(g_output_device);
 	g_output_device = nullptr;
 	g_open_output_index = -2;
+	g_output_stereo = false;
 }
 
 bool open_output()
@@ -215,7 +275,7 @@ bool open_output()
 	}
 	WAVEFORMATEX format{};
 	format.wFormatTag = WAVE_FORMAT_PCM;
-	format.nChannels = 1;
+	format.nChannels = g_reverb_enabled ? WORD(kStereoChannels) : 1;
 	format.nSamplesPerSec = kRate;
 	format.wBitsPerSample = 16;
 	format.nBlockAlign = format.nChannels * format.wBitsPerSample / 8;
@@ -227,7 +287,15 @@ bool open_output()
 		g_output_error = true;
 		return false;
 	}
-	const MMRESULT result = waveOutOpen(&g_output_device, output_device_id(), &format, 0, 0, CALLBACK_NULL);
+	MMRESULT result = waveOutOpen(&g_output_device, output_device_id(), &format, 0, 0, CALLBACK_NULL);
+	if (result != MMSYSERR_NOERROR && format.nChannels == kStereoChannels)
+	{
+		g_output_device = nullptr;
+		format.nChannels = 1;
+		format.nBlockAlign = format.wBitsPerSample / 8;
+		format.nAvgBytesPerSec = format.nSamplesPerSec * format.nBlockAlign;
+		result = waveOutOpen(&g_output_device, output_device_id(), &format, 0, 0, CALLBACK_NULL);
+	}
 	if (result != MMSYSERR_NOERROR)
 	{
 		g_output_device = nullptr;
@@ -237,9 +305,38 @@ bool open_output()
 		return false;
 	}
 	g_open_output_index = g_output_index;
+	g_output_stereo = format.nChannels == kStereoChannels;
 	g_output_retry_at = 0;
 	g_output_error = false;
 	return true;
+}
+
+void clear_reverb()
+{
+	if (!g_listener_environment.sampled && !g_reverb.has_tail())
+		return;
+	g_listener_environment = {};
+	g_source_environments.fill({});
+	g_outdoor_reflections = {};
+	g_acoustic_profile = nullptr;
+	g_reverb_parameters = {};
+	g_reverb.clear();
+	g_listener_reverb_send = 0.f;
+	g_have_indoor_parameters = false;
+}
+
+void observe_audio_world()
+{
+	const u32 generation = join::world_generation();
+	const u32 epoch = mgr().session().world_epoch();
+	if (generation == g_audio_world_generation && epoch == g_audio_world_epoch)
+		return;
+	g_audio_world_generation = generation;
+	g_audio_world_epoch = epoch;
+	close_output();
+	g_mixer.clear_audio();
+	g_last_audio_at = 0;
+	clear_reverb();
 }
 
 u32 map_stamp()
@@ -285,6 +382,98 @@ bool local_actor_position(Fvector& pos)
 	pos = actor->Position();
 	return _valid(pos);
 }
+void sample_listener(const Fvector& listener, u64 now)
+{
+	auto& sample = g_listener_environment;
+	if (!sample.due(now))
+		return;
+
+	SoundEnvironmentSample environment;
+	sample.sample(listener, now, environment);
+	g_listener_reverb_send = sample.gate.update(sample.indoor(), sample.valid, now);
+	if (sample.valid && !g_acoustic_profile)
+		g_acoustic_profile = &voice_reverb::acoustic_profile(Level().name().c_str());
+	if (sample.indoor())
+	{
+		g_outdoor_reflections = {};
+		const auto target = voice_reverb::parameters(sample.id, environment.room, environment.reverb,
+			environment.decay_time, environment.room_hf, environment.decay_hf_ratio,
+			environment.density, environment.diffusion, environment.reflections,
+			environment.reflections_delay, environment.reverb_delay, *g_acoustic_profile);
+		g_reverb_parameters = g_have_indoor_parameters ?
+			voice_reverb::blend(g_reverb_parameters, target, 0.2f) : target;
+		g_have_indoor_parameters = true;
+	}
+	else if (g_listener_reverb_send <= 0.f && !g_reverb.has_tail())
+	{
+		g_have_indoor_parameters = false;
+		g_reverb_parameters = g_outdoor_reflections.parameters;
+	}
+}
+
+bool sample_outdoor(const Fvector& listener, u64 now)
+{
+	if (!g_listener_environment.valid || g_listener_environment.indoor() || g_listener_reverb_send > 0.f)
+		return false;
+
+	auto& outdoor = g_outdoor_reflections;
+	const bool moved = !outdoor.sampled ||
+		distance_squared(&listener.x, &outdoor.position.x) >= kOutdoorMovement * kOutdoorMovement;
+	if (!outdoor.sampled || now < outdoor.sampled_at || (moved && now - outdoor.sampled_at >= kOutdoorSampleMs))
+	{
+		const Fvector directions[] = {{1.f, 0.f, 0.f}, {-1.f, 0.f, 0.f}, {0.f, 0.f, 1.f}, {0.f, 0.f, -1.f}};
+		auto& space = Level().ObjectSpace;
+		float nearest = voice_reverb::kOutdoorReflectionRange;
+		for (const Fvector& direction : directions)
+		{
+			collide::rq_result hit;
+			if (!space.RayPick(listener, direction, voice_reverb::kOutdoorReflectionRange, collide::rqtStatic, hit, nullptr) ||
+				hit.O || hit.element < 0)
+				continue;
+			const auto& triangle = space.GetStaticTris()[hit.element];
+			const auto* material = GMLib.GetMaterialByIdx(u16(triangle.material));
+			if (material && voice_reverb::outdoor_reflective_surface(
+				material->Flags.test(SGameMtl::flPassable), material->fSndOcclusionFactor))
+				nearest = std::min(nearest, hit.range);
+		}
+		outdoor.parameters = voice_reverb::outdoor_parameters(nearest, *g_acoustic_profile);
+		outdoor.position = listener;
+		outdoor.sampled_at = now;
+		outdoor.nearest = nearest;
+		outdoor.sampled = true;
+	}
+	if (outdoor.parameters.wet <= 0.f)
+		return false;
+	g_have_indoor_parameters = false;
+	g_reverb_parameters = outdoor.parameters;
+	return true;
+}
+
+float reverb_send_for(PeerId peer, const Audio& audio, Fvector listener, u64 now)
+{
+	listener.y += kVoiceHeight;
+	sample_listener(listener, now);
+	const bool outside = sample_outdoor(listener, now);
+	auto& source = g_source_environments[peer];
+	if (source.character != audio.speaker)
+	{
+		source = {};
+		source.character = audio.speaker;
+	}
+	auto& environment = source.environment;
+	if (environment.due(now))
+	{
+		Fvector position;
+		position.set(audio.pos[0], audio.pos[1] + kVoiceHeight, audio.pos[2]);
+		SoundEnvironmentSample value;
+		environment.sample(position, now, value);
+	}
+	const float indoor = environment.gate.update(environment.indoor(), environment.valid, now);
+	const float send = outside && environment.valid && !environment.indoor() ?
+		1.f - indoor : indoor * g_listener_reverb_send;
+	return send * kReverbSendScale;
+}
+
 u16 character_of(PeerId peer)
 {
 	if (peer == mgr().self() && mode().actor_is_player())
@@ -370,11 +559,17 @@ void on_audio(PeerId from, Reader& r)
 	{
 		return;
 	}
-	if (g_mixer.enqueue(audio, local, map_stamp(), mgr().now_ms(), gain_at(audio.pos, &listener.x, g_volume), self,
-						g_self_loopback != 0))
+	observe_audio_world();
+	const u32 map = map_stamp();
+	const u64 now = mgr().now_ms();
+	const float gain = gain_at(audio.pos, &listener.x, g_volume);
+	const bool use_reverb = g_reverb_enabled && !self && gain > 0.f && audio.frame.map == map &&
+		peer < g_source_environments.size() && !g_mixer.muted(local);
+	const float reverb_send = use_reverb ? reverb_send_for(peer, audio, listener, now) : 0.f;
+	if (g_mixer.enqueue(audio, local, map, now, gain, self, g_self_loopback != 0, reverb_send))
 	{
 		++g_rx_frames;
-		g_last_audio_at = mgr().now_ms();
+		g_last_audio_at = now;
 	}
 }
 void clear_capture_state()
@@ -432,7 +627,8 @@ void capture_frame()
 }
 void playback_frame()
 {
-	if (g_last_audio_at == 0 || mgr().now_ms() - g_last_audio_at > kStreamIdleMs)
+	const u64 now = mgr().now_ms();
+	if (g_last_audio_at == 0 || (now - g_last_audio_at > kStreamIdleMs && !g_reverb.has_tail()))
 	{
 		close_output();
 		return;
@@ -452,13 +648,49 @@ void playback_frame()
 			waveOutUnprepareHeader(g_output_device, &b.header, sizeof(b.header));
 			b.prepared = false;
 		}
-		if (!g_mixer.mix(b.samples, mgr().now_ms()))
-		{
+		Pcm dry;
+		ReverbSend send;
+		const bool has_speech = g_mixer.mix(dry, now, g_reverb_enabled ? &send : nullptr);
+		if (!has_speech && !g_reverb.has_tail())
 			break;
+
+		const size_t sample_count = g_output_stereo ? b.samples.size() : kSamples;
+		if (g_reverb_enabled)
+		{
+			std::array<int32_t, kSamples * kStereoChannels> wet{};
+			if (g_reverb_parameters.wet > 0.f || g_reverb.has_tail())
+			{
+				std::array<int32_t, kSamples * kStereoChannels> stereo_send;
+				for (size_t i = 0; i < kSamples; ++i)
+					stereo_send[i * 2] = stereo_send[i * 2 + 1] = send[i];
+				g_reverb.process(stereo_send.data(), wet.data(), kSamples, g_reverb_parameters);
+				if (g_reverb.has_tail())
+					++g_reverb_blocks;
+			}
+
+			int32_t peak = 32767;
+			std::array<int32_t, kSamples * kStereoChannels> mixed;
+			for (size_t i = 0; i < kSamples; ++i)
+			{
+				if (g_output_stereo)
+				{
+					mixed[i * 2] = dry[i] + wet[i * 2];
+					mixed[i * 2 + 1] = dry[i] + wet[i * 2 + 1];
+				}
+				else
+					mixed[i] = dry[i] + (wet[i * 2] + wet[i * 2 + 1]) / 2;
+			}
+			for (size_t i = 0; i < sample_count; ++i)
+				peak = std::max(peak, std::abs(mixed[i]));
+			for (size_t i = 0; i < sample_count; ++i)
+				b.samples[i] = int16_t(int64_t(mixed[i]) * 32767 / peak);
 		}
+		else
+			std::copy(dry.begin(), dry.end(), b.samples.begin());
+
 		b.header = WAVEHDR{};
 		b.header.lpData = reinterpret_cast<LPSTR>(b.samples.data());
-		b.header.dwBufferLength = DWORD(sizeof(b.samples));
+		b.header.dwBufferLength = DWORD(sample_count * sizeof(int16_t));
 		MMRESULT result = waveOutPrepareHeader(g_output_device, &b.header, sizeof(b.header));
 		if (result == MMSYSERR_NOERROR)
 		{
@@ -471,6 +703,7 @@ void playback_frame()
 			g_output_retry_at = mgr().now_ms() + kDeviceRetryMs;
 			close_output();
 			g_mixer.clear_audio();
+			clear_reverb();
 			return;
 		}
 	}
@@ -553,9 +786,11 @@ void register_console()
 	CMD4(CCC_Integer, "coop_voice_input", &g_input_index, -1, 255);
 	CMD4(CCC_Integer, "coop_voice_output", &g_output_index, -1, 255);
 	CMD4(CCC_Integer, "coop_voice_loopback", &g_self_loopback, 0, 1);
+	CMD4(CCC_Integer, "coop_voice_reverb", &g_reverb_enabled, 0, 1);
 }
 void frame()
 {
+	observe_audio_world();
 	const u64 now = mgr().now_ms();
 	if (g_enabled && mgr().active() && mode().actor_is_player() &&
 		(!g_devices_known || now < g_devices_checked || now - g_devices_checked >= 1000))
@@ -573,10 +808,13 @@ void frame()
 		g_previous_mode = g_mode;
 		g_previous_input = g_input_index;
 	}
-	if (g_previous_output != g_output_index || g_previous_volume != g_volume || g_previous_loopback != g_self_loopback)
+	if (g_previous_output != g_output_index || g_previous_volume != g_volume ||
+		g_previous_loopback != g_self_loopback || g_previous_reverb != g_reverb_enabled)
 	{
 		close_output();
 		g_mixer.clear_audio();
+		clear_reverb();
+		g_previous_reverb = g_reverb_enabled;
 		g_output_retry_at = 0;
 		g_output_error = false;
 		g_previous_output = g_output_index;
@@ -588,10 +826,20 @@ void frame()
 		clear_capture_state();
 		close_output();
 		g_mixer.clear_audio();
+		clear_reverb();
 	}
 	else
 	{
 		capture_frame();
+		if (g_reverb.has_tail())
+		{
+			Fvector listener;
+			if (local_actor_position(listener))
+			{
+				listener.y += kVoiceHeight;
+				sample_listener(listener, now);
+			}
+		}
 		g_mixer.expire(mgr().now_ms());
 		playback_frame();
 	}
@@ -641,6 +889,7 @@ void mute(u16 local, bool on)
 {
 	g_mixer.mute(local, on);
 	close_output();
+	g_reverb.clear();
 	refresh_revision();
 }
 bool muted(u16 local)
@@ -688,6 +937,9 @@ void reset()
 	clear_capture_state();
 	close_output();
 	g_mixer.reset();
+	clear_reverb();
+	g_audio_world_generation = g_audio_world_epoch = 0;
+	g_reverb_blocks = 0;
 	g_tx_sequence = 0;
 	g_input_retry_at = g_output_retry_at = g_last_audio_at = 0;
 	g_input_error = g_output_error = false;
@@ -701,6 +953,10 @@ void print_status()
 {
 	::Msg("[coop]   voice: %s, input %d, output %d, tx %llu rx %llu malformed %llu", status(), g_input_index,
 		  g_output_index, g_tx_frames, g_rx_frames, g_bad_frames);
+	::Msg("[coop]   voice reverb: %s map %s env %u wet %.3f decay %.3f predelay %.1f ms surface %.1f m blocks %llu",
+		g_reverb_enabled ? "on" : "off", g_pGameLevel ? Level().name().c_str() : "-",
+		g_listener_environment.id, g_reverb_parameters.wet, g_reverb_parameters.decay_seconds,
+		g_reverb_parameters.predelay_samples * (1000.f / kRate), g_outdoor_reflections.nearest, g_reverb_blocks);
 }
 } // namespace voice
 } // namespace coop
