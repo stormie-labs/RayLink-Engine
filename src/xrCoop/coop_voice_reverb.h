@@ -293,9 +293,8 @@ public:
 					std::size_t(std::clamp(settings.decay_seconds, 0.2f, 1.2f) * float(kSampleRate)));
 			m_tail_samples = std::max(m_tail_samples, kLargestCombDelaySamples + decay_samples);
 		}
-		else if (!has_tail() && target_wet == 0.f)
+		else if (!has_tail())
 		{
-			clear();
 			std::fill_n(wet, frames * 2, 0);
 			return;
 		}
