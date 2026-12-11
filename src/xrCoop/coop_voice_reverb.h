@@ -1,5 +1,7 @@
 #pragma once
 
+#include "coop_voice_acoustics.h"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -24,9 +26,11 @@ constexpr std::uint32_t kEaxEnvironmentParkingLot = 20;
 constexpr std::uint32_t kEaxEnvironmentSewerPipe = 21;
 constexpr std::size_t kShortestCombDelaySamples = 149;
 constexpr std::size_t kLargestCombDelaySamples = 307;
-constexpr std::size_t kMaxDiffuseOnsetSamples = kSampleRate / 25;
-constexpr std::size_t kPredelayBufferFrames = 512;
-constexpr float kMaxWetGain = 0.30f;
+constexpr std::size_t kMaxDiffuseOnsetSamples = kSampleRate / 20;
+constexpr std::size_t kPredelayBufferFrames = 1024;
+constexpr float kMaxWetGain = 0.36f;
+constexpr float kMaxDecaySeconds = 1.6f;
+constexpr float kOutdoorReflectionRange = 8.f;
 static_assert(kMaxDiffuseOnsetSamples - kShortestCombDelaySamples < kPredelayBufferFrames);
 static_assert((kPredelayBufferFrames & (kPredelayBufferFrames - 1)) == 0);
 
@@ -53,6 +57,7 @@ struct Parameters
 	float density = 0.f;
 	float injection = 0.f;
 	float predelay_samples = 0.f;
+	float crossfeed = kDefaultAcousticProfile.crossfeed;
 };
 
 struct PlaybackWork
@@ -66,10 +71,23 @@ inline PlaybackWork playback_work(std::size_t queued_samples, bool has_tail) noe
 	return {true, queued_samples != 0 || has_tail};
 }
 
+inline float feedback_for(float decay_seconds) noexcept
+{
+	const float longest_delay = float(kLargestCombDelaySamples) / float(kSampleRate);
+	return std::min(std::pow(0.001f, longest_delay / decay_seconds), 0.92f);
+}
+
+inline float predelay_for(float onset_seconds) noexcept
+{
+	const float onset = onset_seconds * float(kSampleRate);
+	return std::clamp(onset, float(kShortestCombDelaySamples), float(kMaxDiffuseOnsetSamples)) -
+		float(kShortestCombDelaySamples);
+}
+
 inline Parameters parameters(std::uint32_t environment, float room_gain, float reverb_gain,
 	float decay_seconds, float room_hf_gain = 1.f, float decay_hf_ratio = 1.f, float density = 1.f,
 	float diffusion = 1.f, float reflections_gain = 0.f, float reflections_delay = 0.f,
-	float late_reverb_delay = 0.f) noexcept
+	float late_reverb_delay = 0.f, const AcousticProfile& profile = kDefaultAcousticProfile) noexcept
 {
 	if (!is_indoor_environment(environment) || !std::isfinite(room_gain) ||
 		!std::isfinite(reverb_gain) || !std::isfinite(decay_seconds) || !std::isfinite(room_hf_gain) ||
@@ -89,20 +107,32 @@ inline Parameters parameters(std::uint32_t environment, float room_gain, float r
 	late_reverb_delay = std::clamp(late_reverb_delay, 0.f, 0.1f);
 	const float early = room_gain * reflections_gain * 0.04f;
 	const float late = room_gain * reverb_gain * 1.05f;
-	const float wet = std::min(early + late, kMaxWetGain);
+	const float wet = std::min((early + late) * profile.gain, kMaxWetGain);
 	if (wet <= 0.002f)
 		return {};
 
-	const float decay = std::clamp(decay_seconds, 0.2f, 1.2f);
-	const float longest_delay = float(kLargestCombDelaySamples) / float(kSampleRate);
-	const float feedback = std::clamp(std::pow(0.001f, longest_delay / decay), 0.f, 0.92f);
-	const float damping = std::clamp(0.15f + 0.83f * room_hf_gain * std::sqrt(decay_hf_ratio), 0.15f, 0.98f);
+	const float decay = std::clamp(std::clamp(decay_seconds, 0.2f, 1.2f) * profile.decay, 0.15f, kMaxDecaySeconds);
+	const float spectral_gain = 0.83f * room_hf_gain * std::sqrt(decay_hf_ratio);
+	const float damping = std::clamp(0.15f + spectral_gain * profile.damping, 0.15f, 0.98f);
 	const float injection = std::clamp(0.5f + 0.5f * density + 0.05f * reflections_gain, 0.25f, 1.f);
 	// The network already has an onset delay. A bounded predelay moves the diffuse response.
-	const float onset = (reflections_delay + late_reverb_delay) * float(kSampleRate);
-	const float predelay = std::clamp(onset, float(kShortestCombDelaySamples), float(kMaxDiffuseOnsetSamples)) -
-		float(kShortestCombDelaySamples);
-	return {wet, feedback, decay, damping, diffusion, density, injection, predelay};
+	const float predelay = predelay_for(reflections_delay + late_reverb_delay + profile.predelay_ms / 1000.f);
+	return {wet, feedback_for(decay), decay, damping, diffusion, density, injection, predelay, profile.crossfeed};
+}
+
+inline Parameters outdoor_parameters(float nearest, const AcousticProfile& profile) noexcept
+{
+	if (!(nearest >= 0.f && nearest < kOutdoorReflectionRange))
+		return {};
+
+	const float proximity = 1.f - nearest / kOutdoorReflectionRange;
+	const float wet = 0.085f * proximity * profile.gain;
+	const float decay = std::clamp(0.18f * profile.decay, 0.12f, 0.26f);
+	const float damping = 0.6f * profile.damping;
+	// Reflections travel to the surface and back.
+	constexpr float sound_speed = 343.f;
+	const float predelay = predelay_for(2.f * nearest / sound_speed);
+	return {wet, feedback_for(decay), decay, damping, 0.62f, 0.52f, 0.72f, predelay, profile.crossfeed};
 }
 
 inline Parameters blend(const Parameters& from, const Parameters& to, float amount) noexcept
@@ -112,7 +142,8 @@ inline Parameters blend(const Parameters& from, const Parameters& to, float amou
 	return {lerp(from.wet, to.wet), lerp(from.feedback, to.feedback),
 		lerp(from.decay_seconds, to.decay_seconds), lerp(from.damping, to.damping),
 		lerp(from.diffusion, to.diffusion), lerp(from.density, to.density),
-		lerp(from.injection, to.injection), lerp(from.predelay_samples, to.predelay_samples)};
+		lerp(from.injection, to.injection), lerp(from.predelay_samples, to.predelay_samples),
+		lerp(from.crossfeed, to.crossfeed)};
 }
 
 class EnvironmentGate
@@ -295,7 +326,8 @@ public:
 		if (!std::isfinite(settings.wet) || !std::isfinite(settings.feedback) ||
 			!std::isfinite(settings.decay_seconds) || !std::isfinite(settings.damping) ||
 			!std::isfinite(settings.diffusion) || !std::isfinite(settings.density) ||
-			!std::isfinite(settings.injection) || !std::isfinite(settings.predelay_samples) || settings.wet < 0.f ||
+			!std::isfinite(settings.injection) || !std::isfinite(settings.predelay_samples) ||
+			!std::isfinite(settings.crossfeed) || settings.wet < 0.f ||
 			settings.feedback < 0.f || settings.feedback >= 1.f)
 		{
 			clear();
@@ -315,7 +347,7 @@ public:
 				m_predelay = target_delay;
 			const std::size_t decay_samples =
 				std::min(kMaxTailSamples,
-					std::size_t(std::clamp(settings.decay_seconds, 0.2f, 1.2f) * float(kSampleRate)));
+					std::size_t(std::clamp(settings.decay_seconds, 0.12f, kMaxDecaySeconds) * float(kSampleRate)));
 			const std::size_t tail = kLargestCombDelaySamples + std::max(m_predelay, target_delay) + decay_samples;
 			m_tail_samples = std::max(m_tail_samples, tail);
 		}
@@ -329,6 +361,8 @@ public:
 		const float wet_step = (target_wet - m_wet) / float(frames);
 		const float feedback_step = (feedback_target - m_feedback) / float(frames);
 		const float delay_mix_step = 1.f / float(frames);
+		const float crossfeed = std::clamp(settings.crossfeed, 0.f, 0.35f);
+		const float separation = 1.f - crossfeed;
 		float delay_mix = 0.f;
 		Parameters current = settings;
 		current.feedback = m_feedback;
@@ -350,8 +384,8 @@ public:
 			current.feedback += feedback_step;
 			const float late_left = m_left.process(delayed[0], current);
 			const float late_right = m_right.process(delayed[1], current);
-			const float wet_left = late_left * 0.88f + late_right * 0.12f;
-			const float wet_right = late_right * 0.88f + late_left * 0.12f;
+			const float wet_left = late_left * separation + late_right * crossfeed;
+			const float wet_right = late_right * separation + late_left * crossfeed;
 
 			m_wet += wet_step;
 			wet[i * 2] = std::int32_t(std::lround(wet_left * m_wet));
