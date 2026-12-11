@@ -31,6 +31,7 @@ constexpr std::size_t kPredelayBufferFrames = 1024;
 constexpr float kMaxWetGain = 0.36f;
 constexpr float kMaxDecaySeconds = 1.6f;
 constexpr float kOutdoorReflectionRange = 8.f;
+constexpr float kMaxOutdoorTransmission = 0.9f;
 static_assert(kMaxDiffuseOnsetSamples - kShortestCombDelaySamples < kPredelayBufferFrames);
 static_assert((kPredelayBufferFrames & (kPredelayBufferFrames - 1)) == 0);
 
@@ -118,6 +119,11 @@ inline Parameters parameters(std::uint32_t environment, float room_gain, float r
 	// The network already has an onset delay. A bounded predelay moves the diffuse response.
 	const float predelay = predelay_for(reflections_delay + late_reverb_delay + profile.predelay_ms / 1000.f);
 	return {wet, feedback_for(decay), decay, damping, diffusion, density, injection, predelay, profile.crossfeed};
+}
+
+inline bool outdoor_reflective_surface(bool passable, float sound_transmission) noexcept
+{
+	return !passable && sound_transmission >= 0.f && sound_transmission < kMaxOutdoorTransmission;
 }
 
 inline Parameters outdoor_parameters(float nearest, const AcousticProfile& profile) noexcept

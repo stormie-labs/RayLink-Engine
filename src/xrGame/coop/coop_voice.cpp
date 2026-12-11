@@ -1339,7 +1339,9 @@ bool update_outdoor_reflections(const Fvector& listener, u64 now)
 				continue;
 			const CDB::TRI& triangle = space.GetStaticTris()[hit.element];
 			const SGameMtl* material = GMLib.GetMaterialByIdx(u16(triangle.material));
-			if (!material || !material->Flags.test(SGameMtl::flPassable | SGameMtl::flTransparent))
+			// Stock brick and concrete may be visibility-transparent while still absorbing direct sound.
+			if (material && voice_reverb::outdoor_reflective_surface(
+				material->Flags.test(SGameMtl::flPassable), material->fSndOcclusionFactor))
 				nearest = std::min(nearest, hit.range);
 		}
 		outdoor.parameters = voice_reverb::outdoor_parameters(nearest, *g_voice_acoustic_profile);
