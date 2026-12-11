@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <string_view>
 
 namespace coop
 {
@@ -13,6 +14,7 @@ namespace voice_reverb
 constexpr std::size_t kSampleRate = 16000;
 constexpr std::size_t kFrameSamples = 320;
 constexpr std::size_t kMaxTailSamples = kSampleRate * 2;
+constexpr std::uint32_t kEaxEnvironmentGeneric = 0;
 constexpr std::uint32_t kEaxEnvironmentRoom = 2;
 constexpr std::uint32_t kEaxEnvironmentStoneCorridor = 13;
 constexpr std::uint32_t kEaxEnvironmentAlley = 14;
@@ -20,7 +22,20 @@ constexpr std::uint32_t kEaxEnvironmentForest = 15;
 constexpr std::uint32_t kEaxEnvironmentCity = 16;
 constexpr std::uint32_t kEaxEnvironmentParkingLot = 20;
 constexpr std::uint32_t kEaxEnvironmentSewerPipe = 21;
+constexpr std::size_t kShortestCombDelaySamples = 149;
 constexpr std::size_t kLargestCombDelaySamples = 307;
+constexpr std::size_t kMaxDiffuseOnsetSamples = kSampleRate / 25;
+constexpr std::size_t kPredelayBufferFrames = 512;
+constexpr float kMaxWetGain = 0.30f;
+static_assert(kMaxDiffuseOnsetSamples - kShortestCombDelaySamples < kPredelayBufferFrames);
+static_assert((kPredelayBufferFrames & (kPredelayBufferFrames - 1)) == 0);
+
+inline std::uint32_t environment_id(std::uint32_t id, const char* name) noexcept
+{
+	// The shipped room preset uses the generic ID, which is also used outdoors.
+	return id == kEaxEnvironmentGeneric && name && std::string_view{name} == "room" ?
+		kEaxEnvironmentRoom : id;
+}
 
 inline bool is_indoor_environment(std::uint32_t environment) noexcept
 {
@@ -37,6 +52,7 @@ struct Parameters
 	float diffusion = 0.f;
 	float density = 0.f;
 	float injection = 0.f;
+	float predelay_samples = 0.f;
 };
 
 struct PlaybackWork
@@ -71,9 +87,9 @@ inline Parameters parameters(std::uint32_t environment, float room_gain, float r
 	reflections_gain = std::clamp(reflections_gain, 0.f, 3.f);
 	reflections_delay = std::clamp(reflections_delay, 0.f, 0.3f);
 	late_reverb_delay = std::clamp(late_reverb_delay, 0.f, 0.1f);
-	const float early = room_gain * reflections_gain * 0.04f * std::exp(-reflections_delay * 12.f);
-	const float late = room_gain * reverb_gain * 0.75f * std::exp(-late_reverb_delay * 4.f);
-	const float wet = std::clamp(early + late, 0.f, 0.22f);
+	const float early = room_gain * reflections_gain * 0.04f;
+	const float late = room_gain * reverb_gain * 1.05f;
+	const float wet = std::min(early + late, kMaxWetGain);
 	if (wet <= 0.002f)
 		return {};
 
@@ -81,9 +97,12 @@ inline Parameters parameters(std::uint32_t environment, float room_gain, float r
 	const float longest_delay = float(kLargestCombDelaySamples) / float(kSampleRate);
 	const float feedback = std::clamp(std::pow(0.001f, longest_delay / decay), 0.f, 0.92f);
 	const float damping = std::clamp(0.15f + 0.83f * room_hf_gain * std::sqrt(decay_hf_ratio), 0.15f, 0.98f);
-	const float injection = std::clamp((0.5f + 0.5f * density + 0.05f * reflections_gain) *
-		std::exp(-reflections_delay * 2.f - late_reverb_delay), 0.25f, 1.f);
-	return {wet, feedback, decay, damping, diffusion, density, injection};
+	const float injection = std::clamp(0.5f + 0.5f * density + 0.05f * reflections_gain, 0.25f, 1.f);
+	// The network already has an onset delay. A bounded predelay moves the diffuse response.
+	const float onset = (reflections_delay + late_reverb_delay) * float(kSampleRate);
+	const float predelay = std::clamp(onset, float(kShortestCombDelaySamples), float(kMaxDiffuseOnsetSamples)) -
+		float(kShortestCombDelaySamples);
+	return {wet, feedback, decay, damping, diffusion, density, injection, predelay};
 }
 
 inline Parameters blend(const Parameters& from, const Parameters& to, float amount) noexcept
@@ -93,7 +112,7 @@ inline Parameters blend(const Parameters& from, const Parameters& to, float amou
 	return {lerp(from.wet, to.wet), lerp(from.feedback, to.feedback),
 		lerp(from.decay_seconds, to.decay_seconds), lerp(from.damping, to.damping),
 		lerp(from.diffusion, to.diffusion), lerp(from.density, to.density),
-		lerp(from.injection, to.injection)};
+		lerp(from.injection, to.injection), lerp(from.predelay_samples, to.predelay_samples)};
 }
 
 class EnvironmentGate
@@ -101,15 +120,17 @@ class EnvironmentGate
 public:
 	float update(bool indoor, bool valid, std::uint64_t now_ms) noexcept
 	{
-		if (!m_initialized)
-		{
-			m_initialized = true;
-			m_candidate = false;
-			m_candidate_since = now_ms;
-		}
-
+		const std::uint64_t elapsed = m_has_update && now_ms >= m_last_update ? now_ms - m_last_update : 0;
+		m_last_update = now_ms;
+		m_has_update = true;
 		if (valid)
 		{
+			// Start fresh speech with the current room. Use hysteresis while updates are continuous.
+			if (!m_has_valid_sample || elapsed >= kEnvironmentFadeMs)
+			{
+				m_indoor = indoor;
+				m_send = indoor ? 1.f : 0.f;
+			}
 			m_has_valid_sample = true;
 			m_last_valid_sample = now_ms;
 			set_candidate(indoor, now_ms);
@@ -124,9 +145,6 @@ public:
 			now_ms - m_candidate_since >= kEnvironmentConfirmMs)
 			m_indoor = m_candidate;
 
-		const std::uint64_t elapsed = m_has_update && now_ms >= m_last_update ? now_ms - m_last_update : 0;
-		m_last_update = now_ms;
-		m_has_update = true;
 		const float step = std::clamp(float(elapsed) / float(kEnvironmentFadeMs), 0.f, 1.f);
 		m_send = std::clamp(m_send + (m_indoor ? step : -step), 0.f, 1.f);
 		return m_send;
@@ -147,7 +165,6 @@ private:
 		m_candidate_since = now_ms;
 	}
 
-	bool m_initialized = false;
 	bool m_has_valid_sample = false;
 	bool m_has_update = false;
 	bool m_candidate = false;
@@ -256,8 +273,13 @@ class Processor
 public:
 	void clear() noexcept
 	{
+		if (!has_tail())
+			return;
 		m_left.clear();
 		m_right.clear();
+		m_predelay_input.fill({});
+		m_predelay_cursor = 0;
+		m_predelay = 0;
 		m_tail_samples = 0;
 		m_wet = 0.f;
 		m_feedback = 0.f;
@@ -273,7 +295,7 @@ public:
 		if (!std::isfinite(settings.wet) || !std::isfinite(settings.feedback) ||
 			!std::isfinite(settings.decay_seconds) || !std::isfinite(settings.damping) ||
 			!std::isfinite(settings.diffusion) || !std::isfinite(settings.density) ||
-			!std::isfinite(settings.injection) || settings.wet < 0.f ||
+			!std::isfinite(settings.injection) || !std::isfinite(settings.predelay_samples) || settings.wet < 0.f ||
 			settings.feedback < 0.f || settings.feedback >= 1.f)
 		{
 			clear();
@@ -281,17 +303,21 @@ public:
 			return;
 		}
 
-		const float target_wet = std::clamp(settings.wet, 0.f, 0.22f);
-		bool has_input = false;
-		if (send && target_wet > 0.f)
-			for (std::size_t i = 0; i < frames * 2; ++i)
-				has_input = has_input || send[i] != 0;
+		const float target_wet = std::min(settings.wet, kMaxWetGain);
+		const bool can_inject = send && target_wet > 0.f;
+		const bool has_input = can_inject &&
+			std::any_of(send, send + frames * 2, [](std::int32_t sample) { return sample != 0; });
+		const std::size_t target_delay = target_wet > 0.f ? std::size_t(std::clamp(settings.predelay_samples,
+			0.f, float(kMaxDiffuseOnsetSamples - kShortestCombDelaySamples)) + 0.5f) : m_predelay;
 		if (has_input)
 		{
+			if (!has_tail())
+				m_predelay = target_delay;
 			const std::size_t decay_samples =
 				std::min(kMaxTailSamples,
 					std::size_t(std::clamp(settings.decay_seconds, 0.2f, 1.2f) * float(kSampleRate)));
-			m_tail_samples = std::max(m_tail_samples, kLargestCombDelaySamples + decay_samples);
+			const std::size_t tail = kLargestCombDelaySamples + std::max(m_predelay, target_delay) + decay_samples;
+			m_tail_samples = std::max(m_tail_samples, tail);
 		}
 		else if (!has_tail())
 		{
@@ -302,22 +328,38 @@ public:
 		const float feedback_target = target_wet > 0.f ? settings.feedback : m_feedback;
 		const float wet_step = (target_wet - m_wet) / float(frames);
 		const float feedback_step = (feedback_target - m_feedback) / float(frames);
+		const float delay_mix_step = 1.f / float(frames);
+		float delay_mix = 0.f;
+		Parameters current = settings;
+		current.feedback = m_feedback;
+		constexpr std::size_t delay_mask = kPredelayBufferFrames - 1;
 		for (std::size_t i = 0; i < frames; ++i)
 		{
-			const float input_left = send && target_wet > 0.f ? float(send[i * 2]) : 0.f;
-			const float input_right = send && target_wet > 0.f ? float(send[i * 2 + 1]) : 0.f;
-			const float late_left = m_left.process(input_left, settings);
-			const float late_right = m_right.process(input_right, settings);
+			const float input_left = can_inject ? float(send[i * 2]) : 0.f;
+			const float input_right = can_inject ? float(send[i * 2 + 1]) : 0.f;
+			m_predelay_input[m_predelay_cursor] = {input_left, input_right};
+			auto delayed = m_predelay_input[(m_predelay_cursor - m_predelay) & delay_mask];
+			if (m_predelay != target_delay)
+			{
+				const auto& next = m_predelay_input[(m_predelay_cursor - target_delay) & delay_mask];
+				delay_mix += delay_mix_step;
+				delayed[0] += (next[0] - delayed[0]) * delay_mix;
+				delayed[1] += (next[1] - delayed[1]) * delay_mix;
+			}
+			m_predelay_cursor = (m_predelay_cursor + 1) & delay_mask;
+			current.feedback += feedback_step;
+			const float late_left = m_left.process(delayed[0], current);
+			const float late_right = m_right.process(delayed[1], current);
 			const float wet_left = late_left * 0.88f + late_right * 0.12f;
 			const float wet_right = late_right * 0.88f + late_left * 0.12f;
 
 			m_wet += wet_step;
-			m_feedback += feedback_step;
 			wet[i * 2] = std::int32_t(std::lround(wet_left * m_wet));
 			wet[i * 2 + 1] = std::int32_t(std::lround(wet_right * m_wet));
 		}
 		m_wet = target_wet;
 		m_feedback = feedback_target;
+		m_predelay = target_delay;
 
 		if (m_tail_samples > frames)
 			m_tail_samples -= frames;
@@ -326,8 +368,11 @@ public:
 	}
 
 private:
-	Channel<149, 211, 263, 293, 53, 97> m_left;
-	Channel<163, 223, 277, 307, 61, 103> m_right;
+	Channel<kShortestCombDelaySamples, 211, 263, 293, 53, 97> m_left;
+	Channel<163, 223, 277, kLargestCombDelaySamples, 61, 103> m_right;
+	std::array<std::array<float, 2>, kPredelayBufferFrames> m_predelay_input{};
+	std::size_t m_predelay_cursor = 0;
+	std::size_t m_predelay = 0;
 	std::size_t m_tail_samples = 0;
 	float m_wet = 0.f;
 	float m_feedback = 0.f;

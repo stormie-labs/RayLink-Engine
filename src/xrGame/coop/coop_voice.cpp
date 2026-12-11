@@ -55,8 +55,8 @@ constexpr u32 kOutputChannels = 2;
 constexpr size_t kMuLawBytes = kSamples;
 constexpr u64 kAcousticSampleMs = 125;
 constexpr float kMouthHeight = 1.55f;
-constexpr float kVoiceWetSendScale = 0.75f;
-constexpr float kRadioWetSendScale = 0.65f;
+constexpr float kVoiceWetSendScale = 0.60f;
+constexpr float kRadioWetSendScale = 0.50f;
 constexpr u64 kPositionFreshMs = 500;
 constexpr size_t kMaxQueuedSamples = kSamples * 8; // 160 ms per speaker
 constexpr u64 kOutputIdleMs = 1500;
@@ -1260,9 +1260,10 @@ void log_voice_trace(u64 now)
 	::Msg("[voice-radio] peer=%u state_rev=%u desired_freq=%u effective_freq=%u route_rev=%u event_epoch=%u tx=%u rx=%d rate_drops=%llu",
 		mgr().self(), g_local_tuning.revision, g_local_tuning.frequency, g_local_effective_frequency,
 		g_local_routing_revision, g_local_event_epoch, radio_transmitting() ? 1u : 0u, radio_signal(), radio_rate_drops);
-	::Msg("[voice-acoustic] backend=winmm efx=not-used provider=soundrender-get_environment sample_available=%u env=%u listener_send=%.3f wet=%.3f decay=%.3f diffusion=%.3f density=%.3f dry_rms=%.1f wet_rms=%.1f tail=%u",
+	::Msg("[voice-acoustic] backend=winmm efx=not-used provider=soundrender-get_environment sample_available=%u env=%u listener_send=%.3f wet=%.3f decay=%.3f predelay_ms=%.1f diffusion=%.3f density=%.3f dry_rms=%.1f wet_rms=%.1f tail=%u",
 		g_listener_environment_valid ? 1u : 0u, g_listener_environment_id, g_listener_reverb_send,
-		g_reverb_parameters.wet, g_reverb_parameters.decay_seconds, g_reverb_parameters.diffusion,
+		g_reverb_parameters.wet, g_reverb_parameters.decay_seconds,
+		g_reverb_parameters.predelay_samples * (1000.f / kRate), g_reverb_parameters.diffusion,
 		g_reverb_parameters.density, g_voice_dry_rms, g_voice_wet_rms,
 		g_reverb_processor.has_tail() ? 1u : 0u);
 
@@ -1400,8 +1401,8 @@ void queue_audio(const rf::Output& frame, bool loopback)
 				if (environment)
 				{
 					audio.reverb_environment_valid = true;
-					audio.reverb_environment_id = environment->Environment;
-					audio.reverb_source_indoor = voice_reverb::is_indoor_environment(environment->Environment);
+					audio.reverb_environment_id = voice_reverb::environment_id(environment->Environment, *environment->name);
+					audio.reverb_source_indoor = voice_reverb::is_indoor_environment(audio.reverb_environment_id);
 				}
 			}
 		}
@@ -1803,8 +1804,8 @@ void update_reverb_environment(u64 now)
 		{
 			valid = true;
 			g_listener_environment_valid = true;
-			g_listener_environment_id = environment->Environment;
-			indoor = voice_reverb::is_indoor_environment(environment->Environment);
+			g_listener_environment_id = voice_reverb::environment_id(environment->Environment, *environment->name);
+			indoor = voice_reverb::is_indoor_environment(g_listener_environment_id);
 		}
 	}
 
@@ -1812,7 +1813,7 @@ void update_reverb_environment(u64 now)
 	if (valid && indoor)
 	{
 		const voice_reverb::Parameters target =
-			voice_reverb::parameters(environment->Environment, environment->Room, environment->Reverb,
+			voice_reverb::parameters(g_listener_environment_id, environment->Room, environment->Reverb,
 				environment->DecayTime, environment->RoomHF, environment->DecayHFRatio,
 				environment->Density, environment->EnvironmentDiffusion, environment->Reflections,
 				environment->ReflectionsDelay, environment->ReverbDelay);
