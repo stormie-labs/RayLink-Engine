@@ -190,6 +190,8 @@ inline bool scope_row(Msg type, Scope& out)
 	// the players of that level. Not every level's, not kept by the world server (reaches_every_level, kept_from_every_level)
 	case Msg::VoiceFrame:
 	case Msg::VoiceAudio:
+	case Msg::VoiceRadioState:
+	case Msg::VoiceRadioSync:
 	case Msg::VehicleReq:
 	case Msg::VehicleSeat:
 	case Msg::VehicleInput:
@@ -209,7 +211,9 @@ inline bool scope_row(Msg type, Scope& out)
 	case Msg::MapServerOrder:
 	// The journal of a map server and the world server's answer to it
 	case Msg::LevelJournal:
-	case Msg::LevelJournalAck: out = Scope::Trunk; return true;
+	case Msg::LevelJournalAck:
+	case Msg::VoiceRadioTrunk: out = Scope::Trunk; return true;
+	case Msg::VoiceRadioDelivery: out = Scope::World; return true;
 	}
 	return false;
 }

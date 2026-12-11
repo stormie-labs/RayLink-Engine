@@ -2083,6 +2083,8 @@ public:
 
 	virtual void Execute(LPCSTR args)
 	{
+		if (g_dedicated_server)
+			return;
 		if (EQ(args, "on") || EQ(args, "1"))
 		{
 			value->set(mask, TRUE);
@@ -3348,7 +3350,7 @@ void CCC_RegisterCommands()
 	CMD3(CCC_Mask, "keypress_on_start", &psDeviceFlags2, rsKeypress);
 
 	//Discord
-	psDeviceFlags2.set(rsDiscord, TRUE);
+	psDeviceFlags2.set(rsDiscord, !g_dedicated_server);
 	CMD3(CCC_DiscordStatus, "discord_status", &psDeviceFlags2, rsDiscord);
 	CMD4(CCC_Float, "discord_update_rate", &discord_update_rate, .5f, 5.f);
 

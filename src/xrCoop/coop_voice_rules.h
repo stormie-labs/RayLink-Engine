@@ -2,6 +2,7 @@
 #pragma once
 #include "coop_ids.h"
 #include "coop_protocol.h"
+#include "coop_voice_radio.h"
 #include "coop_wire.h"
 #include <algorithm>
 #include <array>
@@ -15,6 +16,7 @@ namespace coop
 {
 namespace voice
 {
+namespace rf = voice_radio;
 constexpr uint32_t kRate = 16000;
 constexpr size_t kSamples = 320; // 20 ms, mono
 constexpr size_t kMaxQueuedFrames = 8;
@@ -52,16 +54,28 @@ struct Frame
 {
 	uint32_t map = 0, sequence = 0;
 	Encoded audio{};
+	uint8_t speech = 128;
+	uint8_t paths = rf::Acoustic;
+	uint32_t radio_revision = 0;
 	void write(Writer& w) const
 	{
 		w.u32(map);
 		w.u32(sequence);
+		w.u8(speech);
+		w.u8(paths);
+		w.u32(radio_revision);
 		w.bytes(audio.data(), audio.size());
 	}
 	bool read(Reader& r)
 	{
 		map = r.u32();
 		sequence = r.u32();
+		speech = r.u8();
+		paths = r.u8();
+		radio_revision = r.u32();
+		if (!paths || (paths & ~(rf::Acoustic | rf::RadioPath)) ||
+			((paths & rf::RadioPath) != 0) != (radio_revision != 0))
+			return false;
 		return r.bytes(audio.data(), audio.size()) && r.ok() && r.remaining() == 0;
 	}
 };
@@ -70,18 +84,34 @@ struct Audio
 	uint16_t speaker = kNoId;
 	float pos[3]{};
 	Frame frame;
+	rf::Kind kind = rf::Kind::None;
+	uint8_t quality = 0;
+	uint8_t radiation = 0;
+	uint16_t frequency = 0;
 	void write(Writer& w) const
 	{
 		w.u16(speaker);
 		w.vec3(pos);
+		w.u8(uint8_t(kind));
+		w.u8(quality);
+		w.u8(radiation);
+		w.u16(frequency);
 		frame.write(w);
 	}
 	bool read(Reader& r)
 	{
 		speaker = r.u16();
 		r.vec3(pos);
-		return frame.read(r) && speaker != kNoId && std::isfinite(pos[0]) && std::isfinite(pos[1]) &&
-			   std::isfinite(pos[2]);
+		kind = rf::Kind(r.u8());
+		quality = r.u8();
+		radiation = r.u8();
+		frequency = r.u16();
+		if (!frame.read(r) || speaker == kNoId || !std::isfinite(pos[0]) || !std::isfinite(pos[1]) ||
+			!std::isfinite(pos[2]))
+			return false;
+		return (frame.paths & rf::RadioPath) ?
+			(kind == rf::Kind::Rf || kind == rf::Kind::Walkie) && quality && rf::frequency_valid(frequency) :
+			kind == rf::Kind::None && !quality && !radiation && !frequency;
 	}
 };
 inline float distance_squared(const float* a, const float* b)
@@ -175,14 +205,23 @@ class Mixer
 		uint32_t sequence = 0;
 		uint64_t received = 0;
 		std::deque<QueuedFrame> frames;
+		rf::Dsp radio;
+		float acoustic_low = 0.f;
 	};
 
   public:
-	bool enqueue(const Audio& a, uint16_t local, uint32_t map, uint64_t now, float gain, bool self, bool loopback,
-		float reverb_send = 0.f)
+	struct RadioMix
 	{
-		if (a.frame.map != map || local == kNoId || (self && !loopback) || muted(local) || !std::isfinite(gain) ||
-			gain <= 0.f)
+		float gain = 0.f;
+		float noise_volume = 0.f;
+		float acoustic_filter = 1.f;
+	};
+
+	bool enqueue(const Audio& a, uint16_t local, uint32_t map, uint64_t now, float gain, bool self, bool loopback,
+		float reverb_send = 0.f, const RadioMix& radio = {0.f, 0.f, 1.f})
+	{
+		if (a.frame.map != map || (local == kNoId && !(a.frame.paths & rf::RadioPath)) ||
+			(self && !loopback) || muted(local) || !std::isfinite(gain) || (gain <= 0.f && radio.gain <= 0.f))
 		{
 			return false;
 		}
@@ -203,9 +242,17 @@ class Mixer
 		s.received = now;
 		QueuedFrame frame;
 		frame.reverb_send = std::isfinite(reverb_send) ? std::clamp(reverb_send, 0.f, 1.f) : 0.f;
+		const float quality = float(a.quality) / 255.f;
+		const float hiss = rf::radiation_hiss(a.radiation, radio.noise_volume);
+		const bool dropout = radio.gain > 0.f && quality < 0.4f &&
+			s.radio.noise() > 0.55f + quality;
 		for (size_t i = 0; i < kSamples; ++i)
 		{
-			frame.pcm[i] = int16_t(std::clamp(float(decode_mulaw(a.frame.audio[i])) * gain, -32768.f, 32767.f));
+			const float sample = float(decode_mulaw(a.frame.audio[i]));
+			s.acoustic_low += (sample - s.acoustic_low) * radio.acoustic_filter;
+			const float signal = radio.gain > 0.f ?
+				s.radio.process(sample, a.kind, quality, radio.noise_volume, dropout, hiss) : 0.f;
+			frame.pcm[i] = int16_t(std::clamp(s.acoustic_low * gain + signal * radio.gain, -32768.f, 32767.f));
 		}
 		s.frames.push_back(frame);
 		while (s.frames.size() > kMaxQueuedFrames)

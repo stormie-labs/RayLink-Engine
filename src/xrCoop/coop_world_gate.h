@@ -135,6 +135,9 @@ inline Need need_of(Msg type)
 	case Msg::LevelHash: // every 10 s
 	case Msg::VoiceFrame:
 	case Msg::VoiceAudio: // a frame of an unloaded level is stale
+	case Msg::VoiceRadioState:
+	case Msg::VoiceRadioSync:
+	case Msg::VoiceRadioDelivery:
 	case Msg::VehicleInput: // the driver sends his keys again at a change and every 200 ms
 	case Msg::VehicleState: // the decider sends a car's state again; a car of a world that is gone is nobody's
 	case Msg::LevelResync: return Need::Drop;

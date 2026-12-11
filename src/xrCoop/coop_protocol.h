@@ -16,7 +16,7 @@ namespace coop
 {
 // Bump on any incompatible change of any message layout. Hello takes only this number, so an older peer never reaches a reader
 // (no branch for one); what each version changed: docs/PROTOCOL_HISTORY.md.
-constexpr uint32_t kProtocolVersion = 39; // The handshake compares content under the union of both peers' declarations.
+constexpr uint32_t kProtocolVersion = 44; // Adds proximity levels and radio tuning and delivery to the Dev 78 protocol.
 // The most seats that play the wire carries: a server's 16 clients (its own seat plays no character, SessionConfig::host_plays;
 // limits::client_capacity). How many a session has is its mode's: the start says
 // SessionConfig::max_players (no default: co-op 8, the host + 7 with the Steam lobby unchanged; the server 16) and the Welcome
@@ -229,6 +229,10 @@ enum class Msg : uint16_t
 	// Proximity voice, unreliable. Layouts and bounds: coop_voice_rules.h.
 	VoiceFrame = 0x0200, // player -> level decider: map stamp, sequence, 20 ms G.711 mu-law
 	VoiceAudio = 0x0201, // level decider -> nearby players: assigned speaker, map stamp, sequence, position, audio
+	VoiceRadioState = 0x0202, // player -> level decider: owned device and tuning
+	VoiceRadioSync = 0x0203, // level decider -> player: effective tuning
+	VoiceRadioTrunk = 0x0204, // map server -> world server: validated walkie tuning and transmission
+	VoiceRadioDelivery = 0x0205, // world server -> player on another map: matched radio audio
 
 	VehicleReq = 0x01F0, // player -> decider: u8 op (enter / exit / switch seat), u16 car, u8 seat (Reliable)
 	VehicleSeat = 0x01F1, // decider -> the players of the level (refused: to the asker only): u16 car, u8 seat, u16 character,

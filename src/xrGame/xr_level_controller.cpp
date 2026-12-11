@@ -119,6 +119,7 @@ _action actions[] = {
 	{"cam_autoaim", kCAM_AUTOAIM, _sp},
 	{"editor", kEDITOR, _both},
 	{"coop_voice_ptt", kCOOP_VOICE, _both},
+	{"coop_radio_talk", kCOOP_RADIO_TALK, _both},
 	{NULL, kLASTACTION, _both}
 };
 

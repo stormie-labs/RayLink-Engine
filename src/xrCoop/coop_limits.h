@@ -200,6 +200,7 @@ constexpr RateRule kClientRateRules[] = {
 	{Msg::VehicleInput, 24, 16},
 	// 50 audio frames/s: allow 300 ms of network stall, 60 ms jitter and a three-frame capture batch.
 	{Msg::VoiceFrame, 20, 20},
+	{Msg::VoiceRadioState, 12, 75},
 };
 
 // The slot ids a client may hold, 1 .. kMaxClientSlots (= kMaxPlayers: a server's 16 clients). Every

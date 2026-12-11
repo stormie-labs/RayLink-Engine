@@ -101,5 +101,6 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="coop_voice_rules.h" />
+    <ClInclude Include="coop_voice_radio.h" />
   </ItemGroup>
 </Project>

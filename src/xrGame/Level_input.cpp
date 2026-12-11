@@ -18,6 +18,7 @@
 #include "actor.h"
 #include "huditem.h"
 #include "xrCoop/coop_silence_pause.h"
+#include "coop/coop_voice.h"
 #include "UIGameCustom.h"
 #include "UI/UIDialogWnd.h"
 #include "../xrEngine/xr_input.h"
@@ -54,6 +55,9 @@ extern float g_fTimeFactor;
 void CLevel::IR_OnMouseWheel(int direction)
 {
 	if (g_bDisableAllInput) return;
+	auto* ui = CurrentGameUI();
+	if (ui && !ui->TopInputReceiver() && !Device.Paused() && coop::voice::radio_wheel(direction))
+		return;
 
 	/* avo: script callback */
 #ifdef MOUSE_INPUT_CALLBACKS
