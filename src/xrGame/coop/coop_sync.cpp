@@ -186,6 +186,7 @@ const Step kSessionStart[] = {
 	&rest::reset,
 	&autosave::reset,
 	&presence::reset,
+	&voice::reset,
 	&items::reset,
 	&objects::reset,
 	&router::reset, // call counters
@@ -378,7 +379,17 @@ void on_session_started() { run(kSessionStart); }
 
 void on_peer_left(PeerId id) { run(kPeerLeft, id); }
 
-void reset() { run(kReset); }
+void reset()
+{
+	run(kReset);
+	voice::reset();
+}
+
+void reset_world()
+{
+	run(kReset);
+	voice::reset_world();
+}
 
 void on_world_replaced()
 {

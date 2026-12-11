@@ -13,6 +13,7 @@ void install_client(Endpoint& endpoint);
 void register_console();
 void frame(); // capture, relay and playback; called on the game thread
 void reset();
+void reset_world(); // clears local world audio while the session's voice stream continues
 void print_status();
 bool is_speaking(u16 avatar);
 bool is_peer_speaking(PeerId peer);

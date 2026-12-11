@@ -24,6 +24,7 @@ void install_client(Endpoint& e);
 void on_session_started();
 void on_peer_left(PeerId id);
 void reset();
+void reset_world(); // the client changes worlds on its existing connection
 void on_world_replaced();
 void frame();
 void print_status();

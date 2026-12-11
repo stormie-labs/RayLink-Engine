@@ -992,7 +992,6 @@ void reset()
 	g_tag_params_loaded = false; // the tag_* lines too
 	xr_delete(g_tag_icons);
 	xr_delete(g_cache);
-	voice::reset();
 	sound::reset();
 	lamps::reset();
 }

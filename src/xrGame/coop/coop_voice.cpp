@@ -2182,15 +2182,13 @@ bool output_device_name(u32 index, char* out, size_t capacity)
 	return true;
 }
 
-void reset()
+void reset_world()
 {
 	g_radio_steps = 0;
 	g_radio_steps_item = kNoId;
 	close_capture();
 	close_output();
 	g_audio_by_peer.clear();
-	g_last_sequence.clear();
-	g_input_sequences.clear();
 	g_tuning_by_peer.fill({});
 	g_radio_event = rf::Event::None;
 	g_local_tuning = {};
@@ -2224,9 +2222,6 @@ void reset()
 	g_voice_dry_rms = 0.f;
 	g_voice_wet_rms = 0.f;
 	g_reverb_processor.clear();
-	g_tx_sequence = 0;
-	if (++g_voice_stream_generation == 0)
-		++g_voice_stream_generation;
 	g_voice_lifecycle.clear();
 	g_voice_world_ready = false;
 	g_voice_trace_peers.fill({});
@@ -2243,6 +2238,17 @@ void reset()
 	g_vad_started = 0;
 	g_vad_blocked = false;
 	g_speaking_until.clear();
+}
+
+void reset()
+{
+	reset_world();
+	// Other players keep their receive history for this stream until the connection ends.
+	g_last_sequence.clear();
+	g_input_sequences.clear();
+	g_tx_sequence = 0;
+	if (++g_voice_stream_generation == 0)
+		++g_voice_stream_generation;
 }
 
 int player_volume(PeerId peer)

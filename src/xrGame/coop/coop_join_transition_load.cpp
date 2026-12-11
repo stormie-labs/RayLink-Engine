@@ -693,7 +693,7 @@ void client_prepared(const levels::wire::LoadWaitMsg& m, u64 now)
 	transition_world_replaced(); // the host's board of the old world
 	g_char.char_step = CharState::CharStep::None;
 	debug::keep_own_flags_through_next_reset(); // the group's load: the session and its debug go on
-	sync::reset();
+	sync::reset_world();
 	g_join.receive_started = now; // the join time limit starts again
 	mgr().set_phase(Phase::ReceivingWorld);
 	// The host is in the new epoch already (it moved right after this message); the save carries it

@@ -584,7 +584,7 @@ void client_on_session_reset(PeerId from, Reader& r)
 	// An offer of the old world is void; the window stays open until the host offers again (join_offer)
 	g_char.char_step = CharState::CharStep::None;
 	debug::keep_own_flags_through_next_reset(); // the session goes on: its debug too, until the join's DebugState
-	sync::reset();
+	sync::reset_world();
 	g_join.receive_started = mgr().now_ms(); // the join time limit starts again
 	mgr().set_phase(Phase::ReceivingWorld);
 	// The session tells the host we are in the new world before our JoinRequest; a save of the old world
