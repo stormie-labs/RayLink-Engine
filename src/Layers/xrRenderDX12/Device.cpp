@@ -88,6 +88,7 @@ struct Graphics
     unsigned treeInstances{}, treeDraws{};
     unsigned canopyInstances{}, canopyDraws{};
     bool samplePasses{};
+    bool inLens{};
 };
 std::unique_ptr<Graphics> gpu;
 
@@ -156,6 +157,13 @@ void RecordTreeShadowDraw(unsigned instances)
 
 void MarkPass(native::Pass pass, bool begin)
 {
+    // A lens renders the same stages before the main camera. Reusing the
+    // main query slots would invalidate both samples in the same frame.
+    if (gpu)
+    {
+        if (pass == native::Pass::Lens) gpu->inLens = begin;
+        else if (gpu->inLens) return;
+    }
     // Never open a list or wait just to place a diagnostic timestamp.
     auto* row = trace::capture.Current();
     if (row && UINT(pass) < UINT(native::Pass::Count))

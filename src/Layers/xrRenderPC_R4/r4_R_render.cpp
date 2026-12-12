@@ -102,7 +102,8 @@ void CRender::Render()
 		return;
 	}
 
-	if ((Device.dwFrame % (u32)ps_r__tex_evict_interval) == 0)
+	if (!coop::lens_view::drawing() && ps_r__tex_evict_interval > 0 &&
+		(Device.dwFrame % (u32)ps_r__tex_evict_interval) == 0)
 		dxRenderDeviceRender::Instance().Resources->EvictStalledTextures();
 
 	//.	VERIFY					(g_pGameLevel && g_pGameLevel->pHUD);
@@ -167,6 +168,8 @@ void CRender::Render()
 	//******* Main render :: PART-0	-- first
 	{
 		PIX_EVENT_C(DEFER_PART0_SPLIT, dx10_marker_gbuffer);
+		// Record only after scene preparation has opened the graphics list.
+		if (coop::lens_view::drawing()) RL_SCENE_MARK(Lens, true);
 		RL_SCENE_PASS(Opaque);
 		// level, SPLIT
 		Target->phase_scene_begin();
@@ -364,6 +367,7 @@ void CRender::Render()
 		Target->phase_combine();
 		RL_SCENE_MARK(Combine, false);
 #ifdef RAYLINK_DX12
+		if (coop::lens_view::drawing()) RL_SCENE_MARK(Lens, false);
 		RayLinkFsr::EndScene(true);
 #endif
 	}

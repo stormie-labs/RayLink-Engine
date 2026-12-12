@@ -9,12 +9,12 @@ namespace detail { struct TextureStates; }
 enum class Pass : UINT
 {
     Opaque, Details, Sun, Lights, Combine, Lighting, Reflections, Atmosphere, Blur, Final,
-    Ambient, Indirect, Water, Contact, LocalContact, Antialias, Post, Count
+    Ambient, Indirect, Water, Contact, LocalContact, Antialias, Post, Lens, Count
 };
 // The pass names the frame probe and the performance overlay write.
 inline constexpr const char* pass_names[] = {"opaque", "details", "sun", "lights", "combine",
     "lighting", "reflections", "atmosphere", "blur", "final", "ambient", "indirect",
-    "water", "contact", "local_contact", "aa", "post"};
+    "water", "contact", "local_contact", "aa", "post", "lens"};
 static_assert(sizeof(pass_names) / sizeof(*pass_names) == UINT(Pass::Count));
 struct PassTimings
 {

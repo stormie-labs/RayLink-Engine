@@ -92,6 +92,8 @@ public:
             Msg("* DX12 GPU us (output fence %llu, -1 unavailable) opaque %.0f, HUD/LOD/details %.0f, sun %.0f, lights %.0f, combine %.0f",
                 passes.submission, passes.Us(Pass::Opaque), passes.Us(Pass::Details),
                 passes.Us(Pass::Sun), passes.Us(Pass::Lights), passes.Us(Pass::Combine));
+            if (passes.Us(Pass::Lens) >= 0)
+                Msg("* DX12 lens GPU us %.0f", passes.Us(Pass::Lens));
             Msg("* DX12 combine GPU us: lighting/AO %.0f, reflections/forward %.0f, atmosphere %.0f, blur/bloom %.0f, final %.0f",
                 passes.Us(Pass::Lighting), passes.Us(Pass::Reflections), passes.Us(Pass::Atmosphere),
                 passes.Us(Pass::Blur), passes.Us(Pass::Final));
