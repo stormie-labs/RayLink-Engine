@@ -1,6 +1,7 @@
 #include "stdafx.h"
 #include "pch_script.h"
 #include "coop_debug.h"
+#include "coop_debug_travel.h"
 #include "coop_manager.h"
 #include "xrCoop/coop_mode.h"
 #include "coop_net.h"
@@ -177,6 +178,10 @@ void take_back_own_flags()
 
 void fire_changed(bool on, Source source)
 {
+	if (!on)
+	{
+		destinations::cancel();
+	}
 	script::queue_callback("coop_debug_changed", {script::cb_bool(on), script::cb_str(source_name(source))});
 }
 
@@ -662,6 +667,10 @@ void reset()
 		::Msg("[coop] debug: my own flags are back after the session:%s", flag_words(u.give).c_str());
 	}
 	g_parked = u.parked;
+	if (!g_keep_own_flags)
+	{
+		destinations::cancel();
+	}
 	g_keep_own_flags = false;
 	g_server.reset();
 	g_seen = StateMsg();
@@ -890,6 +899,7 @@ void register_lua(lua_State* L)
 	}
 	lua_setfield(L, -2, "debug"); // coop.debug
 	lua_pop(L, 1); // coop
+	destinations::register_lua(L);
 }
 } // namespace debug
 } // namespace coop

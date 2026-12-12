@@ -463,6 +463,7 @@
     <ClInclude Include="coop\coop_lua_errors.h" />
     <ClInclude Include="coop\coop_lua_profile.h" />
     <ClInclude Include="coop\coop_debug.h" />
+    <ClInclude Include="coop\coop_debug_travel.h" />
     <ClInclude Include="coop\srv\coop_dedicated.h" />
     <ClInclude Include="coop\coop_monster_fx.h" />
     <ClInclude Include="coop\coop_levels.h" />
@@ -2198,6 +2199,7 @@
     <ClCompile Include="coop\coop_lua_errors.cpp" />
     <ClCompile Include="coop\coop_lua_profile.cpp" />
     <ClCompile Include="coop\coop_debug.cpp" />
+    <ClCompile Include="coop\coop_debug_travel.cpp" />
     <ClCompile Include="coop\srv\coop_dedicated.cpp" />
     <ClCompile Include="coop\coop_monster_fx.cpp" />
     <ClCompile Include="coop\srv\coop_trunk.cpp" />

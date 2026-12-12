@@ -2,6 +2,7 @@
 #include "pch_script.h"
 #include "coop_join_impl.h"
 #include "coop_debug.h"
+#include "coop_debug_travel.h"
 #include "coop_voice.h"
 #include "coop_manager.h"
 #include "coop_sync.h"
@@ -832,6 +833,7 @@ bool host_release(u32 goal)
 // does not change after all, nothing else takes that away.
 void client_stays_on_level()
 {
+	debug::destinations::cancel();
 	constexpr int kRouteFade = 1313;
 	if (!g_actor)
 		return;

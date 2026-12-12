@@ -2592,6 +2592,9 @@
     <ClInclude Include="coop\coop_debug.h">
       <Filter>Coop</Filter>
     </ClInclude>
+    <ClInclude Include="coop\coop_debug_travel.h">
+      <Filter>Coop</Filter>
+    </ClInclude>
     <ClInclude Include="coop\srv\coop_dedicated.h">
       <Filter>coop</Filter>
     </ClInclude>
@@ -7755,6 +7758,9 @@
       <Filter>Coop</Filter>
     </ClCompile>
     <ClCompile Include="coop\coop_debug.cpp">
+      <Filter>Coop</Filter>
+    </ClCompile>
+    <ClCompile Include="coop\coop_debug_travel.cpp">
       <Filter>Coop</Filter>
     </ClCompile>
     <ClCompile Include="coop\srv\coop_dedicated.cpp">

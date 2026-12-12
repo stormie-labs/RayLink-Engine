@@ -11,6 +11,7 @@
 #include "xrCoop/coop_shapes.h"
 #include "xrCoop/coop_mode.h"
 #include "coop_travel_timing.h"
+#include "coop_debug_travel.h"
 
 #include "../../xrEngine/CameraBase.h"
 #include "ai_space.h"
@@ -384,7 +385,11 @@ void host_board_step(u64 now)
 		if (now - g_board.going_at >= transition::kGoFadeMs)
 		{
 			g_board.going = false;
-			if (!host_release(g_board.going_goal)) travel::stop("release_failed");
+			if (!host_release(g_board.going_goal))
+			{
+				debug::destinations::cancel();
+				travel::stop("release_failed");
+			}
 		}
 		else
 			host_board_send(g_board.going_status, now); // the Going state again (every kStateEveryMs): a lost one is no darkening
@@ -395,6 +400,8 @@ void host_board_step(u64 now)
 		return;
 	if (!company)
 	{
+		if (g_board.guide.set)
+			debug::destinations::cancel();
 		g_board.board.clear(); // the others left: the host's changes are the stock ones again
 		g_board.guide.set = false;
 	}
@@ -444,7 +451,11 @@ void host_board_step(u64 now)
 	const transition::Status st = g_board.board.tick(members, dist, now);
 	g_board.board_lead_known = st.state != transition::State::Idle;
 	g_board.board_lead = st.goal;
-	if (st.expired || st.called_off) travel::withdraw(st.expired ? "expired" : "withdrawn");
+	if (st.expired || st.called_off)
+	{
+		debug::destinations::cancel();
+		travel::withdraw(st.expired ? "expired" : "withdrawn");
+	}
 	if (st.expired)
 		::Msg("[coop] transition: the guide trip lapsed, not everybody said yes in %u s", transition::kGuideLifeMs / 1000);
 	if (st.called_off)
@@ -951,6 +962,7 @@ bool transition_cancel()
 	g_board.consent = false;
 	if (g_board.zone_in)
 		g_board.withdrawn_from = g_board.zone_changer; // no claim until he leaves this zone
+	debug::destinations::cancel();
 	travel::withdraw("withdrawn");
 	g_board.intent.reset(); // the cancel goes out at the next frame (the host player's over the local link too)
 	return true;
@@ -1019,6 +1031,7 @@ bool host_gate_level_change(NET_Packet& P)
 		g_board.guide_yes = ask == transition::TripAsk::Joins;
 		if (ask == transition::TripAsk::Busy)
 		{
+			debug::destinations::cancel();
 			travel::local_refusal("busy");
 			hud_text::say("st_coop_levels_refused_invalid", "This exit cannot be used right now.");
 		}
