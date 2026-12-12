@@ -28,7 +28,10 @@ void register_lua(lua_State* L);
 // its put-back of the reported values calls it too. `from`: the sender as the transport names him, never a field of the message;
 // `character`: his character (host numbering). In: the rank, reputation and community he told; out: the values to store, apply and
 // send on (in "refuse" the clamped ones). The meaning of the result: coop_progress_rules.h.
-bool host_check(PeerId from, u16 character, int& rank, int& reputation, int& community);
+bool host_check(PeerId from, u16 character, int& rank, int& reputation, int& community, bool reported = false);
+
+// Turning off debug revokes all outstanding personal F7 assignments.
+void revoke_profiles();
 
 // Main thread, every frame of a session while the world is up (sync::frame calls it under world_up(), as objects::frame).
 // Every process calls it: it does nothing where it keeps no state.

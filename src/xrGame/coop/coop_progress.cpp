@@ -26,6 +26,7 @@
 #include "stdafx.h"
 #include "pch_script.h"
 #include "coop_progress.h"
+#include "coop_debug.h"
 #include "coop_manager.h"
 #include "coop_join.h"
 #include "xrCoop/coop_progress_rules.h"
@@ -248,6 +249,38 @@ void say_community(const Counter& c, Trust mode, PeerId from, u16 character, int
 		    kTrustCommunity, u32(from), u32(character), cs(b), cs(t), c.failed, c.checked);
 }
 
+// coop.progress.expect_profile(peer, character, field, value | nil). The
+// server schedules an exact assignment, or cancels it if sending failed.
+int l_expect_profile(lua_State* L)
+{
+	u32 peer = 0;
+	u16 character = 0;
+	double value = 0;
+	const bool cancel = lua_isnil(L, 4);
+	size_t size = 0;
+	const char* field = lua_type(L, 3) == LUA_TSTRING ? lua_tolstring(L, 3, &size) : nullptr;
+	const bool rank = field && size == 4 && !xr_strcmp(field, "rank");
+	const bool reputation = field && size == 10 && !xr_strcmp(field, "reputation");
+	bool ok = false;
+	if (mgr().active() && mode().decides_world() && debug::on() && (rank || reputation) &&
+	    lua_api::arg_whole_u32(L, 1, double(kInvalidPeer) - 1, peer) && peer != kHostPeer &&
+	    lua_api::arg_object_id(L, 2, character) && character != 0 && join::proxy_of_peer(PeerId(peer)) == character &&
+	    (cancel || lua_api::arg_whole(L, 4, rank ? 0 : -1000000, 1000000, value)))
+	{
+		const u64 generation = join::join_generation(PeerId(peer));
+		if (generation)
+		{
+			if (g.book.on_world(join::host_world_epoch()))
+				++g.worlds;
+			const ProfileOrder order{generation, mgr().now_ms(), int32_t(value)};
+			g.book.expect_profile(peer, character, rank, cancel ? ProfileOrder() : order);
+			ok = true;
+		}
+	}
+	lua_pushboolean(L, ok ? 1 : 0);
+	return 1;
+}
+
 // coop.progress.apply_verified_fight(peer, character, delta) -> true | false: the keeper's script checked a map
 // server's fight fact (coop_srv_progress.script); the delta goes into the base of his record and to his machine. Only where the world is
 // decided, for a whole peer whose character it is, a whole delta within a fact's bounds (xrCoop/coop_fight_fact.h).
@@ -276,7 +309,11 @@ int l_apply_verified_fight(lua_State* L)
 void register_lua(lua_State* L)
 {
 	// community_ok and on_verified_fight are the keeper's script's to set; no table coop: coop_script logs it
-	static const luaL_Reg kFns[] = {{"apply_verified_fight", &l_apply_verified_fight}, {nullptr, nullptr}};
+	static const luaL_Reg kFns[] = {
+	    {"apply_verified_fight", &l_apply_verified_fight},
+	    {"expect_profile", &l_expect_profile},
+	    {nullptr, nullptr},
+	};
 	lua_api::fill(L, "progress", kFns);
 }
 
@@ -313,7 +350,9 @@ bool host_fight_fact(PeerId from, u32 epoch, u32 fact, u16 character, int delta)
 	return applied;
 }
 
-bool host_check(PeerId from, u16 character, int& rank, int& reputation, int& community)
+void revoke_profiles() { g.book.revoke_profiles(); }
+
+bool host_check(PeerId from, u16 character, int& rank, int& reputation, int& community, bool reported)
 {
 	if (from == kInvalidPeer || character == kNoId)
 		return true;
@@ -324,6 +363,8 @@ bool host_check(PeerId from, u16 character, int& rank, int& reputation, int& com
 	}
 	const Modes& m = modes();
 	Report r;
+	if (reported && debug::on())
+		r.live_join = join::join_generation(from);
 	r.told.rank = rank;
 	r.told.reputation = reputation;
 	r.told.community = community;

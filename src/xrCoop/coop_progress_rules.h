@@ -226,6 +226,9 @@ inline Verdict decide(const Values& previous, const Values& reported, const Budg
 // What the engine gathered for one report.
 struct Report
 {
+	// Nonzero only for a Progress report from the current live join.
+	// Never supplied by the packet, or by periodic restoration of stored values.
+	uint64_t live_join = 0;
 	Values told; // as the player (or the put-back of the stored record) told them
 	bool told_community_valid = true; // false: an index outside the community table (nobody applies it)
 	bool record_known = false;
@@ -247,8 +250,34 @@ struct Outcome
 	bool commit = false; // a rise was stored: the caller closes the ledger's window (coop_progress_check.rank_budget(c, true))
 };
 
+// A server-authorised assignment is a single absolute value. It never
+// contributes to the ledger, keeper rewards, or credit for another report.
+constexpr uint64_t kProfileOrderMs = 15000;
+struct ProfileOrder
+{
+	uint64_t join = 0;
+	uint64_t issued = 0;
+	int32_t value = 0;
+
+	bool take(uint64_t live_join, int32_t reported, uint64_t now)
+	{
+		if (!join || !live_join)
+			return false;
+		if (join != live_join || now - issued >= kProfileOrderMs)
+		{
+			join = 0;
+			return false;
+		}
+		if (value != reported)
+			return false; // an older report can arrive before the assigned value
+		join = 0;
+		return true;
+	}
+};
+
 struct Peer
 {
+	ProfileOrder rank_order, reputation_order;
 	uint16_t character = kNoCharacter;
 	bool have = false; // `accepted` holds the last stored values
 	Values accepted;
@@ -264,6 +293,28 @@ struct Peer
 class Book
 {
 public:
+	// The engine verified the current peer, join and character before calling.
+	// A later assignment of the same field replaces the earlier one.
+	void expect_profile(uint32_t peer, uint16_t character, bool rank, const ProfileOrder& order)
+	{
+		Peer& p = entry(peer);
+		if (p.character != character)
+		{
+			p = Peer();
+			p.character = character;
+		}
+		(rank ? p.rank_order : p.reputation_order) = order;
+	}
+
+	void revoke_profiles()
+	{
+		for (auto& pair : m_peers)
+		{
+			pair.second.rank_order = ProfileOrder();
+			pair.second.reputation_order = ProfileOrder();
+		}
+	}
+
 	// One report of `peer` for his `character`. window(Budget&) -> bool: the ledger's points since its last commit (asked only
 	// when something rose; false: no budget source). faction(base, told) -> Faction: asked only when the told community is
 	// neither the base's nor the record's.
@@ -292,6 +343,8 @@ public:
 			    detail::add_capped(p.keeper_rep, int64_t(r.record.reputation) - p.accepted.reputation, kMaxCreditReputation);
 			p.keeper_at = now;
 		}
+		const bool assigned_rank = p.rank_order.take(r.live_join, o.out.rank, now);
+		const bool assigned_rep = p.reputation_order.take(r.live_join, o.out.reputation, now);
 		if (p.have && o.out == p.accepted)
 		{
 			o.repeat = true;
@@ -323,6 +376,13 @@ public:
 			p.accepted = o.out;
 			return o;
 		}
+
+		// Treat only the exact assigned field as the keeper's new baseline.
+		// Other fields in this very packet still go through their normal checks.
+		if (assigned_rank)
+			o.base.rank = o.out.rank;
+		if (assigned_rep)
+			o.base.reputation = o.out.reputation;
 
 		const bool rank_on = m.rank != Trust::Off, rep_on = m.reputation != Trust::Off;
 		const bool rises = (rank_on && o.out.rank > o.base.rank) || (rep_on && o.out.reputation > o.base.reputation);

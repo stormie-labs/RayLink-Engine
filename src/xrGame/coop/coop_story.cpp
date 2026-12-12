@@ -539,7 +539,7 @@ void handle_host(Msg type, PeerId from, Reader& r)
 		const u16 proxy = join::proxy_of_peer(from);
 		if (!r.ok() || proxy == kNoId)
 			return;
-		progress::host_check(from, proxy, p.rank, p.reputation, p.community); // "refuse" stores, applies, sends clamped
+		progress::host_check(from, proxy, p.rank, p.reputation, p.community, true); // "refuse" stores, applies, sends clamped
 		g_reported[from] = p;
 		apply_progress(proxy, p);
 		Writer w(16);

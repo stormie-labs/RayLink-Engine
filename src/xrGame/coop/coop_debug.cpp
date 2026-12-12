@@ -1,6 +1,7 @@
 #include "stdafx.h"
 #include "pch_script.h"
 #include "coop_debug.h"
+#include "coop_progress.h"
 #include "coop_debug_travel.h"
 #include "coop_manager.h"
 #include "xrCoop/coop_mode.h"
@@ -180,6 +181,7 @@ void fire_changed(bool on, Source source)
 {
 	if (!on)
 	{
+		progress::revoke_profiles();
 		destinations::cancel();
 	}
 	script::queue_callback("coop_debug_changed", {script::cb_bool(on), script::cb_str(source_name(source))});
