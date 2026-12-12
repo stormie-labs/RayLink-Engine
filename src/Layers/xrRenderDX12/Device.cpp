@@ -96,7 +96,7 @@ double ElapsedUs(Clock::time_point start)
     return std::chrono::duration<double, std::micro>(Clock::now() - start).count();
 }
 
-HRESULT open(IUnknown* adapter, UINT flags, scene::Context** device, scene::Context** context,
+HRESULT open(IUnknown* adapter, UINT flags, const char* store, scene::Context** device, scene::Context** context,
     D3D_FEATURE_LEVEL* level)
 try
 {
@@ -115,10 +115,6 @@ try
     D3D12_COMMAND_QUEUE_DESC desc{};
     DX_TRY(native->CreateCommandQueue(&desc, IID_PPV_ARGS(&queue)));
     auto next = std::make_unique<Graphics>();
-    char store[MAX_PATH]{};
-#ifndef RAYLINK_DX12_STANDALONE
-    if (!pipeline_time::PipelineStore(store, sizeof(store))) store[0] = 0;
-#endif
     DX_TRY(next->recorder.Initialize(native.Get(), queue.Get(), 3, store));
     next->context.Attach(new scene::Context(next->recorder));
     DX_TRY(next->context->Initialize());
@@ -181,7 +177,11 @@ void MarkPass(native::Pass pass, bool begin)
 HRESULT Create(IDXGIAdapter1* adapter, UINT flags, scene::Context** device, scene::Context** context,
     D3D_FEATURE_LEVEL* level)
 {
-    return open(adapter, flags, device, context, level);
+    char store[MAX_PATH]{};
+#ifndef RAYLINK_DX12_STANDALONE
+    if (!pipeline_time::PipelineStore(store, sizeof(store))) store[0] = 0;
+#endif
+    return open(adapter, flags, store, device, context, level);
 }
 
 HRESULT CreateHeadless(scene::Context** device, scene::Context** context, D3D_FEATURE_LEVEL* level)
@@ -190,7 +190,8 @@ HRESULT CreateHeadless(scene::Context** device, scene::Context** context, D3D_FE
     ComPtr<IDXGIAdapter> adapter;
     DX_TRY(CreateDXGIFactory1(IID_PPV_ARGS(&factory)));
     DX_TRY(factory->EnumWarpAdapter(IID_PPV_ARGS(&adapter)));
-    return open(adapter.Get(), 0, device, context, level);
+    // The software device never draws the world and must not rewrite a hardware PSO cache.
+    return open(adapter.Get(), 0, nullptr, device, context, level);
 }
 
 // S_FALSE continues enumeration. Any other visitor result stops it.

@@ -382,6 +382,7 @@ namespace dx12::native
                 OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
             if (handle == INVALID_HANDLE_VALUE)
                 return false;
+            std::unique_ptr<void, decltype(&CloseHandle)> opened(handle, &CloseHandle);
             LARGE_INTEGER size{};
             bool done = GetFileSizeEx(handle, &size) && size.QuadPart > 0 && UINT64(size.QuadPart) <= disk::kMaxFile;
             if (done)
@@ -390,7 +391,6 @@ namespace dx12::native
                 DWORD read{};
                 done = ReadFile(handle, out.data(), DWORD(out.size()), &read, nullptr) && read == out.size();
             }
-            CloseHandle(handle);
             if (!done)
                 out.clear();
             return done;
@@ -722,6 +722,7 @@ namespace dx12::native
 
         // The worker: warm up from the file, rewrite it when needed, then append what the frame creates.
         void Run();
+        void RunStore();
         Warmup Warm(const disk::Image& image, std::vector<Warmed>& again, std::unordered_set<UINT64>& known);
         bool Write(disk::Writer& writer, const Use& use, std::unordered_set<UINT64>& known);
     };
@@ -873,6 +874,19 @@ namespace dx12::native
     try
     {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        RunStore();
+        // On a sharing violation or device loss release the file image and
+        // duplicate PSO references before waiting for unclaimed entries.
+        Linger();
+    }
+    catch (...)
+    {
+        // The store is optional. A failed worker must not block frame creation.
+        persist = false;
+    }
+
+    void Pipelines::Cache::RunStore()
+    {
         auto& warm = pipeline_time::warm;
         Bytes file;
         ReadAll(store, file);
@@ -889,17 +903,17 @@ namespace dx12::native
         }
         // A lost device cut the warm-up short: a rewrite now would lose the records not reached.
         if (!warmed.finished)
-            return Linger();
+            return;
 
         // A missing, damaged, outdated or stale store is written again from what was created now. A second game
         // on this machine holding the file keeps this one from writing.
         const bool rewrite = !image.header || image.valid != file.size() || warmed.stale;
         Directories(store);
-        std::unique_ptr<void, decltype(&CloseHandle)> opened(CreateFileA(store.c_str(), GENERIC_WRITE,
-            FILE_SHARE_READ, nullptr, rewrite ? CREATE_ALWAYS : OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr), &CloseHandle);
-        const HANDLE handle = opened.get();
+        const HANDLE handle = CreateFileA(store.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+            rewrite ? CREATE_ALWAYS : OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (handle == INVALID_HANDLE_VALUE)
-            return Linger();
+            return;
+        std::unique_ptr<void, decltype(&CloseHandle)> opened(handle, &CloseHandle);
         disk::Writer writer;
         Bytes pending;
         size_t written = 0;
@@ -963,8 +977,7 @@ namespace dx12::native
                     LARGE_INTEGER begin{};
                     if (SetFilePointerEx(handle, begin, nullptr, FILE_BEGIN))
                         SetEndOfFile(handle);
-                    opened.reset();
-                    return Linger();
+                    return;
                 }
                 if (fits)
                     written += pending.size();
@@ -996,11 +1009,6 @@ namespace dx12::native
                     ++warm.written;
             }
         }
-    }
-    catch (...)
-    {
-        // The store is an optimization: without memory or a working lock the frame creates as before.
-        persist = false;
     }
 
     void Pipelines::RecordDraw(ID3D12PipelineState* state, pipeline_time::Clock::time_point start)
