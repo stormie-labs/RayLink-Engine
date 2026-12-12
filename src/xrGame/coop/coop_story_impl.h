@@ -278,7 +278,7 @@ struct TargetRx
 extern xr_map<u16, SentTarget> g_target_sent;
 extern u64 g_target_last_scan;
 extern xr_map<u16, TargetRx> g_target_rx;
-extern xr_map<u16, u64> g_target_unknown_logged;
+extern xr_map<u16, task_target::UnknownSeen> g_target_unknown_logged;
 extern u64 g_target_unknown;
 
 void host_scan_targets();

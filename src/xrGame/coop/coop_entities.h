@@ -42,6 +42,9 @@ void register_console();
 void host_on_entity_registered(CSE_ALifeDynamicObject* e); // new entity in ALife after the join snapshot
 void host_on_entity_released(u16 id);
 void host_on_switch(CSE_ALifeDynamicObject* e, bool online);
+// A holder whose body was just committed online: its inventory children with no server entity (they came while it waited for
+// the body, client_on_spawn kept them offline) get one, as add_online_impl gave the children it had. Returns how many.
+u32 children_follow_body(CSE_ALifeDynamicObject* holder);
 
 // Host: ids of all top-level ALife objects that are online right now (sent with the world).
 void host_collect_online(xr_vector<u16>& out);

@@ -36,6 +36,9 @@ struct Row
     Interval passes[unsigned(native::Pass::Count)]{};
     MoveTime move[unsigned(MovePart::Count)]{};
     UINT64 luaSteps{}, luaTicks{}, luaLongest{};
+    UINT64 luaPeakStart{}, luaPeakEnd{}, luaPeakStep{};
+    UINT64 luaCycleStart{}, luaCycleEnd{};
+    long long luaCycleBytes = -1;
     native::PassTimings gpu;
     opaque::Work opaque;
     sun_work::Work sun;
@@ -48,7 +51,7 @@ template<unsigned Count, unsigned Drain = 8>
 class Capture
 {
     static_assert(Count && Drain);
-    enum class State { Idle, Requested, Active };
+    enum class State { Idle, Requested, Active, Series };
     std::atomic<State> state{State::Idle};
     std::unique_ptr<Row[]> rows;
     Row* current{};
@@ -56,10 +59,11 @@ class Capture
     unsigned used{}, draining{};
 public:
     bool Busy() const { return state.load() != State::Idle; }
-    bool Request()
+    bool Series() const { return state.load() == State::Series; }
+    bool Request(bool longSeries = false)
     {
         State idle = State::Idle;
-        return state.compare_exchange_strong(idle, State::Requested);
+        return state.compare_exchange_strong(idle, longSeries ? State::Series : State::Requested);
     }
     Row* Begin(bool* allocationFailed = nullptr)
     {
@@ -113,21 +117,37 @@ public:
 inline constexpr unsigned capacity = 3600;
 inline Capture<capacity> capture;
 
-// Only the parallel GC worker writes these fields before the frame join.
-class LuaStep
+// xrGame reads the same Lua state as CLevel::LuaGC on this worker.
+UINT64 LuaHeapBytes();
+
+template<class Step>
+int MeasureLuaStep(Step step)
 {
     Row* row = capture.Current();
-    UINT64 start = row ? Now() : 0;
-public:
-    ~LuaStep()
+    if (!row) return step();
+    const auto start = Now();
+    const int result = step();
+    const auto end = Now();
+    const auto elapsed = end - start;
+    ++row->luaSteps;
+    row->luaTicks += elapsed;
+    if (!row->luaPeakStep || elapsed > row->luaLongest)
     {
-        if (!row) return;
-        const auto elapsed = Now() - start;
-        ++row->luaSteps;
-        row->luaTicks += elapsed;
-        if (elapsed > row->luaLongest) row->luaLongest = elapsed;
+        row->luaLongest = elapsed;
+        row->luaPeakStart = start;
+        row->luaPeakEnd = end;
+        row->luaPeakStep = row->luaSteps;
     }
-};
+    // The worker stops at its first completed cycle. These bounds describe
+    // the completing API call. Other Lua activity may also advance the GC.
+    if (result == 1)
+    {
+        row->luaCycleStart = start;
+        row->luaCycleEnd = end;
+        row->luaCycleBytes = static_cast<long long>(LuaHeapBytes());
+    }
+    return result;
+}
 
 class Span
 {

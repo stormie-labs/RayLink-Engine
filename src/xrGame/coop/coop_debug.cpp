@@ -8,6 +8,7 @@
 #include "coop_ai.h" // coop.debug.unseen: npc_ai::debug_unseen
 #include "xrCoop/coop_lua_errors.h" // lua_errors::line_allowed: the log budget
 #include "Level.h"
+#include "xrServer_Objects.h" // log_update_misfit: the entity's id and section
 
 #include "../../xrEngine/XR_IOConsole.h"
 #include "../../xrEngine/xr_ioc_cmd.h"
@@ -93,6 +94,10 @@ std::string flag_words(u8 flags)
 		s += " ammo";
 	if (flags & kFlagInvisible)
 		s += " invisible";
+	if (flags & kFlagNoNeeds)
+		s += " no_needs";
+	if (flags & kFlagNoPartWear)
+		s += " no_part_wear";
 	return s.empty() ? std::string(" none") : s;
 }
 
@@ -455,7 +460,7 @@ bool table_bit(lua_State* L, const char* key, u8 bit, u8& bits, bool& bad)
 	return !bad;
 }
 
-// coop.debug.set_flags(peer, bits | {god, ammo, invis}) -> true | false, why
+// coop.debug.set_flags(peer, bits | {god, ammo, invis, no_needs, no_part_wear}) -> true | false, why
 int l_set_flags(lua_State* L)
 {
 	if (!keeps_debug_flags())
@@ -479,6 +484,8 @@ int l_set_flags(lua_State* L)
 		table_bit(L, "god", kFlagGod, bits, bad);
 		table_bit(L, "ammo", kFlagAmmo, bits, bad);
 		table_bit(L, "invis", kFlagInvisible, bits, bad);
+		table_bit(L, "no_needs", kFlagNoNeeds, bits, bad);
+		table_bit(L, "no_part_wear", kFlagNoPartWear, bits, bad);
 		if (bad)
 			return fail(L, "bad flags");
 	}
@@ -765,6 +772,15 @@ bool refuse_local_cheat(const char* command)
 		return true;
 	}
 	return false;
+}
+
+void log_update_misfit(CSE_Abstract* e, u32 read, u32 size)
+{
+	const CObject* go = e && g_pGameLevel ? Level().Objects.net_Find(e->ID) : nullptr;
+	::Msg("! [coop] update of %u does not fit: the level's object [%s]%s wrote %u bytes, the server's entity [%s] read %u; the "
+	      "stock FATAL follows",
+	    e ? u32(e->ID) : 0u, go ? go->cNameSect().c_str() : "none", go && go->getDestroy() ? " (being destroyed)" : "", size,
+	    e ? e->s_name.c_str() : "none", read);
 }
 
 // What the process's memory is made of, as the system sees it (a server's private memory is far more than the engine's own

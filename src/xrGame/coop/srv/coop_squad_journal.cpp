@@ -10,6 +10,7 @@
 #include "alife_object_registry.h"
 #include "alife_graph_registry.h"
 #include "alife_schedule_registry.h"
+#include "alife_monster_brain.h"
 #include "xrServer_Objects_ALife_Monsters.h"
 
 // A squad a map server made came here as a packet: its members are ids (STATE_Read). Only a load binds them, and a squad that
@@ -47,6 +48,8 @@ bool CSE_ALifeOnlineOfflineGroup::coop_bind_members(bool forget)
 				monster->m_group_id = coop::kNoId;
 		}
 		monster->m_bOnline = m_bOnline;
+		if (m_bOnline)
+			monster->brain().on_switch_online(); // online at its map server: no offline path of this world (mark_object)
 		alife().scheduled().remove(monster, true);
 		const GameGraph::_GRAPH_ID vertex = monster->m_tGraphID;
 		if (ai().game_graph().valid_vertex_id(vertex))

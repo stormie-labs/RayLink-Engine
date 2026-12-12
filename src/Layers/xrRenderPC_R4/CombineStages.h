@@ -1,6 +1,7 @@
 #pragma once
 #include "CombineTiming.h"
 #include "../RayLinkFsr/Scene.h"
+#include "../../xrEngine/coop/coop_lens_view.h"
 
 namespace combine
 {
@@ -84,7 +85,8 @@ inline void antialias(CRenderTarget& target)
         target.phase_smaa();
         RCache.set_Stencil(FALSE);
     }
-    if (!RayLinkFsr::Temporal() && RImplementation.o.ssfx_taa && ps_ssfx_taa.x > 0)
+    // The TAA history belongs to the main camera: the lens view neither blends with it nor writes it.
+    if (!RayLinkFsr::Temporal() && RImplementation.o.ssfx_taa && ps_ssfx_taa.x > 0 && !coop::lens_view::drawing())
         target.phase_ssfx_taa();
 }
 

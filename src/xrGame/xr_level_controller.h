@@ -112,7 +112,7 @@ enum EGameActions
 	kCAM_AUTOAIM,
 	kEDITOR,
 
-	kCOOP_VOICE,
+	kCOOP_VOICE, kCOOP_RADIO_TALK, kCOOP_RADIO_PANEL, // coop: push to talk, the radio in the hands, its panel (coop/coop_voice*.cpp)
 	kLASTACTION,
 	kNOTBINDED,
 	kFORCEDWORD = u32(-1)

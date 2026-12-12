@@ -24,7 +24,8 @@ enum class Placement : uint8_t
 	              // the switch manager never visits it, online now
 };
 
-// has_holder: it came with a parent; host_online: the host's flag; holder_online / holder_on_server: the holder here.
+// has_holder: it came with a parent; host_online: the host's flag; holder_online / holder_on_server: the holder here
+// (online and published: a holder still waiting for its body keeps a new child offline until that body is committed).
 // A child follows its holder HERE. The host's flag of a child is its holder's state THERE, which may differ: the host
 // keeps a player's character offline until he has loaded the world while our actor is online here from the start, and
 // an NPC that switched offline in the same host frame is still online here until its EntitySwitch.

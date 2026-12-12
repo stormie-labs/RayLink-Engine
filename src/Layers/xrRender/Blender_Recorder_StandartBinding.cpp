@@ -1,5 +1,4 @@
 #include "stdafx.h"
-#include "../RayLinkFsr/Scene.h"
 #pragma hdrstop
 
 #pragma warning(push)
@@ -16,6 +15,7 @@
 #include "../../xrEngine/shader_bus.h"
 
 #include "dxRenderDeviceRender.h"
+#include "coop/scene_bindings.h" // coop: shared scene and lens bindings keep shader inputs tied to the active view
 
 // matrices
 #define	BIND_DECLARE(xf)	\
@@ -613,8 +613,7 @@ static class cl_screen_res : public R_constant_setup
 {
 	virtual void setup(R_constant* C)
 	{
-		RCache.set_c(C, (float)RayLinkFsr::SceneWidth(), (float)RayLinkFsr::SceneHeight(), 1.0f / (float)RayLinkFsr::SceneWidth(),
-		             1.0f / (float)RayLinkFsr::SceneHeight());
+		coop_render::bind_scene_resolution(C); // coop: shader sampling uses scene pixels when the display is upscaled
 	}
 } binder_screen_res;
 
@@ -624,7 +623,7 @@ static class cl_screen_params : public R_constant_setup
 
 	virtual void setup(R_constant* C)
 	{
-		float fov = float(Device.fFOV);
+		float fov = coop::lens_view::material_fov(float(Device.fFOV)); // coop: the scope lenses that draw the lens view read its angle
 		float aspect = float(Device.fASPECT);
 		result.set(fov, aspect, tan(deg2rad(fov) / 2), g_pGamePersistent->Environment().CurrentEnv->far_plane * 0.75f);
 		RCache.set_c(C, result);
@@ -1160,11 +1159,12 @@ static class ssfx_jitter : public R_constant_setup
 {
 	virtual void setup(R_constant* C)
 	{
+		if (coop_render::bind_unjittered_view(C, ps_ssfx_taa)) return; // coop: the lens skips TAA and the temporal upscaler owns its own jitter
 		float JitterX = 0;
 		float JitterY = 0;
 
 #if defined(USE_DX11)
-		if (!RayLinkFsr::Temporal() && ps_ssfx_taa.x > 0 && RImplementation.o.ssfx_taa)
+		if (ps_ssfx_taa.x > 0 && RImplementation.o.ssfx_taa)
 		{
 			static Fvector2 TAA_Offset[4] = 
 			{
@@ -1221,7 +1221,6 @@ extern float ps_r4_hdr10_whitepoint_nits;
 extern float ps_r4_hdr10_ui_nits;
 extern float ps_r4_hdr10_pda_intensity;
 extern int   ps_r4_hdr10_pda;
-extern int   ps_r4_hdr10_on;
 
 extern int   ps_r4_hdr10_colorspace;
 extern int   ps_r4_hdr10_tonemapper;

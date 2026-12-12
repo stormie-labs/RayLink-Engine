@@ -1094,7 +1094,7 @@ void host_on_revive_request(u16 reviver, PeerId reply_to, u16 target, u16 seq, u
 
 	HostRec& h = g_host[target];
 	h.hold.close(); // the wounded stands up and loses the ring with the Revive
-	i_obj->DestroyObject(); // the medkit is a world item: only the host removes it, clients follow
+	death::host_spend_revive_item(i_obj); // one use of it: only the decider changes a world item
 	h.revive_pending_until = t + kRevivePendingMs;
 	::Msg("[coop] %s revives %s with %s", nick_of(reviver).c_str(), nick_of(target).c_str(), i_obj->cNameSect().c_str());
 	// u32 reviver peer, str medkit section -> Lua coop_actor_revived.
@@ -2070,14 +2070,14 @@ void print_status()
 
 // ---------------------------------------------------------------- engine hooks
 
-void actor_condition_hook(CActorCondition& c)
+void actor_condition_hook(CActorCondition& c, ConditionStep at)
 {
 	if (!live() || !c.object().Local())
 		return;
 	const float h = c.GetHealth();
 	if (g_hook_life.load() != u8(Life::Alive) && g_hook_owner.load() == &c)
 	{
-		if (h < kDownHealth)
+		if (h < kDownHealth && at == ConditionStep::Update)
 			g_hook_damage.fetch_add(u32(_min(kDownHealth - h, 100.f) * 1000.f + 0.5f)); // huge hits: no float->u32 overflow
 		if (h != kDownHealth)
 			health_ledger::coop_set_health(c, kDownHealth);

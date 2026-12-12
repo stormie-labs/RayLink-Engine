@@ -1,5 +1,5 @@
 // Anomaly Coop: the Lua bridge. Registers the `coop` script namespace (export_classes, script_engine_export.cpp): its own functions
-// (register_raw in coop_script.cpp) and the tables of the other modules (each module's register_lua, called from there).
+// (register_raw in coop_script.cpp) and the tables of the other modules (each module's register_lua, register_module_tables).
 //
 // Threading: Lua may call coop.* from the GameThread worker, so nothing that sends or calls Lua runs there: coop.send_event and
 // the engine's events only queue, and frame() (main thread, after the network pump) sends the queue and delivers to Lua.
@@ -201,6 +201,10 @@ CallbackArg cb_str(const char* v); // nullptr -> nil
 constexpr size_t kMaxCallbackArgs = 8;
 constexpr size_t kMaxCallbackStr = 4096;
 void queue_callback(const char* name, std::initializer_list<CallbackArg> args);
+
+// The tables of the other modules inside `coop` (each module's register_lua and the layers' own), in their order; register_raw
+// calls it once the `coop` table exists. coop_lua_tables.cpp.
+void register_module_tables(lua_State* L);
 } // namespace script
 
 // "1.2.3.4:5678" / "1.2.3.4" / "[::1]:5678" -> address + port (kDefaultPort if none). coop_console.cpp.

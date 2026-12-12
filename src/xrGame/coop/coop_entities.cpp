@@ -736,6 +736,8 @@ void client_on_spawn(PeerId, Reader& r)
 	// with no object yet: its own switch_online either met R_ASSERT(!m_bOnline) or walked a null member. Only an
 	// entity that switches by itself and that register_object left offline comes online here (apply_switch's test).
 	const bool switches_alone = !is_squad && !e->m_bOnline;
+	// The holder's publication (online_here): while a spawn commit waits for its body the child stays offline here, as a child
+	// spawned before its holder's game object would; children_follow_body gives it its entity once that body is committed.
 	switch (mirror::placement(parent != kNoId, online, holder && online_here(holder),
 	    holder && alife_rw().server().ID_to_entity(parent), in_level_registry, flag_of_this_level, switches_alone))
 	{
@@ -890,6 +892,28 @@ void send_below(PeerId to, const CSE_ALifeDynamicObject* e, u32 depth)
 }
 
 } // namespace
+
+u32 children_follow_body(CSE_ALifeDynamicObject* holder)
+{
+	xrServer& server = alife_rw().server();
+	if (!holder || !holder->m_bOnline || !server.ID_to_entity(holder->ID))
+		return 0;
+	u32 brought = 0;
+	for (const u16 id : holder->children) // bring_child_online leaves the list as it is, as add_online_impl does
+	{
+		if (server.ID_to_entity(id))
+			continue;
+		CSE_ALifeDynamicObject* child = ai().alife().objects().object(id, true);
+		if (!child || child->ID_Parent != holder->ID || !smart_cast<CSE_ALifeInventoryItem*>(child))
+			continue;
+		bring_child_online(child);
+		++brought;
+	}
+	if (brought && log_allowed(g_mirror_log_info))
+		::Msg("[coop] mirror: %u item(s) that came while %u [%s] waited for its body are online in it now", brought,
+		    u32(holder->ID), holder->name_replace());
+	return brought;
+}
 
 // `root` and everything below it to one copy. False: the root's own spawn could not be written (nothing went).
 bool send_subtree(PeerId to, CSE_ALifeDynamicObject* root)

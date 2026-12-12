@@ -1,5 +1,6 @@
 #pragma once
-#include "xrCoop/coop_prefetch_life.h"
+#include "../../xrCoop/coop_prefetch_life.h"
+#include "coop_level_prefetch_types.h"
 
 #ifdef SPAWN_ANTIFREEZE
 // coop: the thread's life is per level and outlives nothing (xrCoop/coop_prefetch_life.h). The stock code had
@@ -79,7 +80,7 @@ struct PrefetchWork
 		for (auto& E : batch)
 		{
 			spawn_events->insert(E.p); // reinsert the event to spawn_events queue for further processing
-			spawn_events_data->emplace(E.id, E); // store the prefetch event data for later use in ProcessSpawnEvents
+			spawn_events_data->emplace(E.id, SpawnPrefetchData{E.hasAlifeObject});
 		}
 		if (spawn_antifreeze_debug) Msg("[ProcessPrefetchEvents] finished, spawn_events queue size %d", spawn_events->queue.size());
 	}

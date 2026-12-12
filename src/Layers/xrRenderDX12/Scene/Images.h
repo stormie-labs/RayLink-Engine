@@ -12,6 +12,10 @@ struct StagedImage
     std::vector<unsigned char> file;
     bool rgba{}; // Decoded RGBA8 or original DDS bytes.
     HRESULT Assign(const void*, size_t, UINT lod);
+
+private:
+    friend class Images;
+    HRESULT Prepare(const void*, size_t, UINT lod, bool retainDds);
 };
 
 // Loader threads share an independent direct list. Publishing only after Submit
@@ -19,10 +23,12 @@ struct StagedImage
 class Images
 {
 public:
+    HRESULT LoadImmediate(Resources&, const void*, size_t, UINT lod, UINT64& bytes, Image**);
     HRESULT Load(Resources&, const StagedImage&, Image**);
     HRESULT Rgba(Resources&, UINT width, UINT height, const void*, size_t length, Image**);
 
 private:
+    HRESULT LoadDds(Resources&, const void*, size_t, UINT skip, Image**);
     HRESULT Begin(Recorder&);
     HRESULT Finish(HRESULT);
     std::mutex mutex;

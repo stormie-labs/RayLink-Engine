@@ -204,7 +204,7 @@ void CRenderTarget::phase_3DSSReticle()
 {
 	HW.pContext->CopyResource(rt_Generic_2->pTexture->surface_borrow(), RImplementation.Target->rt_Position->pTexture->surface_borrow());
 
-	HW.pContext->CopyResource(rt_Generic_temp->pTexture->surface_borrow(), rt_Generic_0->pTexture->surface_borrow());
+	coop_render::lens_scene::Scope lens(RImplementation, *this); // coop: fill the scene copy before the lens captures it or the scope lenses sample it
 
 	u_setrt(RImplementation.Target->rt_Generic_0, RImplementation.Target->rt_Position, 0, HW.pBaseZB);
 

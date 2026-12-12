@@ -1,4 +1,5 @@
 #include "Layout.h"
+#include "Pipelines.h"
 #include "../PipelineTimings.h"
 #include <d3dcompiler.h>
 #include <utility>
@@ -99,7 +100,7 @@ try
 catch (const std::bad_alloc&) { return E_OUTOFMEMORY; }
 
 HRESULT Layout::CreateReflected(ID3D12Device* device, const ShaderBindings* const* inputs, UINT count,
-    Packing packing, Layout* direct)
+    Packing packing, Layout* direct, Pipelines* shared)
 try
 {
     if (!device || !inputs || !count || count > 5 || direct == this) return E_INVALIDARG;
@@ -168,6 +169,8 @@ try
         ComPtr<ID3DBlob> bytes;
         const HRESULT result = D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &bytes, nullptr);
         if (FAILED(result)) return result;
+        if (shared)
+            return shared->Root(bytes->GetBufferPointer(), bytes->GetBufferSize(), layout.root.ReleaseAndGetAddressOf());
         return device->CreateRootSignature(0, bytes->GetBufferPointer(), bytes->GetBufferSize(),
             IID_PPV_ARGS(&layout.root));
     };

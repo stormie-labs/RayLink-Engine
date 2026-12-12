@@ -38,6 +38,7 @@
 class engine_impl;
 
 extern ENGINE_API bool g_dedicated_server; // coop: the window and the renderer of a server's process read it (IGame_Persistent.h)
+#include "coop/coop_lens_view.h" // coop: the lens pass, asked by the frame's integrators and the second view
 
 class IRenderDevice
 {

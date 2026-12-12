@@ -45,5 +45,7 @@ HRESULT PrepareScene();
 bool HistoryReset();
 void Start(const Camera&, float& jitterX, float& jitterY);
 bool Resolve(dx12::scene::RenderTargetView* display, bool temporal);
+// A view drawn inside the frame beside the main camera: stretched to the display, the main camera's history untouched.
+bool ResolveSideView(dx12::scene::RenderTargetView* display);
 bool ResolveDepth(dx12::scene::DepthStencilView* display, bool sceneRendered);
 }

@@ -3,7 +3,7 @@
 // Debug is a right of the server, as sv_cheats: the world server (the host's process, or the dedicated host) keeps it on or off, the
 // key -dbg of that process or its console (coop_debug on|off) switches it. Every player, the host player too, and every map server gets
 // the state in Msg::DebugState: on, who switched it, a serial, and each player's personal flags (1 god, 2 unlimited ammo, 4 invisible
-// to the AI). Here:
+// to the AI, 8 no needs, 16 no wear of weapon parts). Here:
 //   - StateMsg, the layout of DebugState, read with every check (a client that misreads a flag must not get god);
 //   - ServerState, the world server's book: the switch, the flags, the serial;
 //   - apply_local: what a player's machine sets on its own actor from the message, and what it takes back (only its own);
@@ -56,7 +56,9 @@ inline const char* source_name(Source s)
 constexpr uint8_t kFlagGod = 1; // his machine: AF_GODMODE on his actor; the authority of his level: no PlayerHit for him
 constexpr uint8_t kFlagAmmo = 2; // his machine: AF_UNLIMITEDAMMO on his actor
 constexpr uint8_t kFlagInvisible = 4; // the authority of his level: the AI leaves him out (ai_ignores; npc_ai::debug_unseen, Lua)
-constexpr uint8_t kFlagsAll = kFlagGod | kFlagAmmo | kFlagInvisible;
+constexpr uint8_t kFlagNoNeeds = 8; // his machine, Lua: he stays fed, not thirsty and rested
+constexpr uint8_t kFlagNoPartWear = 16; // his machine, Lua: his shots do not wear the parts of his weapon
+constexpr uint8_t kFlagsAll = kFlagGod | kFlagAmmo | kFlagInvisible | kFlagNoNeeds | kFlagNoPartWear;
 // What a player's machine sets on its own actor; invisibility is the authority's business.
 constexpr uint8_t kLocalFlags = kFlagGod | kFlagAmmo;
 

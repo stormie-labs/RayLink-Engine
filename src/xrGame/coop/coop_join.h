@@ -188,6 +188,10 @@ void register_lua(lua_State* L);
 // is void; the 5 s between two admissions hold (a JoinRequest within them waits, JoinGate::Later, and goes after).
 // False if he is not a player of this session in the world (no entry, the host itself).
 bool host_rejoin_peer(PeerId peer, const char* why);
+// The decider of the world: the character `proxy` a level change moves turns to the angles of its point of arrival, as the
+// stock level change turns the actor (arrival::facing): a teleport moves only the place, and the player's actor takes its
+// view from the character in the role swap.
+void face_arrival(u16 proxy, const Fvector& angles);
 // SessionReset reason for a player whose hardcore character is retired. In client_on_session_reset (coop_join.cpp),
 // this reason gives the player a different character in the same world and carries over no state. Every other
 // SessionReset with the client's current epoch brings back the same character with its state.

@@ -2,7 +2,7 @@
 #include "dx10SamplerStateCache.h"
 
 #include "../dx10StateUtils.h"
-#include "dx10StateCache.h" // coop: dx10_state_create_failed
+#include "../../xrRender/coop/sampler_reuse.h" // coop: dx10_state_create_failed (dx10StateCache.h), anisotropy reuse
 #include "dx10StateRecords.h"
 
 using dx10StateUtils::operator==;
@@ -69,9 +69,7 @@ void dx10SamplerStateCache::ClearStateArray()
 	for (u32 i = 0; i < m_StateArray.size(); ++i)
 	{
 		_RELEASE(m_StateArray[i].m_pState);
-#ifdef RAYLINK_DX12
-		m_StateArray[i].geometry.Reset(); // coop: release the variant with its base sampler
-#endif
+		sampler_reuse::release_extras(m_StateArray[i]); // coop: the spare and the variants go with their record
 	}
 
 	m_StateArray.clear_not_free();
@@ -169,6 +167,7 @@ void dx10SamplerStateCache::SetMaxAnisotropy(u32 uiMaxAniso)
 		return;
 
 	m_uiMaxAnisotropy = uiMaxAniso;
+	PROF_EVENT("coop sampler anisotropy"); // coop: the zone that measures the switch
 
 	for (u32 i = 0; i < m_StateArray.size(); ++i)
 	{
@@ -178,9 +177,7 @@ void dx10SamplerStateCache::SetMaxAnisotropy(u32 uiMaxAniso)
 		if (!rec.m_pState)
 			continue;
 
-#ifdef RAYLINK_DX12
-		rec.geometry.Reset(); // coop: invalidate before replacing the base sampler
-#endif
+		if (sampler_reuse::switch_anisotropy(rec, m_uiMaxAnisotropy)) continue; // coop: reuse an equal state; with reuse off only the variant drops
 		rec.m_pState->GetDesc(&desc);
 
 		//	MaxAnisitropy is reset by ValidateState if not aplicable
@@ -213,9 +210,7 @@ void dx10SamplerStateCache::SetMipLODBias(float uiMipLODBias)
         if (!rec.m_pState) // coop: its create failed (as in SetMaxAnisotropy)
             continue;
 
-#ifdef RAYLINK_DX12
-		rec.geometry.Reset(); // coop: invalidate before replacing the base sampler
-#endif
+		sampler_reuse::forget_variant(rec); // coop: invalidate before replacing the base sampler
         rec.m_pState->GetDesc(&desc);
 
         desc.MipLODBias = m_uiMipLODBias;

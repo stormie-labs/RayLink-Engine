@@ -14,6 +14,7 @@
 #include "Level_network_map_sync.h"
 #include "secure_messaging.h"
 #include "traffic_optimization.h"
+#include "coop/coop_level_prefetch_types.h"
 
 class CHUDManager;
 class CParticlesObject;
@@ -52,18 +53,6 @@ namespace file_transfer
 {
 	class client_site;
 }
-
-using models_set = xr_unordered_set<xr_string>;
-struct prefetch_event  
-{  
-    NET_Packet p;  
-	models_set models;
-    u16 id;
-    bool hasAlifeObject;
-};
-using prefetch_event_queue = xr_vector<prefetch_event>;
-using spawn_events_data_map = xr_unordered_flat_map<u16, prefetch_event>;
-struct LevelPrefetchLife; // coop: the prefetch thread's lock, events and stop flag (Level.cpp, coop_prefetch_life.h)
 
 class CLevel :
 	public IGame_Level,

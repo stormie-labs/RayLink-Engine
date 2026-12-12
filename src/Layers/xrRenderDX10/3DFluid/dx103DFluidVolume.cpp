@@ -197,7 +197,7 @@ void dx103DFluidVolume::Render(float LOD) // LOD - Level Of Detail  [0.0f - min,
 	const float fTimeStep = 2.0f;
 
 	//FluidManager.Update( m_FluidData, 2.0f);
-	FluidManager.Update(m_FluidData, fTimeStep);
+	if (!coop::lens_view::drawing()) FluidManager.Update(m_FluidData, fTimeStep); // coop: the smoke steps with the main view alone
 	FluidManager.RenderFluid(m_FluidData);
 }
 

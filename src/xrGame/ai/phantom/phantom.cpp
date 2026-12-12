@@ -361,8 +361,8 @@ void CPhantom::UpdatePosition(const Fvector& tgt_pos)
 
 void CPhantom::PsyHit(const CObject* object, float value)
 {
-	if (coop::is_mirror())
-		return; // coop: the host's copy strikes, and the target gets it as PlayerHit. Not twice.
+	if (coop::is_mirror() || coop::npc_ai::player_down(object))
+		return; // coop: the host's copy strikes (the target gets it as PlayerHit, not twice), and not a player who is down: no psy reaches him, as no aura does
 
 	NET_Packet P;
 	SHit HS;

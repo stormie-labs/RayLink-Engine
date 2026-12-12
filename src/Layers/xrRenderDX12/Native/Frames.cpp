@@ -6,6 +6,8 @@
 #include <chrono>
 #include <cstdint>
 #include <dxgi1_6.h>
+#include <iterator>
+#include <new>
 #include <vector>
 
 namespace dx12::native
@@ -46,6 +48,21 @@ struct Frames::State
     // reference in the slot, which remains the sole owner through its fence.
     std::array<IUnknown*, 512> recent{};
     std::vector<std::shared_ptr<detail::TextureStates>> touched;
+    std::vector<D3D12_RESOURCE_BARRIER> barriers;
+    UINT batches{};
+    BarrierCounts counts;
+
+    void FlushBarriers()
+    {
+        if (barriers.empty()) return;
+        if (recording)
+        {
+            recording->list->ResourceBarrier(UINT(barriers.size()), barriers.data());
+            ++counts.calls;
+            counts.barriers += barriers.size();
+        }
+        barriers.clear();
+    }
 
     void FinishTransitions(bool executed) noexcept
     {
@@ -267,6 +284,8 @@ PassTimings Frames::LastPasses() const { return state ? state->published : PassT
 HRESULT Frames::Submit()
 {
     if (!List()) return E_UNEXPECTED;
+    state->FlushBarriers();
+    state->batches = 0;
     auto& slot = *state->recording;
     state->recording = nullptr;
     slot.list->EndQuery(state->queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, state->first + 1);
@@ -291,6 +310,8 @@ HRESULT Frames::Submit()
 HRESULT Frames::Discard()
 {
     if (!List()) return E_UNEXPECTED;
+    state->barriers.clear();
+    state->batches = 0;
     auto& slot = *state->recording;
     ++state->output; // Abandon any partial sample from previously submitted lists.
     state->recording = nullptr;
@@ -306,6 +327,56 @@ HRESULT Frames::WaitIdle()
     FRAME_TRY(state->Signal());
     return state->Collect(state->serial);
 }
+
+void Frames::Barrier(const D3D12_RESOURCE_BARRIER& barrier)
+{
+    if (!List()) return;
+    auto& waiting = state->barriers;
+    if (!state->batches)
+    {
+        state->recording->list->ResourceBarrier(1, &barrier);
+        ++state->counts.calls;
+        ++state->counts.barriers;
+        return;
+    }
+    if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION && !barrier.Flags)
+    {
+        const auto& next = barrier.Transition;
+        for (auto it = waiting.rbegin(); it != waiting.rend(); ++it)
+        {
+            if (it->Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION || it->Flags ||
+                it->Transition.pResource != next.pResource)
+                continue;
+            auto& last = it->Transition;
+            // Only the latest barrier of this resource, and only for the same subresource, can absorb the new one.
+            if (last.Subresource != next.Subresource || last.StateAfter != next.StateBefore) break;
+            last.StateAfter = next.StateAfter;
+            if (last.StateBefore == last.StateAfter) waiting.erase(std::next(it).base());
+            return;
+        }
+    }
+    try { waiting.push_back(barrier); }
+    catch (const std::bad_alloc&)
+    {
+        state->FlushBarriers();
+        state->recording->list->ResourceBarrier(1, &barrier);
+        ++state->counts.calls;
+        ++state->counts.barriers;
+    }
+}
+
+void Frames::OpenBarriers()
+{
+    if (state) ++state->batches;
+}
+
+void Frames::CloseBarriers()
+{
+    if (!state || !state->batches) return;
+    if (!--state->batches) state->FlushBarriers();
+}
+
+Frames::BarrierCounts Frames::Barriers() const { return state ? state->counts : BarrierCounts{}; }
 
 ID3D12GraphicsCommandList* Frames::List() const
 {

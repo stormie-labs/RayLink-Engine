@@ -8,6 +8,7 @@
 #include "../Level.h"
 //Alundaio
 #include "../Inventory.h"
+#include "../coop/coop_inventory_stacks.h"
 #include <dinput.h>
 //-Alundaio
 
@@ -586,18 +587,7 @@ bool CUICellContainer::AddSimilar(CUICellItem* itm)
 {
 	if (!m_pParentDragDropList->IsGrouping()) return false;
 
-	//Alundaio: Don't stack equipped items
-	PIItem iitem = (PIItem)itm->m_pData;
-	if (iitem && iitem->m_pInventory)
-	{
-		if (iitem->m_pInventory->ItemFromSlot(iitem->BaseSlot()) == iitem)
-			return false;
-
-		if (pSettings->line_exist(iitem->m_section_id, "dont_stack") && pSettings->r_bool(
-			iitem->m_section_id, "dont_stack") == TRUE)
-			return false;
-	}
-	//-Alundaio
+	if (!coop::CanStackIncoming(itm)) return false; // coop: only single items can join a stack
 
 	CUICellItem* i = FindSimilar(itm);
 	if (i == NULL || i == itm || itm->ChildsCount() > 0)
@@ -619,23 +609,8 @@ CUICellItem* CUICellContainer::FindSimilar(CUICellItem* itm)
 #else
 		CUICellItem* i = (CUICellItem*)(*it);
 #endif
-		// coop: skip self and mismatched stacks before the per-pair ini lookups.
-		if (i == itm || !i->EqualTo(itm))
-			continue;
-		//Alundaio: Don't stack equipped items
-		PIItem iitem = (PIItem)i->m_pData;
-		if (iitem && iitem->m_pInventory)
-		{
-			if (iitem->m_pInventory->ItemFromSlot(iitem->BaseSlot()) == iitem)
-				continue;
-
-			if (pSettings->line_exist(iitem->m_section_id, "dont_stack") && pSettings->r_bool(
-				iitem->m_section_id, "dont_stack") == TRUE)
-				continue;
-		}
-		//-Alundaio
-
-		return i;
+		if (coop::MatchesStack(i, itm))
+			return i;
 	}
 	return NULL;
 }
@@ -726,7 +701,7 @@ Ivector2 CUICellContainer::FindFreeCell(const Ivector2& _size)
 	if (m_pParentDragDropList->GetVerticalPlacement())
 		std::swap(size.x, size.y);
 
-	return coop::PlaceGridItem(m_cells, m_cellsCapacity, size, *m_pParentDragDropList, [this] { Grow(); });
+	return coop::PlaceGridItem(m_cells, m_cellsCapacity, size, *m_pParentDragDropList, [this] { Grow(); }, [this](int width) { coop::WidenGrid(m_cells, m_cellsCapacity, width); ReinitSize(); });
 }
 
 bool CUICellContainer::HasFreeSpace(const Ivector2& _size)

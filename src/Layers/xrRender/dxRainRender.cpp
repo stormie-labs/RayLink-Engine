@@ -177,7 +177,7 @@ void dxRainRender::Render(CEffect_Rain& owner)
 	if (0 == P) return;
 
 	{
-		float dt = Device.fTimeDelta;
+		float dt = coop::lens_view::drawing() ? 0.f : Device.fTimeDelta; // coop: the lens pass draws the drops, the main view moves them
 		_IndexStream& _IS = RCache.Index;
 		RCache.set_Shader(_splash_SH);
 		RCache.set_c(s_shader_setup, ps_ssfx_rain_3); // Alpha, Refraction

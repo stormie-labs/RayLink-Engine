@@ -2,7 +2,6 @@
 #include "pch_script.h"
 #include "coop_script.h"
 #include "coop_inventory_query.h"
-#include "coop_voice.h"
 
 #include "coop_manager.h"
 #include "coop_net.h"
@@ -17,24 +16,11 @@
 #include "coop_requests.h" // requests::lua_explode_as, lua_lease_ids, lua_lease_waiting
 #include "coop_writer.h" // writing::lua_writes
 #include "coop_trade.h" // trade::lua_search_window, lua_trade_deal
-#include "coop_money.h" // the tables of the other modules: their register_lua
-#include "coop_router.h"
-#include "coop_sync_api.h"
-#include "coop_game_settings.h"
-#include "coop_levels.h"
-#include "coop_debug.h"
-#include "coop_objects.h"
-#include "coop_vehicles.h"
-#include "coop_progress.h"
-#include "coop_initial_state.h"
-#include "coop_player_touch.h"
-#include "coop_checkpoints.h"
-#include "coop_rest.h"
-#include "coop_autosave.h"
+#include "coop_levels.h" // levels::lua_my_level
 #include "coop_lua.h" // lua_api: the registrar, the argument readers
 #include "xrCoop/coop_lua_fn.h" // luafn: the protected call of <module>.<fn>, the message handler
 #include "xrCoop/coop_lua_errors.h" // lua_errors::line_allowed: the log budget
-#include "xrCoop/coop_mode.h" // register_layers_lua (the server's srv.*)
+#include "xrCoop/coop_mode.h"
 #include "xrCoop/coop_mode_stamp.h" // coop.mode_stamp
 #include "xrCoop/srv/coop_mapserver_rules.h" // mapserver::is_bridge: Lua events of the map servers
 #include "xrCoop/coop_limits.h" // limits::Pacer
@@ -346,20 +332,18 @@ bool read_event(PeerId from, Reader& r, PeerId& wire_origin, s32& target, std::s
 	return false;
 }
 
+// How long ago player `target` left this session, -1: this session did not see him leave.
+s64 left_ms(s32 target)
+{
+	const std::optional<u64> at = target > 0 && target < s32(kMaxPeerSlots) ? g_stats.peer_left_at[target] : std::nullopt;
+	return at && mgr().now_ms() >= *at ? s64(mgr().now_ms() - *at) : -1;
+}
+
 bool recently_left(s32 target)
 {
-	if (target <= 0 || target >= s32(kMaxPeerSlots))
-	{
-		return false;
-	}
-	const auto& left_at = g_stats.peer_left_at[target];
-	if (!left_at)
-	{
-		return false;
-	}
-	constexpr u64 kRecentDepartureMs = 1000;
-	const u64 now_ms = mgr().now_ms();
-	return now_ms >= *left_at && now_ms - *left_at < kRecentDepartureMs;
+	constexpr s64 kRecentDepartureMs = 1000;
+	const s64 ms = left_ms(target);
+	return ms >= 0 && ms < kRecentDepartureMs;
 }
 
 // The world server (the host's process): a player's event. The host player's comes from peer 0 over the internal
@@ -905,16 +889,22 @@ int translate_id(lua_State* L, Translate translate)
 int l_to_host_id(lua_State* L) { return translate_id(L, join::to_host); }
 int l_to_local_id(lua_State* L) { return translate_id(L, join::to_local); }
 
-int send_fail(lua_State* L, const char* why, PeerId recent_departure = kHostPeer, const char* event = nullptr)
+// absent: the player `event` went to, not here (the line says how long ago he left: a script kept his address, or never).
+int send_fail(lua_State* L, const char* why, PeerId recent_departure = kHostPeer, const char* event = nullptr, s32 absent = 0)
 {
 	++g_stats.send_rejected;
+	const bool line = lua_errors::line_allowed(g_stats.send_rejected - g_stats.send_recent_departure, kLogBurst);
 	if (recent_departure != kHostPeer)
 	{
 		++g_stats.send_recent_departure;
 		if (lua_errors::line_allowed(g_stats.send_recent_departure, kLogBurst))
 			::Msg("[coop] coop.send_event refused: player #%u recently left (%s)", recent_departure, event);
 	}
-	else if (lua_errors::line_allowed(g_stats.send_rejected - g_stats.send_recent_departure, kLogBurst))
+	else if (line && absent > 0 && left_ms(absent) >= 0)
+		::Msg("! [coop] coop.send_event '%s' to #%d refused: %s (he left %lld ms ago)", event, absent, why, left_ms(absent));
+	else if (line && absent > 0)
+		::Msg("! [coop] coop.send_event '%s' to #%d refused: %s (this session did not see him leave)", event, absent, why);
+	else if (line)
 		::Msg("! [coop] coop.send_event refused: %s", why);
 	lua_pushboolean(L, 0);
 	lua_pushstring(L, why);
@@ -983,11 +973,7 @@ int l_send_event(lua_State* L)
 	if (target != kTargetAll && !to_own_world && !to_map_server && !to_the_world && !mgr().session().peer(PeerId(target)))
 	{
 		// A queued Lua reply may outlive the recipient's slot. Retrying could address its next occupant.
-		if (recently_left(target))
-		{
-			return send_fail(L, "no such player", PeerId(target), name);
-		}
-		return send_fail(L, "no such player");
+		return send_fail(L, "no such player", recently_left(target) ? PeerId(target) : kHostPeer, name, target);
 	}
 	if (g_outbox.size() >= kMaxOutbox)
 		return send_fail(L, "send queue is full");
@@ -2080,23 +2066,7 @@ void register_raw(lua_State* L)
 		::Msg("! [coop] script namespace 'coop' was not created, Lua API unavailable");
 		return;
 	}
-	money::register_lua(L); // coop.money_give / money_grant / money_set / money_of / talk_lock_of
-	router::register_lua(L); // coop.route.of / runs / note / none_functions (scripts\coop_route.script)
-	syncapi::register_lua(L); // coop.sync.* (coop_sync_api.h)
-	game::register_lua(L); // coop.game.* (coop_game_settings.h)
-	join::register_lua(L); // transition wait: coop.transition() (coop_join.cpp, scripts\coop_hud_transition.script)
-	levels::register_lua(L); // coop.levels.*, coop.is_world_server / is_player / is_mirror (coop_levels.cpp)
-	register_layers_lua(L); // the layers' own tables: the server's srv.* (srv/coop_srv_script.cpp)
-	debug::register_lua(L); // coop.debug.* (coop_debug.h)
-	objects::register_lua(L); // coop.loop_path, coop.loop_path_rule (coop_objects.h)
-	voice::register_lua(L);
-	vehicles::register_lua(L); // coop.vehicle.status / exit (coop_vehicles.h)
-	progress::register_lua(L); // coop.progress.* (coop_progress.h)
-	items::register_lua(L); // coop.items.set_initial(id, t) (coop_initial_state.h)
-	player_touch::register_lua(L); // coop.player_touch_zones({id, ...}) (scripts\coop_transition_route.script)
-	checkpoints::register_lua(L); // coop.checkpoint.* (coop_checkpoints.h)
-	rest::register_lua(L); // coop.rest.* (coop_rest.h)
-	autosave::register_lua(L); // coop.autosave.* (coop_autosave.h): the Restore window, coop_saves.script
+	register_module_tables(L); // the tables of the other modules (coop_lua_tables.cpp)
 }
 } // namespace
 

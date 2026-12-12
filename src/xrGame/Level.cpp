@@ -63,6 +63,7 @@
 #include "alife_object_registry.h"
 
 #include "../xrEngine/frame_move_trace.h"
+#include "coop/coop_lua_heap_trace.inl"
 #include "coop/coop_level_prefetch.h" // coop: SPAWN_ANTIFREEZE prefetch thread life
 #include "xrCoop/coop_ids.h"
 #include "xrCoop/coop_spawn_order.h"
@@ -527,11 +528,10 @@ bool CLevel::PostponedSpawn(u16 id)
 void CLevel::SortSpawnEventsQueue()
 {
     using coop::spawn_order::Rank;
-    using namespace dx12::trace;
-    MoveCall wait(MovePart::SpawnSortWait);
+    dx12::trace::MoveCall wait(dx12::trace::MovePart::SpawnSortWait);
     xrSRWLockGuard guard(prefetch_lock);
     wait.Stop();
-    MoveCall sorting(MovePart::SpawnSort);
+    dx12::trace::MoveCall sorting(dx12::trace::MovePart::SpawnSort);
 
     // Keep the original lock boundary. A later delivery stays at the tail until ProcessSpawnEvents.
     intrusive_ptr<ProcessNetPacket> scratch;

@@ -9,6 +9,11 @@ namespace dx12::scene
 {
 using Microsoft::WRL::ComPtr;
 HRESULT StagedImage::Assign(const void* data, size_t length, UINT lod)
+{
+    return Prepare(data, length, lod, true);
+}
+
+HRESULT StagedImage::Prepare(const void* data, size_t length, UINT lod, bool retainDds)
 try
 {
     UINT width{}, height{};
@@ -34,8 +39,11 @@ try
         hr = info.Inspect(data, length, 0, d);
         if (FAILED(hr)) return hr;
     }
-    const auto* p = static_cast<const unsigned char*>(data);
-    file.assign(p, p + length);
+    if (retainDds)
+    {
+        const auto* p = static_cast<const unsigned char*>(data);
+        file.assign(p, p + length);
+    }
     desc = {static_cast<UINT>(d.Width),
             d.Height,
             d.MipLevels,
@@ -85,17 +93,37 @@ HRESULT Images::Finish(HRESULT hr)
     return hr;
 }
 
+HRESULT Images::LoadImmediate(Resources& resources, const void* data, size_t length, UINT lod,
+    UINT64& bytes, Image** out)
+{
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    StagedImage source;
+    HRESULT hr = source.Prepare(data, length, lod, false);
+    if (FAILED(hr)) return hr;
+    // DDS upload copies each selected mip into fence-owned storage before returning.
+    // PNG decoding already owns its RGBA pixels.
+    hr = source.rgba ? Load(resources, source, out) : LoadDds(resources, data, length, source.skip, out);
+    if (SUCCEEDED(hr)) bytes = source.bytes;
+    return hr;
+}
+
 HRESULT Images::Load(Resources& resources, const StagedImage& source, Image** out)
 {
     if (!out) return E_POINTER;
     *out = nullptr;
     if (source.rgba)
         return Rgba(resources, source.desc.Width, source.desc.Height, source.file.data(), source.file.size(), out);
+    return LoadDds(resources, source.file.data(), source.file.size(), source.skip, out);
+}
+
+HRESULT Images::LoadDds(Resources& resources, const void* data, size_t length, UINT skip, Image** out)
+{
     std::lock_guard<std::mutex> guard(mutex);
     HRESULT hr = Begin(resources.recording);
     if (FAILED(hr)) return hr;
     native::Dds image;
-    hr = Finish(image.Load(uploads, source.file.data(), source.file.size(), source.skip));
+    hr = Finish(image.Load(uploads, data, length, skip));
     return FAILED(hr) ? hr : resources.Import(std::move(image), out);
 }
 

@@ -437,6 +437,8 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClInclude Include="coop/coop_hud_motion.h" />
+    <ClInclude Include="coop/coop_pip.h" />
+    <ClInclude Include="..\xrCoop\coop_pip_rules.h" />
     <ClInclude Include="coop\srv\coop_srv_layer.h" />
     <ClInclude Include="coop\srv\coop_srv_settings.h" />
     <ClInclude Include="coop\srv\coop_mapserver_stats.h" />
@@ -444,6 +446,7 @@
     <ClInclude Include="coop\coop_survival_state.h" />
     <ClInclude Include="coop\coop_story_impl.h" />
     <ClInclude Include="coop\coop_squad_members.h" />
+    <ClInclude Include="coop\coop_level_prefetch_types.h" />
     <ClInclude Include="coop\coop_spawn_commit.h" />
     <ClInclude Include="..\xrCoop\coop_spawn_commit_rules.h" />
     <ClInclude Include="coop\coop_requests_impl.h" />
@@ -458,6 +461,7 @@
     <ClInclude Include="coop\coop_vehicles.h" />
     <ClInclude Include="coop\coop_health_ledger.h" />
     <ClInclude Include="coop\coop_lua_errors.h" />
+    <ClInclude Include="coop\coop_lua_profile.h" />
     <ClInclude Include="coop\coop_debug.h" />
     <ClInclude Include="coop\srv\coop_dedicated.h" />
     <ClInclude Include="coop\coop_monster_fx.h" />
@@ -2150,6 +2154,7 @@
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="coop/coop_hud_motion.cpp" />
+    <ClCompile Include="coop/coop_pip.cpp" />
     <ClCompile Include="coop\srv\coop_squad_journal.cpp" />
     <ClCompile Include="coop\coop_trade_window_lua.cpp" />
     <ClCompile Include="coop\coop_trade_views.cpp" />
@@ -2191,6 +2196,7 @@
     <ClCompile Include="coop\srv\coop_srv_settings.cpp" />
     <ClCompile Include="coop\coop_health_ledger.cpp" />
     <ClCompile Include="coop\coop_lua_errors.cpp" />
+    <ClCompile Include="coop\coop_lua_profile.cpp" />
     <ClCompile Include="coop\coop_debug.cpp" />
     <ClCompile Include="coop\srv\coop_dedicated.cpp" />
     <ClCompile Include="coop\coop_monster_fx.cpp" />
@@ -2232,6 +2238,7 @@
     <ClCompile Include="coop\coop_dialog.cpp" />
     <ClCompile Include="coop\coop_story.cpp" />
     <ClCompile Include="coop\coop_script.cpp" />
+    <ClCompile Include="coop\coop_lua_tables.cpp" />
     <ClCompile Include="coop\coop_remote.cpp" />
     <ClCompile Include="coop\coop_player_touch.cpp" />
     <ClCompile Include="coop\coop_worldstate.cpp" />
@@ -4645,5 +4652,82 @@
     <ClCompile Include="coop\coop_voice.cpp" />
     <ClCompile Include="coop\coop_voice_lua.cpp" />
     <ClInclude Include="coop\coop_voice.h" />
+    <ClCompile Include="coop\coop_voice_denoise.cpp" />
+    <ClInclude Include="coop\coop_voice_denoise.h" />
+    <ClCompile Include="coop\coop_voice_relay.cpp" />
+    <ClCompile Include="coop\coop_voice_radio.cpp" />
+    <ClInclude Include="coop\coop_voice_parts.h" />
+    <ClCompile Include="coop\srv\coop_voice_radio_srv.cpp" />
+    <ClInclude Include="coop\srv\coop_voice_radio_srv.h" />
+    <ClCompile Include="$(SolutionDir)3rd party\rnnoise\src\celt_lpc.c">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <LanguageStandard_C>stdc11</LanguageStandard_C>
+      <AdditionalIncludeDirectories>$(SolutionDir)3rd party\rnnoise\include;$(SolutionDir)3rd party\rnnoise\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <PreprocessorDefinitions>_USE_MATH_DEFINES;DISABLE_DEBUG_FLOAT;OPUS_X86_MAY_HAVE_SSE;OPUS_X86_MAY_HAVE_SSE2;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <WarningLevel>Level1</WarningLevel>
+    </ClCompile>
+    <ClCompile Include="$(SolutionDir)3rd party\rnnoise\src\denoise.c">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <LanguageStandard_C>stdc11</LanguageStandard_C>
+      <AdditionalIncludeDirectories>$(SolutionDir)3rd party\rnnoise\include;$(SolutionDir)3rd party\rnnoise\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <PreprocessorDefinitions>_USE_MATH_DEFINES;DISABLE_DEBUG_FLOAT;OPUS_X86_MAY_HAVE_SSE;OPUS_X86_MAY_HAVE_SSE2;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <WarningLevel>Level1</WarningLevel>
+    </ClCompile>
+    <ClCompile Include="$(SolutionDir)3rd party\rnnoise\src\kiss_fft.c">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <LanguageStandard_C>stdc11</LanguageStandard_C>
+      <AdditionalIncludeDirectories>$(SolutionDir)3rd party\rnnoise\include;$(SolutionDir)3rd party\rnnoise\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <PreprocessorDefinitions>_USE_MATH_DEFINES;DISABLE_DEBUG_FLOAT;OPUS_X86_MAY_HAVE_SSE;OPUS_X86_MAY_HAVE_SSE2;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <WarningLevel>Level1</WarningLevel>
+    </ClCompile>
+    <ClCompile Include="$(SolutionDir)3rd party\rnnoise\src\nnet.c">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <LanguageStandard_C>stdc11</LanguageStandard_C>
+      <AdditionalIncludeDirectories>$(SolutionDir)3rd party\rnnoise\include;$(SolutionDir)3rd party\rnnoise\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <PreprocessorDefinitions>_USE_MATH_DEFINES;DISABLE_DEBUG_FLOAT;OPUS_X86_MAY_HAVE_SSE;OPUS_X86_MAY_HAVE_SSE2;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <WarningLevel>Level1</WarningLevel>
+    </ClCompile>
+    <ClCompile Include="$(SolutionDir)3rd party\rnnoise\src\nnet_default.c">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <LanguageStandard_C>stdc11</LanguageStandard_C>
+      <AdditionalIncludeDirectories>$(SolutionDir)3rd party\rnnoise\include;$(SolutionDir)3rd party\rnnoise\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <PreprocessorDefinitions>_USE_MATH_DEFINES;DISABLE_DEBUG_FLOAT;OPUS_X86_MAY_HAVE_SSE;OPUS_X86_MAY_HAVE_SSE2;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <WarningLevel>Level1</WarningLevel>
+    </ClCompile>
+    <ClCompile Include="$(SolutionDir)3rd party\rnnoise\src\parse_lpcnet_weights.c">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <LanguageStandard_C>stdc11</LanguageStandard_C>
+      <AdditionalIncludeDirectories>$(SolutionDir)3rd party\rnnoise\include;$(SolutionDir)3rd party\rnnoise\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <PreprocessorDefinitions>_USE_MATH_DEFINES;DISABLE_DEBUG_FLOAT;OPUS_X86_MAY_HAVE_SSE;OPUS_X86_MAY_HAVE_SSE2;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <WarningLevel>Level1</WarningLevel>
+    </ClCompile>
+    <ClCompile Include="$(SolutionDir)3rd party\rnnoise\src\pitch.c">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <LanguageStandard_C>stdc11</LanguageStandard_C>
+      <AdditionalIncludeDirectories>$(SolutionDir)3rd party\rnnoise\include;$(SolutionDir)3rd party\rnnoise\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <PreprocessorDefinitions>_USE_MATH_DEFINES;DISABLE_DEBUG_FLOAT;OPUS_X86_MAY_HAVE_SSE;OPUS_X86_MAY_HAVE_SSE2;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <WarningLevel>Level1</WarningLevel>
+    </ClCompile>
+    <ClCompile Include="$(SolutionDir)3rd party\rnnoise\src\rnn.c">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <LanguageStandard_C>stdc11</LanguageStandard_C>
+      <AdditionalIncludeDirectories>$(SolutionDir)3rd party\rnnoise\include;$(SolutionDir)3rd party\rnnoise\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <PreprocessorDefinitions>_USE_MATH_DEFINES;DISABLE_DEBUG_FLOAT;OPUS_X86_MAY_HAVE_SSE;OPUS_X86_MAY_HAVE_SSE2;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <WarningLevel>Level1</WarningLevel>
+    </ClCompile>
+    <ClCompile Include="$(SolutionDir)3rd party\rnnoise\src\rnnoise_data.c">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <LanguageStandard_C>stdc11</LanguageStandard_C>
+      <AdditionalIncludeDirectories>$(SolutionDir)3rd party\rnnoise\include;$(SolutionDir)3rd party\rnnoise\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <PreprocessorDefinitions>_USE_MATH_DEFINES;DISABLE_DEBUG_FLOAT;OPUS_X86_MAY_HAVE_SSE;OPUS_X86_MAY_HAVE_SSE2;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <WarningLevel>Level1</WarningLevel>
+    </ClCompile>
+    <ClCompile Include="$(SolutionDir)3rd party\rnnoise\src\rnnoise_tables.c">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <LanguageStandard_C>stdc11</LanguageStandard_C>
+      <AdditionalIncludeDirectories>$(SolutionDir)3rd party\rnnoise\include;$(SolutionDir)3rd party\rnnoise\src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <PreprocessorDefinitions>_USE_MATH_DEFINES;DISABLE_DEBUG_FLOAT;OPUS_X86_MAY_HAVE_SSE;OPUS_X86_MAY_HAVE_SSE2;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <WarningLevel>Level1</WarningLevel>
+    </ClCompile>
   </ItemGroup>
 </Project>

@@ -6,10 +6,11 @@
 // on the old level and has no ground of the new one. Single player puts the actor on the designer's point itself. On a
 // slope, at a wall or at a cliff the point beside it is in the air (a fall: a mod's body health
 // script gives a fall to a leg) or under the ground (the actor's feet in the hill: he drops through the level). The host marks such a character
-// (`placed = 1` in the [coop] block of its custom data, mark_placed); the client, once its new level graph is loaded
-// (alife_storage_manager.cpp, after the objects are registered), puts its actor on the ground with place(): its own point
-// when the AI map has ground under it within [-kMaxDrop, +kMaxRise], else the first of the host's ring around the level
-// changer's vertex that has, else that vertex. The host clears the mark when the player is in the world (WorldLoaded).
+// (`placed = 1` and the group's point of arrival `placed_at` in the [coop] block of its custom data, mark_placed); the client,
+// once its new level graph is loaded (alife_storage_manager.cpp, after the objects are registered), puts its actor on the
+// ground with place(): its own point when the AI map has ground under it within [-kMaxDrop, +kMaxRise], else the first of a
+// ring around the point of arrival that has, else that point (anchor_of). The host clears the mark when the player is in the
+// world (WorldLoaded).
 //
 // Health. The role swap gave the client's actor the health of its NPC proxy on the host (an unharmable stalker, 1.0) and
 // only after the client went live coop_equip.cpp client_restore_vitals set the player's own health: a drop of up to 0.95
@@ -103,7 +104,7 @@ inline bool on_ground(const Point& c, const Ground& ground, Point& out, float& g
 	return true;
 }
 
-// own: where the host put him; anchor: the level changer's point (the vertex the host gave him). See the header.
+// own: where the host put him; anchor: the point of arrival (anchor_of). See the header.
 inline Placed place(const Point& own, const Point& anchor, const Ground& ground)
 {
 	Placed p;
@@ -406,8 +407,64 @@ inline bool placed_by_host(const std::string& ini)
 	std::string v;
 	return checkpoint::ini_get(ini, "coop", "placed", v) && v == "1";
 }
-inline void mark_placed(std::string& ini) { checkpoint::ini_set(ini, "coop", "placed", "1"); }
-inline void clear_placed(std::string& ini) { checkpoint::ini_erase(ini, "coop", "placed"); }
+// The mark carries the group's point of arrival (`placed_at`): the point the host's actor goes to. The vertex the host gives
+// the character cannot stand for it: a trip of a script (a ChangeLevel) takes its vertex with level.vertex_id on the level it
+// leaves, a number of another AI map.
+inline void mark_placed(std::string& ini, const Point& at)
+{
+	checkpoint::ini_set(ini, "coop", "placed", "1");
+	char b[96];
+	std::snprintf(b, sizeof(b), "%.3f,%.3f,%.3f", at.x, at.y, at.z);
+	checkpoint::ini_set(ini, "coop", "placed_at", b);
+}
+inline bool placed_at(const std::string& ini, Point& at)
+{
+	std::string v;
+	Point p;
+	if (!checkpoint::ini_get(ini, "coop", "placed_at", v) || std::sscanf(v.c_str(), "%f,%f,%f", &p.x, &p.y, &p.z) != 3 ||
+	    !std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z))
+		return false;
+	at = p;
+	return true;
+}
+inline void clear_placed(std::string& ini)
+{
+	checkpoint::ini_erase(ini, "coop", "placed");
+	checkpoint::ini_erase(ini, "coop", "placed_at");
+}
+
+// What place() searches around: the point of arrival the mark carries, else the centre of the vertex he was given (a mark
+// without the point), else his own point.
+inline Point anchor_of(const std::string& ini, const Point& own, const Point* vertex_at)
+{
+	Point at;
+	if (placed_at(ini, at))
+		return at;
+	return vertex_at ? *vertex_at : own;
+}
+
+// --- which way he looks when he arrives
+//
+// The stock level change turns the actor to the exit's angles (CALifeUpdateManager::change_level: o_Angle = angles, then
+// o_torso.yaw = angles.y, o_torso.pitch = angles.x, roll 0). A player's character the host or the world server moves to the new
+// level gets the same: his actor takes its view and body from the character's o_torso and o_model in the role swap
+// (coop_join_swap.cpp), and a teleport moves only the place.
+struct Facing
+{
+	Point angles; // o_Angle
+	float model = 0.f; // o_model
+	float torso_yaw = 0.f, torso_pitch = 0.f, torso_roll = 0.f; // o_torso
+};
+
+inline Facing facing(const Point& angles)
+{
+	Facing f;
+	f.angles = angles;
+	f.model = angles.y;
+	f.torso_yaw = angles.y;
+	f.torso_pitch = angles.x;
+	return f;
+}
 
 // --- the journal of one transition
 

@@ -44,7 +44,7 @@ extern MagicBox3 MagicMinBox(int iQuantity, const Fvector* akPoint);
 #pragma warning(disable:4995)
 #include <malloc.h>
 #pragma warning(pop)
-#include <mutex>
+#include "../xrEngine/frame_move_trace.h"
 
 #ifdef DEBUG
 #	include "debug_renderer.h"
@@ -1061,9 +1061,7 @@ CScriptGameObject* CGameObject::lua_game_object() const
 	{
 		Msg("! you are trying to use a destroyed object [%i]", ID());
 		ai().script_engine().print_stack();
-		// coop: who still holds a destroyed object: the C++ stack for the first 3 hits after a player left a co-op
-		// session (coop::diag), not since the process started: single player and loads would spend them, and every stack
-		// stalls the thread that prints it
+		// Stack dumps stall this thread. Reserve the first three for stale references after a co-op disconnect.
 		if (coop::diag::take_destroyed_object_stack())
 		{
 			LogStackTrace("! [coop] C++ stack of the access to a destroyed object (first 3 hits after a player left):",
@@ -1112,7 +1110,7 @@ void CGameObject::shedule_Update(u32 dt)
 
 	// coop: a server's process without a window (g_dedicated_server) asks its mode first (binder_may_update)
 	if (!g_dedicated_server || coop::mode().binder_may_update(this))
-		CScriptBinder::shedule_Update(dt);
+		dx12::trace::ActorBinderDispatch(this, [&] { CScriptBinder::shedule_Update(dt); });
 }
 
 BOOL CGameObject::net_SaveRelevant()

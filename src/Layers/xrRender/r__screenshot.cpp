@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include "coop/device_output_mode.h"
 //#include "../../xrEngine/xr_effgamma.h"
 #include "xr_effgamma.h"
 #include "dxRenderDeviceRender.h"
@@ -43,7 +44,6 @@ IC void MouseRayFromPoint(Fvector& direction, int x, int y, Fmatrix& m_CamMat)
 #define SM_FOR_SEND_WIDTH 640
 #define SM_FOR_SEND_HEIGHT 480
 
-extern int ps_r4_hdr10_on;
 
 #ifdef RAYLINK_DX12
 #include "../xrRenderDX12/Screenshot.h"
@@ -53,7 +53,7 @@ extern int ps_r4_hdr10_on;
 void CRender::ScreenshotImpl(ScreenshotMode mode, LPCSTR name, CMemoryWriter* memory_writer)
 {
 	// demonized: Disable screenshots if HDR is enabled
-	if (ps_r4_hdr10_on) {
+	if (coop_render::hdr10_active(HW)) {
 		return;
 	}
 
@@ -231,10 +231,9 @@ void CRender::ScreenshotImpl(ScreenshotMode mode, LPCSTR name, CMemoryWriter* me
 
 		TGAdesc p;
 		p.format = IMG_24B;
-		const u32 side = Device.dwHeight;
-		p.scanlenght = side * 4;
-		p.width = side;
-		p.height = side;
+		p.scanlenght = Device.dwHeight * 4;
+		p.width = Device.dwHeight;
+		p.height = Device.dwHeight;
 		p.data = data;
 		p.maketga(*fs);
 		xr_free(data);
@@ -582,7 +581,7 @@ void DoAsyncScreenshot()
 void CRender::TakeScreenshot(LPCSTR path, Fvector2 dimensions, DxEncoding encoding)
 {
 	// demonized: Disable screenshots if HDR is enabled
-	if (ps_r4_hdr10_on) {
+	if (coop_render::hdr10_active(HW)) {
 		return;
 	}
 	if (!Device.b_is_Ready) return;

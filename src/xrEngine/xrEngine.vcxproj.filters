@@ -168,6 +168,24 @@
     <ClInclude Include="srv\coop_host_console.h">
       <Filter>main</Filter>
     </ClInclude>
+    <ClInclude Include="coop\coop_lens_view.h">
+      <Filter>main</Filter>
+    </ClInclude>
+    <ClInclude Include="coop\coop_console_port.h">
+      <Filter>main</Filter>
+    </ClInclude>
+    <ClInclude Include="coop\coop_perf_overlay.h">
+      <Filter>main</Filter>
+    </ClInclude>
+    <ClInclude Include="coop\coop_frame_pacing.h">
+      <Filter>main</Filter>
+    </ClInclude>
+    <ClInclude Include="coop\coop_hang_watchdog.h">
+      <Filter>main</Filter>
+    </ClInclude>
+    <ClInclude Include="coop\coop_stack_report.h">
+      <Filter>main</Filter>
+    </ClInclude>
     <ClInclude Include="_d3d_extensions.h">
       <Filter>General</Filter>
     </ClInclude>
@@ -520,6 +538,24 @@
       <Filter>main</Filter>
     </ClCompile>
     <ClCompile Include="srv\coop_host_console.cpp">
+      <Filter>main</Filter>
+    </ClCompile>
+    <ClCompile Include="coop\coop_lens_view.cpp">
+      <Filter>main</Filter>
+    </ClCompile>
+    <ClCompile Include="coop\coop_console_port.cpp">
+      <Filter>main</Filter>
+    </ClCompile>
+    <ClCompile Include="coop\coop_perf_overlay.cpp">
+      <Filter>main</Filter>
+    </ClCompile>
+    <ClCompile Include="coop\coop_frame_pacing.cpp">
+      <Filter>main</Filter>
+    </ClCompile>
+    <ClCompile Include="coop\coop_hang_watchdog.cpp">
+      <Filter>main</Filter>
+    </ClCompile>
+    <ClCompile Include="coop\coop_stack_report.cpp">
       <Filter>main</Filter>
     </ClCompile>
     <ClCompile Include="srv\coop_server_process.cpp">

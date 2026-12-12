@@ -12,6 +12,7 @@
 #include "coop_hud_text.h" // say_n: the host-silence line
 #include "coop_health_ledger.h"
 #include "coop_lua_errors.h"
+#include "coop_pip.h"
 #include "xrCoop/coop_content_rules.h"
 #include "xrCoop/coop_hash.h"
 #include "xrCoop/coop_link_hold.h"
@@ -19,6 +20,7 @@
 #include "xrCoop/coop_silence_pause.h"
 #include "xrCoop/coop_text.h"
 #include "../../xrCore/raylink_version.h" // build_id names the engine build
+#include "../../xrEngine/coop/coop_hang_watchdog.h" // blocking work excuses the standing frame
 
 #include <algorithm>
 #include <atomic>
@@ -117,20 +119,25 @@ void on_crash()
 		next();
 }
 
-// Main thread. Idempotent; leaves alone a handler someone installed after ours.
+// Main thread. Idempotent; leaves alone a handler someone installed after ours. Such a handler keeps ours as its next, so our
+// link stays in the middle of the chain when the session ends (on_crash then seals no active world): the next session finds
+// it still linked and links it no second time, which would make the chain a loop (on_crash -> that handler -> on_crash).
+bool g_crash_hook_linked = false;
 void install_crash_hook(bool on)
 {
-	if (on == (Debug.get_crashhandler() == &on_crash))
-		return;
 	if (on)
 	{
+		if (g_crash_hook_linked)
+			return;
 		g_next_crash_handler = Debug.get_crashhandler();
 		Debug.set_crashhandler(&on_crash);
+		g_crash_hook_linked = true;
 	}
-	else
+	else if (g_crash_hook_linked && Debug.get_crashhandler() == &on_crash)
 	{
 		Debug.set_crashhandler(g_next_crash_handler.load());
 		g_next_crash_handler = nullptr;
+		g_crash_hook_linked = false;
 	}
 }
 
@@ -461,6 +468,7 @@ const Manifest& Manager::manifest()
 	// Loose files in gamedata (addons). Name + size: cheap and catches different versions. A text file counts its size
 	// without CR (content::loose_entry): read ahead by the readers when its record is still current, else here, once per
 	// process.
+	on_blocking_work(); // reading the text files of gamedata on a slow disk can stand this frame for long
 	CTimer timer;
 	timer.Start();
 	start_text_sizes(); // nothing started them (a start in its first frame, a session not chosen in the co-op window): now
@@ -1074,10 +1082,12 @@ void Manager::print_status() const
 	sync::print_status();
 }
 
-// facade: GamePersistent pumps the manager at its frame hook.
+// facade: GamePersistent pumps the manager at its frame hook; the lens view of the weapon in the hands is asked for here, before the
+// frame renders, in every process and outside a session too.
 void on_frame()
 {
 	Manager::get().frame();
+	pip::frame();
 }
 
 // A quit with a session up ends the sessions here, with the engine and the log up, not in the Manager's static destructor inside
@@ -1099,8 +1109,11 @@ void on_app_end()
 	Manager::get().app_end();
 }
 
+// The stretch the link is held for also excuses the standing frame for the hang watchdog, in every process and with or without
+// a session (a single player's save, a server's load).
 void on_blocking_work()
 {
+	coop_hang_watchdog::blocking_work();
 	g_world_hold.arm();
 }
 

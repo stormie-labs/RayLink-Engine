@@ -42,10 +42,17 @@
 //              screen's new_game_map), empty or 1..64 of a-z A-Z 0-9 _ . -. Not a start of the world's faction: the faction's usual start.
 //   bare       0 | 1 | false | true: he chose to start with nothing (no items; the money as above). Absent: 0.
 //   An empty loadout with bare 0 is no choice: he gets the window at his first join, as a world made without a loadout.
+// [balance] (optional, once): the party balance of the world (coop_game_balance.script; the record's field `balance`). Without it, or
+// with mode off, the world has none.
+//   mode       off | fixed | auto. Required in the section.
+//   <name>     a factor of the balance: name 1..64 of a-z 0-9 _ (the game knows which: "<category>_fixed", "<category>_step"), the value
+//              a number 0..kMaxBalanceValue written as digits with at most one fraction digit ("1.5"). At most kMaxBalanceKeys of them.
+//              The game bounds each by its kind and drops a name it does not know.
 //
 // Refused (the whole file, the server does not start the world and says "@rl error bad_args ..."): a broken line, a key or a section that
-// is known and given twice, a known key with a value outside its limits, no [world] or no faction, a file or a line too long, too many values.
-// Ignored: unknown sections with all their lines, unknown keys in the three known sections.
+// is known and given twice, a known key with a value outside its limits, no [world] or no faction, a file or a line too long, too many values,
+// a [balance] without mode.
+// Ignored: unknown sections with all their lines, unknown keys in [world] and [creator].
 #pragma once
 
 #include <cstddef>
@@ -76,6 +83,8 @@ constexpr size_t kMaxLoadout = 64;
 static_assert(kMaxLoadout == CharChoiceMsg::kMaxBuy, "a loadout of the staging file fits one choice");
 constexpr int64_t kMaxMoney = 10000000;
 constexpr int kMaxPreset = 3; // difficulty, economy: 1..3
+constexpr size_t kMaxBalanceKeys = 64;
+constexpr int kMaxBalanceValue = 100; // the game's own bounds are tighter (coop_game_balance.script ranges)
 
 enum class Flag : int8_t
 {
@@ -112,12 +121,20 @@ struct Creator
 	}
 };
 
+struct Balance
+{
+	std::string mode; // empty: the file has no [balance]
+	std::vector<std::pair<std::string, double>> factors; // in the order of the file, no name twice
+	bool operator==(const Balance& o) const { return mode == o.mode && factors == o.factors; }
+};
+
 struct Stage
 {
 	World world;
 	std::vector<std::pair<std::string, std::string>> values; // in the order of the file, no key twice
 	Creator creator;
-	bool operator==(const Stage& o) const { return world == o.world && values == o.values && creator == o.creator; }
+	Balance balance;
+	bool operator==(const Stage& o) const { return world == o.world && values == o.values && creator == o.creator && balance == o.balance; }
 };
 
 namespace detail
@@ -188,6 +205,38 @@ inline bool value_key(const std::string& k)
 	return s == 'o' || s == 'm' || s == 'c' || s == 'g' || s == 'e' || s == 's';
 }
 
+// A factor's name: 1..kMaxWord of a-z 0-9 _.
+inline bool factor_name(const std::string& s)
+{
+	if (s.empty() || s.size() > kMaxWord)
+		return false;
+	for (char c : s)
+		if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'))
+			return false;
+	return true;
+}
+
+// A factor's value: digits, then at most ".<digit>"; 0..kMaxBalanceValue.
+inline bool factor_value(const std::string& v, double& out)
+{
+	const size_t dot = v.find('.');
+	const std::string whole_part = v.substr(0, dot);
+	int64_t n = 0;
+	if (!whole(whole_part, kMaxBalanceValue, n))
+		return false;
+	int tenth = 0;
+	if (dot != std::string::npos)
+	{
+		if (v.size() != dot + 2 || v[dot + 1] < '0' || v[dot + 1] > '9')
+			return false;
+		tenth = v[dot + 1] - '0';
+		if (n == kMaxBalanceValue && tenth > 0)
+			return false;
+	}
+	out = double(n) + tenth / 10.0;
+	return true;
+}
+
 inline std::string at_line(size_t n, const std::string& what) { return "line " + std::to_string(n) + ": " + what; }
 } // namespace detail
 
@@ -207,9 +256,10 @@ inline bool parse(const std::string& text, Stage& out, std::string& why)
 		World,
 		Values,
 		Creator,
+		Balance,
 		Other,
 	} sec = Sec::None;
-	bool had_world = false, had_values = false;
+	bool had_world = false, had_values = false, had_balance = false;
 	std::set<std::string> keys; // of the current known section
 	std::set<std::string> value_keys;
 	size_t pos = (text.compare(0, 3, "\xEF\xBB\xBF") == 0) ? 3 : 0;
@@ -248,6 +298,8 @@ inline bool parse(const std::string& text, Stage& out, std::string& why)
 				next = Sec::Values, seen = &had_values;
 			else if (name == "creator")
 				next = Sec::Creator, seen = &s.creator.present;
+			else if (name == "balance")
+				next = Sec::Balance, seen = &had_balance;
 			if (seen)
 			{
 				if (*seen)
@@ -256,6 +308,11 @@ inline bool parse(const std::string& text, Stage& out, std::string& why)
 					return false;
 				}
 				*seen = true;
+			}
+			if (sec == Sec::Balance && s.balance.mode.empty())
+			{
+				why = at_line(n, "[balance] has no mode");
+				return false;
 			}
 			sec = next;
 			keys.clear();
@@ -305,6 +362,38 @@ inline bool parse(const std::string& text, Stage& out, std::string& why)
 				return false;
 			}
 			s.values.emplace_back(key, value);
+			continue;
+		}
+		if (sec == Sec::Balance)
+		{
+			if (!keys.insert(key).second)
+			{
+				why = at_line(n, "[balance] " + key + " twice");
+				return false;
+			}
+			if (key == "mode")
+			{
+				if (value != "off" && value != "fixed" && value != "auto")
+				{
+					why = at_line(n, "[balance] mode: '" + value.substr(0, 64) + "' is not off, fixed or auto");
+					return false;
+				}
+				s.balance.mode = value;
+				continue;
+			}
+			double f = 0;
+			if (!factor_name(key) || !factor_value(value, f))
+			{
+				why = at_line(n, "[balance] " + key.substr(0, 64) + ": not a factor name and a number 0.." +
+				    std::to_string(kMaxBalanceValue) + " in tenths");
+				return false;
+			}
+			if (s.balance.factors.size() >= kMaxBalanceKeys)
+			{
+				why = at_line(n, "[balance] has more than " + std::to_string(kMaxBalanceKeys) + " factors");
+				return false;
+			}
+			s.balance.factors.emplace_back(key, f);
 			continue;
 		}
 		const bool world = sec == Sec::World;
@@ -388,6 +477,11 @@ inline bool parse(const std::string& text, Stage& out, std::string& why)
 		why = "no [world] section";
 		return false;
 	}
+	if (had_balance && s.balance.mode.empty())
+	{
+		why = "[balance] has no mode";
+		return false;
+	}
 	if (s.world.faction.empty())
 	{
 		why = "[world] has no faction";
@@ -437,6 +531,15 @@ inline std::string write(const Stage& s)
 		o += "money = " + std::to_string(s.creator.money) + "\n";
 		o += "map = " + s.creator.map + "\n";
 		o += std::string("bare = ") + (s.creator.bare ? "1" : "0") + "\n";
+	}
+	if (!s.balance.mode.empty())
+	{
+		o += "\n[balance]\nmode = " + s.balance.mode + "\n";
+		for (const auto& f : s.balance.factors)
+		{
+			const int tenths = int(f.second * 10 + 0.5);
+			o += f.first + " = " + std::to_string(tenths / 10) + (tenths % 10 ? "." + std::to_string(tenths % 10) : "") + "\n";
+		}
 	}
 	return o;
 }

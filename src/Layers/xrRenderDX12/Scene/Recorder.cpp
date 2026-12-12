@@ -1,4 +1,5 @@
 #include "Recorder.h"
+#include "../PipelineTimings.h"
 #include <dxgi1_4.h>
 #include <new>
 
@@ -9,7 +10,7 @@ Recorder::~Recorder()
     if (List()) Discard();
 }
 
-HRESULT Recorder::Initialize(ID3D12Device* owner, ID3D12CommandQueue* direct, UINT slots)
+HRESULT Recorder::Initialize(ID3D12Device* owner, ID3D12CommandQueue* direct, UINT slots, const char* store)
 try
 {
     if (!owner || !direct || !slots || slots > DXGI_MAX_SWAP_CHAIN_BUFFERS) return E_INVALIDARG;
@@ -17,7 +18,7 @@ try
     auto next = std::make_unique<Slot[]>(slots);
     HRESULT hr = frames.Initialize(owner, direct, slots);
     if (FAILED(hr)) return hr;
-    hr = pipelines.Initialize(owner);
+    hr = pipelines.Initialize(owner, store);
     if (FAILED(hr)) return hr;
     for (UINT i = 0; i < slots; ++i)
     {
@@ -58,6 +59,7 @@ try
     auto& slot = bindings[index];
     if (slot.used == slot.extra.size())
     {
+        pipeline_time::Timer growth{pipeline_time::stats.heaps};
         auto next = std::make_unique<native::Bindings>();
         const HRESULT hr = next->Initialize(Device());
         if (FAILED(hr)) return hr;

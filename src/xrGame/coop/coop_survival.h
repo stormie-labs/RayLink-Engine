@@ -217,10 +217,18 @@ void host_stash_over(u16 character, bool things_stay);
 
 // --- engine hooks ---
 
-// CActorCondition::UpdateCondition, first line and right after inherited::UpdateCondition().
-// In a live session a lethal health value becomes the Wounded state; while down health stays pinned.
+// Where CActorCondition::UpdateCondition calls the hook.
+enum class ConditionStep : u8
+{
+	Start, // first line: the health as written straight into it since the last update (a script's health = v, set_health_ex)
+	Update, // right after inherited::UpdateCondition(): the update's own change (hits, change_health, bleeding, restore)
+};
+// CActorCondition::UpdateCondition, first line (Start) and right after inherited::UpdateCondition() (Update).
+// In a live session a lethal health value becomes the Wounded state; while down health stays pinned, and only the loss of an
+// Update shortens the bleed-out: a value written straight into the health of a player who is already down is a kill of him,
+// and a kill of a down player takes nothing (intercept_actor_kill).
 // May run on the GameThread worker: it only touches the condition and atomics.
-void actor_condition_hook(CActorCondition& c);
+void actor_condition_hook(CActorCondition& c, ConditionStep at);
 // CActorCondition::UpdateCondition: true in a live session (the single-player death effector would end
 // in health -1 and the stock game-over flow).
 bool suppress_death_effector();

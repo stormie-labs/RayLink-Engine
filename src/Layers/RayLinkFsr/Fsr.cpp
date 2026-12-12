@@ -236,6 +236,34 @@ bool spatial(RenderTargetView* target)
     return ok(ctx->Status(), "Temporal fullscreen draw failed");
 }
 
+// The viewport's far edge stays inside D3D12_VIEWPORT_BOUNDS_MAX.
+constexpr float kViewportBound = 32767.f;
+}
+
+bool StretchCentred(ShaderResourceView* source, RenderTargetView* target, unsigned width, unsigned height, float scale)
+{
+    if (FAILED(s.fault) || !s.effects || !source || !target || !width || !height || !(scale > 0.f)) return false;
+    // A view bigger than the target is cropped to it: past the viewport bounds the scale stops at the bound.
+    const float largest = float(width > height ? width : height);
+    scale = (std::min)(scale, 2.f * kViewportBound / largest - 1.f);
+    const float w = float(width) * scale, h = float(height) * scale;
+    auto* ctx = s.effects.get();
+    ctx->ClearState();
+    D3D11_VIEWPORT viewport{(float(width) - w) * 0.5f, (float(height) - h) * 0.5f, w, h, 0, 1};
+    ctx->RSSetViewports(1, &viewport);
+    ctx->OMSetRenderTargets(1, &target, nullptr);
+    ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ctx->VSSetShader(s.vertex.Get(), nullptr, 0);
+    ctx->PSSetShader(s.pixel.Get(), nullptr, 0);
+    ctx->PSSetShaderResources(1, 1, &source);
+    ctx->PSSetSamplers(0, 1, s.linear.GetAddressOf());
+    ctx->Draw(3, 0);
+    ctx->ClearState();
+    return ok(ctx->Status(), "Centred stretch failed");
+}
+
+namespace
+{
 MotionCamera cameraInputs()
 {
     auto* skin = SkinMotion::Finish();
@@ -679,6 +707,12 @@ bool Resolve(RenderTargetView* display, bool temporal)
     if (s.failed) upscaleActive = Off;
     s.history = false;
     return SUCCEEDED(disableGeneration()) && spatial(display);
+}
+
+bool ResolveSideView(RenderTargetView* display)
+{
+    if (FAILED(s.fault) || !display || !s.effects) return false;
+    return spatial(display);
 }
 
 bool ResolveDepth(DepthStencilView* display, bool sceneRendered)

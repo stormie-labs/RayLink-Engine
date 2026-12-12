@@ -50,6 +50,24 @@ constexpr Action decide(Result result, bool advertised)
 	return Action::Ignore;
 }
 
+// What the rollback of a squad does to it. An online squad goes offline by its stock path, and is published offline if it was
+// published online. One that is offline already was switched by someone else meanwhile (the stock switch publishes its own
+// offline): the stock path would assert m_bOnline, so it is left as it is.
+enum class Undo : uint8_t { None, Offline, OfflineAndPublish, AlreadyOffline };
+
+constexpr Undo undo_of(Action action, bool online)
+{
+	if (action != Action::Rollback && action != Action::RollbackAndPublishOffline)
+	{
+		return Undo::None;
+	}
+	if (!online)
+	{
+		return Undo::AlreadyOffline;
+	}
+	return action == Action::RollbackAndPublishOffline ? Undo::OfflineAndPublish : Undo::Offline;
+}
+
 constexpr bool tracks(bool session, bool decides_here, bool applying_remote, bool mirror_body = false)
 {
 	return session && (mirror_body || (decides_here && !applying_remote));
@@ -70,6 +88,7 @@ enum class Why : uint8_t
 	Dropped,      // the local spawn queue dropped the packet before net_Spawn (its object or holder went offline)
 	Timeout,      // the local level did not answer in time
 	Lost,         // a body was made, but no game object of it is here when the attempt is decided
+	Offline,      // a member with no attempt is offline inside its online squad: it was switched offline alone
 };
 
 constexpr const char* why_text(Why why)
@@ -82,9 +101,17 @@ constexpr const char* why_text(Why why)
 	case Why::Dropped: return "dropped before spawn";
 	case Why::Timeout: return "no local answer in time";
 	case Why::Lost: return "body gone";
+	case Why::Offline: return "taken offline alone";
 	case Why::None: break;
 	}
 	return "unknown";
+}
+
+// The cause of a missing body that no attempt of its own explains: its object went, or it is offline (a member switched offline
+// alone after its squad's switch brought it online).
+constexpr Why missing_body(bool online)
+{
+	return online ? Why::Lost : Why::Offline;
 }
 
 // A bound squad is published whole or not at all, but the bodies that came are not thrown away for one that did not: a member
@@ -111,4 +138,40 @@ constexpr SquadStep squad_step(bool waiting, uint32_t failed, uint32_t spent, ui
 	}
 	return failed && came && !spent ? SquadStep::Retry : SquadStep::Commit;
 }
+
+// A squad whose switch rolled back waits before its next one, twice as long after each rollback of the run, up to kHoldMaxMs: a
+// cause that keeps a member without a body cannot turn the switch into a loop of spawns and lines. The first rollback of a run is
+// said, the rest are counted; a published switch ends the run, and the session's reset forgets every run.
+constexpr uint64_t kHoldFirstMs = 1000;
+constexpr uint64_t kHoldMaxMs = 60000;
+constexpr uint32_t kHeldSquadsMax = 256; // squads in a run at once; one more is not held, and that is said
+
+constexpr uint64_t hold_ms(uint32_t rollbacks)
+{
+	uint64_t ms = rollbacks ? kHoldFirstMs : 0;
+	for (uint32_t i = 1; i < rollbacks && ms < kHoldMaxMs; ++i)
+	{
+		ms *= 2;
+	}
+	return ms < kHoldMaxMs ? ms : kHoldMaxMs;
+}
+
+struct Hold
+{
+	uint32_t rollbacks = 0; // of this run, in a row
+	uint64_t until = 0;     // the squad's next switch waits until then
+
+	bool holds(uint64_t now) const { return rollbacks && now < until; }
+
+	// One more rollback of the run at `now`. True: the first of its run, the one that is said.
+	bool rolled_back(uint64_t now)
+	{
+		if (rollbacks != UINT32_MAX)
+		{
+			++rollbacks;
+		}
+		until = now + hold_ms(rollbacks);
+		return rollbacks == 1;
+	}
+};
 }

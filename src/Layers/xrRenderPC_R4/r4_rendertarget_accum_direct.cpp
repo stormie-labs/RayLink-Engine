@@ -208,7 +208,7 @@ void CRenderTarget::accum_direct(u32 sub_phase)
 			clamp(w_speed, 0.1f, 1.0f);
 			Fvector normal;
 			normal.setHP(-w_dir, 0);
-			w_shift -= 0.005f * w_speed * Device.fTimeDelta;
+			if (!coop::lens_view::drawing()) w_shift -= 0.005f * w_speed * Device.fTimeDelta; // coop: the clouds move with the main view alone
 			Fvector position;
 			position.set(0, 0, 0);
 			m_xform.build_camera_dir(position, direction, normal);
@@ -521,7 +521,7 @@ void CRenderTarget::accum_direct_cascade(u32 sub_phase, Fmatrix& xform, Fmatrix&
 			clamp(w_speed, 0.1f, 1.0f);
 			Fvector normal;
 			normal.setHP(-w_dir, 0);
-			w_shift -= 0.005f * w_speed * Device.fTimeDelta;
+			if (!coop::lens_view::drawing()) w_shift -= 0.005f * w_speed * Device.fTimeDelta; // coop: the clouds move with the main view alone
 			Fvector position;
 			position.set(0, 0, 0);
 			m_xform.build_camera_dir(position, direction, normal);

@@ -2,9 +2,7 @@
 
 #include "../xrRender/ColorMapManager.h"
 #include "../xrRender/light_db.h"
-#ifdef RAYLINK_DX12
-#include "../xrRenderDX12/LightingState.h"
-#endif
+#include "../xrRender/coop/render_target_state.h" // coop: scene and lighting histories follow the render target lifetime
 class light;
 
 //#define DU_SPHERE_NUMVERTEX 92
@@ -128,6 +126,7 @@ public:
 	resptr_core<CRT, resptrcode_crt> rt_Generic_temp;
 
 	ref_rt rt_secondVP;	// 32bit		(r,g,b,a) --//#SM+#-- +SecondVP+
+	coop_render::lens_scene::Scene coop_lens; // coop: the lens view's scene colour, sampled by the main view's scope lenses
 
 
 	ref_rt rt_fakescope;	// crookr fakescope
@@ -533,6 +532,7 @@ public:
 	//	Need to reset stencil only when marker overflows.
 	//	Don't clear when render for the first time
 	void reset_light_marker(bool bResetStencil = false);
+	friend struct coop_lens_marks; // coop: the lens pass holds the frame's marks and adaptation steps and hands them back (xrRender/coop/lens_pass.h)
 	void increment_light_marker();
 
 	void DoAsyncScreenshot();

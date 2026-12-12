@@ -46,7 +46,7 @@ constexpr size_t kMaxTargetRx = 256;
 } // namespace
 
 xr_map<u16, TargetRx> g_target_rx;
-xr_map<u16, u64> g_target_unknown_logged; // host id -> logged at
+xr_map<u16, task_target::UnknownSeen> g_target_unknown_logged; // host id -> when it was asked for, when "!" was logged
 u64 g_target_unknown = 0; // places for a target this machine has no copy of
 
 namespace
@@ -177,14 +177,12 @@ void send_targets_to(PeerId to)
 
 namespace
 {
-// The host sends targets this machine may never use. Count them all and log once a minute per target used locally.
+// The host sends targets this machine may never use. Count them all; for a target used locally say once that it was asked for,
+// and with "!" once a minute while a later place still finds it unknown after the ask (task_target::unknown_line).
 void log_unknown_target(u16 host_id, u16 local, u64 now)
 {
 	++g_target_unknown;
 	if (local == kNoId || !world_up())
-		return;
-	const auto it = g_target_unknown_logged.find(host_id);
-	if (it != g_target_unknown_logged.end() && !task_target::log_due(it->second, now))
 		return;
 	const CGameTask* by = nullptr;
 	for (const SGameTaskKey& k : Level().GameTaskManager().GetGameTasks())
@@ -196,11 +194,22 @@ void log_unknown_target(u16 host_id, u16 local, u64 now)
 	if (!by)
 		return;
 
-	if (it == g_target_unknown_logged.end() && g_target_unknown_logged.size() >= kMaxTargetRx)
+	if (g_target_unknown_logged.size() >= kMaxTargetRx && g_target_unknown_logged.find(host_id) == g_target_unknown_logged.end())
 		g_target_unknown_logged.clear();
-	g_target_unknown_logged[host_id] = now;
-	::Msg("! [coop] story: task target %u of the host (task '%s') is unknown here: its spot has no place on this machine "
-		  "(%llu such places so far)", host_id, cs(by->m_ID), g_target_unknown);
+	task_target::UnknownSeen& seen = g_target_unknown_logged[host_id];
+	switch (task_target::unknown_line(seen, now))
+	{
+	case task_target::UnknownLine::None: return;
+	case task_target::UnknownLine::Asked:
+		::Msg("[coop] story: task target %u of the host (task '%s') is unknown here: asked the host for it (%llu such places "
+			  "so far)", host_id, cs(by->m_ID), g_target_unknown);
+		return;
+	case task_target::UnknownLine::StillUnknown:
+		::Msg("! [coop] story: task target %u of the host (task '%s') is still unknown here %llu ms after it was asked for: its "
+			  "spot has no place on this machine (%llu such places so far)", host_id, cs(by->m_ID), now - seen.asked_at,
+			g_target_unknown);
+		return;
+	}
 }
 
 void note_target_rx(u16 host_id, task_target::Take take, u64 now)
@@ -247,6 +256,7 @@ void client_on_task_targets(Reader& r)
 			entities::client_ask_missing(local);
 			continue;
 		}
+		g_target_unknown_logged.erase(id); // known now: a later unknown spell is asked for anew
 		const bool offline = take == task_target::Take::Offline;
 		if (!offline && take != task_target::Take::Online)
 			continue; // the spot follows the game object / this machine's own update moves it

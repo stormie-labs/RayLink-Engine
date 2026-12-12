@@ -7,10 +7,7 @@ namespace dx12::trace
 {
 inline void Save()
 {
-    constexpr const char* passes[] = {"opaque", "details", "sun", "lights", "combine",
-        "lighting", "reflections", "atmosphere", "blur", "final", "ambient", "indirect",
-        "water", "contact", "local_contact", "aa", "post"};
-    static_assert(sizeof(passes) / sizeof(*passes) == unsigned(native::Pass::Count));
+    const auto& passes = native::pass_names;
     LARGE_INTEGER frequency;
     QueryPerformanceFrequency(&frequency);
     string_path name, path;
@@ -33,8 +30,11 @@ inline void Save()
           ",opaque_draw_commands,opaque_target_prepares,opaque_target_binds,opaque_pso_selects,opaque_pso_binds", file);
     sun_work::Header(file);
     fputs(",lua_gc_steps,lua_gc_steps_us,lua_gc_step_max_us", file);
+    fputs(",lua_gc_peak_start,lua_gc_peak_end,lua_gc_peak_step"
+          ",lua_gc_cycle_start,lua_gc_cycle_end,lua_gc_cycle_bytes", file);
     sun_work::PacketHeader(file);
-    fputs(",move_client_receive_us,move_game_events_us,move_spawn_events_us,move_level_inherited_us,move_spawn_sort_wait_us,move_spawn_sort_us", file);
+    fputs(",move_client_receive_us,move_game_events_us,move_spawn_events_us,move_level_inherited_us,move_spawn_sort_wait_us,move_spawn_sort_us,move_objects_us,move_scheduler_us", file);
+    fputs(",move_scheduler_actor_rest_us,move_scheduler_actor_binder_dispatch_us,move_scheduler_other_us", file);
     fputc('\n', file);
     for (unsigned i = 0; i < capacity; ++i)
     {
@@ -58,6 +58,8 @@ inline void Save()
         sun_work::Write(file, row.sun);
         const double tickUs = 1000000. / frequency.QuadPart;
         fprintf(file, ",%llu,%.0f,%.0f", row.luaSteps, row.luaTicks * tickUs, row.luaLongest * tickUs);
+        fprintf(file, ",%llu,%llu,%llu,%llu,%llu,%lld", row.luaPeakStart, row.luaPeakEnd,
+            row.luaPeakStep, row.luaCycleStart, row.luaCycleEnd, row.luaCycleBytes);
         sun_work::WritePackets(file, row.sun);
         for (const auto& part : row.move)
             fprintf(file, ",%.0f", part.measured ? part.ticks * tickUs : -1.);

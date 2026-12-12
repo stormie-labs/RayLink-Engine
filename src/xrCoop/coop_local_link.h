@@ -68,6 +68,7 @@ inline constexpr Msg kLinkMessages[] = {
 	Msg::LoadWait, Msg::LoadReady, // coop_join: the simultaneous load
 	// The server's debug reaches the host player as every client (docs/DEBUG_DESIGN.md §B.3); his half sets his flags
 	Msg::VoiceFrame, Msg::VoiceAudio, // the host player uses the same voice handlers as every player
+	Msg::VoiceRadioState, Msg::VoiceRadioSync, // and says the radio in his hands as every player
 	Msg::DebugState, // coop_debug
 };
 

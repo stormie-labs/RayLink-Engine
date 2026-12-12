@@ -8,6 +8,7 @@
 #include "../xrRender/SkeletonCustom.h"
 #include "SceneSkin.h"
 #include "SkinMotion.h"
+#include "../../xrEngine/coop/coop_lens_view.h"
 
 namespace RayLinkFsr
 {
@@ -121,7 +122,8 @@ void BeginScene(bool temporal)
     RImplementation.rmNormal();
     temporalScene = temporal && !Device.m_SecondViewport.IsSVPFrame();
     jitterX = jitterY = 0;
-    if (!temporal) return;
+    // The lens view draws inside the frame before the main camera: no jitter, no provider frame, the main history stays.
+    if (!temporal || coop::lens_view::drawing()) return;
     Camera camera{};
     memcpy(camera.viewProjection, &Device.mFullTransform, sizeof(camera.viewProjection));
     memcpy(camera.projection, &Device.mProject, sizeof(camera.projection));
@@ -161,7 +163,8 @@ void EndScene(bool temporal)
     if (!scene) return;
     selectDisplay();
     RCache.set_xform_project(Device.mProject);
-    if (!Resolve(HW.pBaseRT, temporal)) log("Could not resolve scene to the display");
+    const bool resolved = coop::lens_view::drawing() ? ResolveSideView(HW.pBaseRT) : Resolve(HW.pBaseRT, temporal);
+    if (!resolved) log("Could not resolve scene to the display");
     if (!ResolveDepth(HW.pBaseZB, temporal)) log("Could not restore display depth");
 }
 }

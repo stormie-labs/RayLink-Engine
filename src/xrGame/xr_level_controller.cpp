@@ -118,7 +118,7 @@ _action actions[] = {
 	{"freelook", kFREELOOK, _both},
 	{"cam_autoaim", kCAM_AUTOAIM, _sp},
 	{"editor", kEDITOR, _both},
-	{"coop_voice_ptt", kCOOP_VOICE, _both},
+	{"coop_voice_ptt", kCOOP_VOICE, _both}, {"coop_radio_talk", kCOOP_RADIO_TALK, _both}, {"coop_radio_panel", kCOOP_RADIO_PANEL, _both}, // coop: voice keys
 	{NULL, kLASTACTION, _both}
 };
 

@@ -2,6 +2,7 @@
 #include "xrServer.h"
 #include "xrServer_Objects.h"
 #include "coop/coop_events.h"
+#include "coop/coop_debug.h"
 
 int g_Dump_Update_Read = 0;
 
@@ -35,14 +36,13 @@ void xrServer::Process_update(NET_Packet& P, ClientID sender)
 
 			if (g_Dump_Update_Read) Msg("* %s : %d - %d", E->name(), size, P.r_tell() - _pos);
 
-			// coop: on a co-op client a read that does not fit the chunk is skipped (logged once per id,
-			// the host asked for the object), never FATAL: the object that speaks for the id writes again next frame
-			if ((P.r_tell() - _pos) != size && coop::events::client_update_mismatch(E, P.r_tell() - _pos, size))
+			if ((P.r_tell() - _pos) != size && coop::events::client_update_mismatch(E, P.r_tell() - _pos, size)) // coop: a mirror skips it
 				P.r_seek(_pos + size);
 			else if ((P.r_tell() - _pos) != size)
 			{
 				string16 tmp;
 				CLSID2TEXT(E->m_tClassID, tmp);
+				coop::debug::log_update_misfit(E, P.r_tell() - _pos, size); // coop: which object wrote, which entity read
 				Debug.fatal(DEBUG_INFO,
 				            "Beer from the creator of '%s'; initiator: 0x%08x, r_tell() = %d, pos = %d, objectID = %d, size = %d",
 				            tmp,

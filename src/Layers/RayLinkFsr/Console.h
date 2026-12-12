@@ -24,6 +24,7 @@ public:
 #include "../xrRenderDX12/Device.h"
 #include "../xrRenderDX12/FrameTrace.h"
 #include "../xrRenderDX12/ComparisonCommands.h"
+#include "../xrRenderDX12/FrameLatency.h"
 class CCC_FrameProbe final : public IConsole_Command
 {
 public:
@@ -33,7 +34,9 @@ public:
     {
         if (g_dedicated_server) { Msg("* [frame-probe] unavailable on server"); return; }
         std::lock_guard<std::mutex> lock(dx12::compare::commands);
-        if (dx12::compare::Busy() || !dx12::trace::capture.Request()) { Msg("* [frame-probe] already running"); return; }
+        const bool series = !strcmp(Name(), "r4_frame_series");
+        if (dx12::compare::Busy() || !dx12::trace::capture.Request(series)) { Msg("* [frame-probe] already running"); return; }
+        if (series) { Msg("* [frame-series] requested 120 seconds"); return; }
         Msg("* [frame-probe] requested %u frames", dx12::trace::capacity);
     }
 };
@@ -61,6 +64,19 @@ public:
             t.waitUs, t.submitUs, t.presentUs, report.temporalWaitUs, report.proxyWaitUs);
         Msg("* DX12 GPU us (last completed per pass) scene batch %.0f, temporal %d",
             t.gpuBatchUs, report.temporalGpuUs);
+        Msg("* DX12 barriers (latest output, scene recorder): calls %llu, barriers %llu",
+            t.barrierCalls, t.barriers);
+        const auto& latency = dx12::latency::counters;
+        if (latency.attached)
+        {
+            const unsigned waits = latency.waits, timeouts = latency.timeouts;
+            Msg("* DX12 frame latency %u: waits %u, timeouts %u, pauses %u, failed %d, wait us last %.0f mean %.0f max %.0f",
+                latency.limit.load(), waits, timeouts, latency.pauses.load(), int(latency.failed.load()),
+                latency.lastUs.load(), waits + timeouts ? latency.totalUs.load() / (waits + timeouts) : 0.0,
+                latency.longestUs.load());
+        }
+        else
+            Msg("* DX12 frame latency: no waitable object, Present limits the queue");
         const auto& passes = report.passes;
         using dx12::native::Pass;
         if (passes.submission)
@@ -101,7 +117,9 @@ static void RegisterTemporalCommands()
     CMD3(CCC_ActiveEffect, "r4_reflex_active", &RayLinkFsr::reflexActive, RayLinkFsr::reflexModes);
 #ifdef RAYLINK_DX12
     CMD1(CCC_FrameTimes, "r4_frame_times");
+    CMD4(CCC_Integer, "r4_frame_latency", &dx12::latency::frames, 0, 3); // applied when the game starts again
     CMD1(CCC_FrameProbe, "r4_frame_probe");
+    CMD1(CCC_FrameProbe, "r4_frame_series");
     CMD1(CCC_FrameCompare, "r4_frame_compare");
     CMD4(CCC_EffectCapability, "r4_fg_wait_us", &RayLinkFsr::proxyWaitUs, 0, INT_MAX);
     CMD4(CCC_EffectCapability, "r4_temporal_gpu_us", &RayLinkFsr::temporalGpuUs, 0, INT_MAX);

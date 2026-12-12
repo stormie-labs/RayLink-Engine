@@ -282,6 +282,15 @@ bool host_may_give(const CSE_ALifeDynamicObject* e, LevelId level)
 
 namespace
 {
+// A creature online at a map server is online here too, as the stock add_online leaves one: without the offline path it walked
+// here. Kept, that path would place it (draw_level_position: a task target's place, coop_story_targets.cpp) between the game
+// vertices it had here, not at the place its map server reports (host_apply_state).
+void drop_offline_path(CSE_ALifeDynamicObject* e)
+{
+	if (CSE_ALifeMonsterAbstract* m = smart_cast<CSE_ALifeMonsterAbstract*>(e))
+		m->brain().on_switch_online();
+}
+
 void mark_object(CSE_ALifeDynamicObject* e)
 {
 	if (!e || e->m_bOnline)
@@ -291,8 +300,12 @@ void mark_object(CSE_ALifeDynamicObject* e)
 	if (CSE_ALifeOnlineOfflineGroup* g = smart_cast<CSE_ALifeOnlineOfflineGroup*>(e))
 		for (const auto& m : g->squad_members())
 			if (m.second)
+			{
 				m.second->m_bOnline = true; // members have no registries of their own, as in the stock switch_online
+				drop_offline_path(m.second);
+			}
 	e->m_bOnline = true;
+	drop_offline_path(e);
 	if (a.scheduled().object(id, true))
 		a.scheduled().remove(e);
 	// a squad that came as a packet may stand in no graph point

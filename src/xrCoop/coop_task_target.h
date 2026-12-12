@@ -83,5 +83,37 @@ inline Take take(const Here& h)
 // A target id the host sent and this machine does not have is logged once per kUnknownLogMs per id. last_at == 0: never.
 constexpr uint64_t kUnknownLogMs = 60000;
 inline bool log_due(uint64_t last_at, uint64_t now_ms) { return last_at == 0 || now_ms - last_at >= kUnknownLogMs; }
+
+// A target this machine has no copy of is asked for at once (one round trip), so its first sighting is no failure: that line
+// says it was asked for, without "!". The "!" line is for a target a later place of the host still finds unknown kAskAnswerMs
+// or more after the ask, once per kUnknownLogMs per id. A target that became known starts again (the caller drops its record).
+constexpr uint64_t kAskAnswerMs = 5000;
+
+enum class UnknownLine : uint8_t
+{
+	None,
+	Asked, // the first sighting: asked for
+	StillUnknown, // the ask brought no copy
+};
+
+struct UnknownSeen
+{
+	uint64_t asked_at = 0; // 0: not seen unknown yet
+	uint64_t still_logged_at = 0; // 0: no "!" line yet
+};
+
+inline UnknownLine unknown_line(UnknownSeen& seen, uint64_t now_ms)
+{
+	const uint64_t stamp = now_ms ? now_ms : 1;
+	if (seen.asked_at == 0)
+	{
+		seen.asked_at = stamp;
+		return UnknownLine::Asked;
+	}
+	if (now_ms < seen.asked_at || now_ms - seen.asked_at < kAskAnswerMs || !log_due(seen.still_logged_at, now_ms))
+		return UnknownLine::None;
+	seen.still_logged_at = stamp;
+	return UnknownLine::StillUnknown;
+}
 } // namespace task_target
 } // namespace coop

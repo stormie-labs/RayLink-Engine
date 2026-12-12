@@ -18,6 +18,8 @@
 #include "../../xrCore/profiler.h"
 #include "../../xrCore/ShaderSourceCRC.h"
 #include "ShaderCache.h"
+#include "../xrRender/coop/device_output_mode.h"
+#include "../xrRender/coop/device_output_server.h"
 #ifdef RAYLINK_DX12
 #include "ShaderAdapter.h"
 #include "../xrRenderDX12/PipelineLog.h"
@@ -218,14 +220,7 @@ void CRender::create()
 {
 	Device.seqFrame.Add(this,REG_PRIORITY_HIGH + 0x12345678);
 
-	// Anomaly Coop: a map server draws nothing (dx10HW.cpp, CreateHeadless), its user.ltx asks for nothing here. The fluid manager
-	// is off for more than memory: Resources->Create is null with g_dedicated_server and it dereferences the shaders it gets.
-	if (g_dedicated_server)
-	{
-		ps_r3_msaa = 0;
-		ps_r4_hdr10_on = 0;
-		ps_r2_ls_flags.set(R3FLAG_VOLUMETRIC_SMOKE, FALSE);
-	}
+	coop_render::configure_map_renderer();
 
 	Engine.External.SetSkinningMode();
 	m_MSAASample = -1;
@@ -425,7 +420,7 @@ void CRender::create()
 	o.dx10_sm4_1 = o.dx10_sm4_1 && (HW.FeatureLevel >= D3D_FEATURE_LEVEL_10_1);
 
 	// HDR10
-	o.dx11_hdr10 = !!ps_r4_hdr10_on;
+	o.dx11_hdr10 = coop_render::hdr10_active(HW);
 
 	//	MSAA option dependencies
 	o.dx10_msaa = ps_r3_msaa && !o.dx11_hdr10;
@@ -609,6 +604,8 @@ void CRender::reset_begin()
 
 void CRender::reset_end()
 {
+    // MSAA shader permutations survive reset. Keep their sample count until restart.
+    o.dx11_hdr10 = coop_render::hdr10_active(HW);
 	HWOCC.occq_create(occq_size);
 
 #ifdef RAYLINK_DX12

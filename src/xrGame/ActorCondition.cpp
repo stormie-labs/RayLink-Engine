@@ -202,7 +202,7 @@ void CActorCondition::UpdateCondition()
 	// coop: a client that is still loading the host's world (precache, the held screen)
 	if (coop::players::own_condition_held(this))
 		return;
-	coop::survival::actor_condition_hook(*this); // coop: in a session zero health means wounded, not dead
+	coop::survival::actor_condition_hook(*this, coop::survival::ConditionStep::Start); // coop: in a session zero health means wounded, not dead
 	float v_alcohol = IsSleeping() ? m_fV_AlcoholSleep : m_fV_Alcohol;
 	
 	if (psActorFlags.test(AF_GODMODE_RT))
@@ -311,7 +311,7 @@ void CActorCondition::UpdateCondition()
 	const float coop_ledger_was = GetHealth(); // coop: the health ledger, a diagnostic
 	inherited::UpdateCondition();
 	coop::health_ledger::condition_update(*this, coop_ledger_was);
-	coop::survival::actor_condition_hook(*this);
+	coop::survival::actor_condition_hook(*this, coop::survival::ConditionStep::Update);
 
 	if (IsGameTypeSingle())
 		UpdateTutorialThresholds();

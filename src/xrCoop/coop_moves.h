@@ -23,6 +23,12 @@ namespace coop
 {
 namespace moves
 {
+// Another move may have got there first, and a mod may veto an otherwise valid move. Both are ordinary answers.
+inline bool script_refusal_is_fault(bool already_moved, bool rule_refused)
+{
+	return !already_moved && !rule_refused;
+}
+
 // One side of a move: the inventory the item leaves (source) or goes to (destination), by its top owner.
 struct Side
 {
