@@ -387,6 +387,7 @@ HRESULT Present(IDXGISwapChain1* chain, UINT interval, UINT flags)
         }
         report.available = true;
         report.output = gpu->timings;
+        report.fenceWaits = frames.WaitTotals();
         report.treeInstances = gpu->treeInstances;
         report.treeDraws = gpu->treeDraws;
         gpu->treeInstances = gpu->treeDraws = 0;

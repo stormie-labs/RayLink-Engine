@@ -7,6 +7,12 @@
 namespace dx12::native
 {
 class Frames;
+struct TextureUpload
+{
+    const void* data;
+    size_t bytes, rowPitch, slicePitch;
+};
+
 namespace detail
 {
 // Stable across Texture moves and reattachment. Reuse snapshot capacity across frames.
@@ -56,9 +62,13 @@ public:
 
     // Frames retains both resources through the fence. Keep readback staging for ReadPixels.
     // The selected subresource remains COPY_DEST after Upload, COPY_SOURCE after Readback.
-    // Pitches are bytes. Zero slice pitch selects rowPitch * footprint row count.
+    // Pitches are bytes. One-row input may omit row pitch. Slice pitch is used
+    // for volume images, with zero selecting row pitch times footprint row count.
     HRESULT Upload(Frames&, UINT subresource, const void* data,
         size_t bytes, size_t rowPitch, size_t slicePitch, ID3D12Resource** staging);
+    // Upload every subresource in native order using one retained staging buffer.
+    // All pitches and lengths are checked before recording any copies.
+    HRESULT UploadAll(Frames&, const TextureUpload*, UINT count);
     HRESULT Readback(Frames&, UINT subresource, ID3D12Resource** staging);
     // After fence completion, pass the original texture's resolved GetDesc() and subresource.
     static HRESULT ReadPixels(ID3D12Resource* staging, const D3D12_RESOURCE_DESC& source,

@@ -394,7 +394,8 @@ try
                 return FAILED(reason) ? reason : DXGI_ERROR_WAS_STILL_DRAWING;
             }
             // A retry may arrive while unrelated commands are being recorded.
-            if (recording.Frames().CompletedSubmission() < m.pending) COPY_TRY(recording.Submit(true));
+            if (recording.Frames().CompletedSubmission() < m.pending)
+                COPY_TRY(recording.Submit(true, native::FenceWait::Readback));
             if (buffer)
             {
                 void* ptr{};

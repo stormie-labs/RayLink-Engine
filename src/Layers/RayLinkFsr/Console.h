@@ -77,6 +77,14 @@ public:
         }
         else
             Msg("* DX12 frame latency: no waitable object, Present limits the queue");
+        using dx12::native::FenceWait;
+        const auto& reuse = report.fenceWaits.For(FenceWait::Allocator);
+        const auto& readback = report.fenceWaits.For(FenceWait::Readback);
+        const auto& sync = report.fenceWaits.For(FenceWait::Synchronize);
+        const auto& drain = report.fenceWaits.For(FenceWait::Drain);
+        Msg("* DX12 scene fence totals (count/ms): allocator %llu/%.2f, readback %llu/%.2f, sync %llu/%.2f, drain %llu/%.2f",
+            reuse.calls, reuse.milliseconds, readback.calls, readback.milliseconds,
+            sync.calls, sync.milliseconds, drain.calls, drain.milliseconds);
         const auto& passes = report.passes;
         using dx12::native::Pass;
         if (passes.submission)

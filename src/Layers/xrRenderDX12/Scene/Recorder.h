@@ -24,7 +24,7 @@ public:
     // store: this machine's pipeline file, see native::Pipelines::Initialize.
     HRESULT Initialize(ID3D12Device*, ID3D12CommandQueue*, UINT slots = 3, const char* store = nullptr);
     HRESULT Begin();
-    HRESULT Submit(bool wait);
+    HRESULT Submit(bool wait, native::FenceWait reason = native::FenceWait::Synchronize);
     HRESULT Discard();
     ID3D12Device* Device() const { return device.Get(); }
     ID3D12CommandQueue* Queue() const { return queue.Get(); }

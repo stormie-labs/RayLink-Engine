@@ -26,6 +26,18 @@ struct PassTimings
     double Us(Pass pass) const { return us[UINT(pass)]; }
 };
 
+enum class FenceWait { Allocator, Readback, Synchronize, Drain, Count };
+struct FenceWaitSample
+{
+    UINT64 calls{};
+    double milliseconds{};
+};
+struct FenceWaitTotals
+{
+    FenceWaitSample samples[static_cast<UINT>(FenceWait::Count)]{};
+    const FenceWaitSample& For(FenceWait reason) const { return samples[static_cast<UINT>(reason)]; }
+};
+
 // Single recording thread. The caller owns transitions, presentation and resize.
 class Frames final
 {
@@ -57,9 +69,10 @@ public:
     // ResourceBarrier calls and the barriers in them since Initialize.
     struct BarrierCounts { UINT64 calls{}, barriers{}; };
     BarrierCounts Barriers() const;
-    // CPU time blocked on a fence in the last Begin or WaitIdle.
+    // CPU time blocked on a fence in the last Begin, WaitFor or WaitIdle.
     double LastWaitMs() const;
     double TotalWaitMs() const;
+    FenceWaitTotals WaitTotals() const; // Same recording thread as Begin and WaitFor.
     // Latest completed list sampled by Begin or WaitIdle, excluding Present
     // and timestamp resolve. Zero until the first completed sample.
     double LastGpuMs() const;
@@ -74,7 +87,7 @@ public:
     // Fence values belong to this initialization only. Wait before reusing CPU uploads.
     UINT64 LastSubmission() const;
     UINT64 CompletedSubmission() const;
-    HRESULT WaitFor(UINT64 value);
+    HRESULT WaitFor(UINT64 value, FenceWait reason = FenceWait::Synchronize);
 private:
     friend class Texture;
     void OpenBarriers();

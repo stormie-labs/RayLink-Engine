@@ -3,7 +3,7 @@
 
 namespace dx12::native
 {
-// One 2D material image, array or cube. Keep it only if the recording is submitted.
+// One material image, array, cube or volume. Keep it only if the recording is submitted.
 struct Dds
 {
     Texture texture;

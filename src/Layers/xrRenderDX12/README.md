@@ -256,7 +256,10 @@ A metadata checksum alone cannot verify the contents of loose files.
 ### Timing reports
 
 `r4_frame_times` prints the most recent CPU waits, submit and Present times,
-and completed GPU samples. Console and network callers read the same snapshot
+and completed GPU samples. Scene fence totals count blocking waits and sum their
+duration since the scene recorder was initialized. They report allocator reuse,
+CPU readback, explicit synchronization and queue drains separately.
+Console and network callers read the same snapshot
 published after a successful Present. Resize clears it. Dedicated servers have
 no presentation timings. Samples can refer to different submissions.
 The next Present arms pass timestamps for 600 subsequent outputs. Run the command

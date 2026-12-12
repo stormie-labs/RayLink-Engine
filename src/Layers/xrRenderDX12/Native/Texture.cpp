@@ -31,20 +31,39 @@ struct Layout
     UINT rows{};
     UINT64 width{}, bytes{};
 
+    bool Valid() const
+    {
+        return rows && width && width <= placed.Footprint.RowPitch && placed.Footprint.Depth;
+    }
+
     HRESULT Resolve(ID3D12Device* device, const D3D12_RESOURCE_DESC& desc, UINT index)
     {
         if (desc.SampleDesc.Count != 1) return E_INVALIDARG;
         device->GetCopyableFootprints(&desc, index, 1, 0, &placed, &rows, &width, &bytes);
-        return bytes && bytes != UINT64_MAX && bytes <= SIZE_MAX && rows && width &&
-            placed.Footprint.Depth ? S_OK : E_INVALIDARG;
+        return bytes && bytes != UINT64_MAX && bytes <= SIZE_MAX && Valid() ? S_OK : E_INVALIDARG;
     }
 
-    bool Fits(size_t capacity, size_t pitch, size_t& slice) const
+    bool ResolvePitches(size_t capacity, size_t& pitch, size_t& slice) const
     {
-        if (pitch < width || pitch > SIZE_MAX / rows) return false;
-        const size_t last = (rows - 1) * pitch + static_cast<size_t>(width);
-        if (!slice) slice = rows * pitch;
-        return slice >= last && capacity >= last && placed.Footprint.Depth - 1 <= (capacity - last) / slice;
+        const size_t rowBytes = static_cast<size_t>(width);
+        const UINT depth = placed.Footprint.Depth;
+        if (rows == 1 && (depth == 1 || slice || !pitch))
+            pitch = rowBytes;
+        if (pitch < rowBytes || capacity < rowBytes ||
+            rows - 1 > (capacity - rowBytes) / pitch)
+            return false;
+        const size_t last = (rows - 1) * pitch + rowBytes;
+        if (depth == 1)
+        {
+            slice = last;
+            return true;
+        }
+        if (!slice)
+        {
+            if (pitch > SIZE_MAX / rows) return false;
+            slice = rows * pitch;
+        }
+        return slice >= last && depth - 1 <= (capacity - last) / slice;
     }
 
     void Copy(unsigned char* dst, size_t dstRow, size_t dstSlice,
@@ -57,17 +76,25 @@ struct Layout
     }
 };
 
-HRESULT Stage(ID3D12Resource* texture, UINT index, bool upload, Layout& layout, ID3D12Resource** buffer)
+struct TextureCopy
 {
-    ComPtr<ID3D12Device> device;
-    HRESULT hr = texture->GetDevice(IID_PPV_ARGS(&device));
-    if (FAILED(hr)) return hr;
-    hr = layout.Resolve(device.Get(), texture->GetDesc(), index);
-    if (FAILED(hr)) return hr;
+    Layout layout;
+    size_t rowPitch{}, slicePitch{};
+
+    void Write(void* mapped, const void* source) const
+    {
+        auto* dst = static_cast<unsigned char*>(mapped) + layout.placed.Offset;
+        const size_t row = layout.placed.Footprint.RowPitch;
+        layout.Copy(dst, row, row * layout.rows, static_cast<const unsigned char*>(source), rowPitch, slicePitch);
+    }
+};
+
+HRESULT StagingBuffer(ID3D12Device* device, UINT64 bytes, bool upload, ID3D12Resource** buffer)
+{
     D3D12_HEAP_PROPERTIES heap{};
     heap.Type = upload ? D3D12_HEAP_TYPE_UPLOAD : D3D12_HEAP_TYPE_READBACK;
     heap.CreationNodeMask = heap.VisibleNodeMask = 1;
-    const D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_BUFFER, 0, layout.bytes, 1, 1, 1,
+    const D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_BUFFER, 0, bytes, 1, 1, 1,
         DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_RESOURCE_FLAG_NONE};
     return device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
         upload ? D3D12_RESOURCE_STATE_GENERIC_READ : D3D12_RESOURCE_STATE_COPY_DEST,
@@ -170,18 +197,24 @@ HRESULT Texture::Upload(Frames& frames, UINT index, const void* data,
     *staging = nullptr;
     auto* list = frames.List();
     if (!resource || !list || !data || index >= tracked->current.size()) return E_INVALIDARG;
-    Layout layout;
-    ComPtr<ID3D12Resource> buffer;
-    HRESULT hr = Stage(Get(), index, true, layout, &buffer);
+    ComPtr<ID3D12Device> device;
+    HRESULT hr = resource->GetDevice(IID_PPV_ARGS(&device));
     if (FAILED(hr)) return hr;
-    if (!layout.Fits(bytes, pitch, slice)) return E_INVALIDARG;
+    TextureCopy copy;
+    auto& layout = copy.layout;
+    hr = layout.Resolve(device.Get(), Description(), index);
+    if (FAILED(hr)) return hr;
+    copy.rowPitch = pitch;
+    copy.slicePitch = slice;
+    if (!layout.ResolvePitches(bytes, copy.rowPitch, copy.slicePitch)) return E_INVALIDARG;
+    ComPtr<ID3D12Resource> buffer;
+    hr = StagingBuffer(device.Get(), layout.bytes, true, &buffer);
+    if (FAILED(hr)) return hr;
     void* mapped{};
     const D3D12_RANGE empty{};
     hr = buffer->Map(0, &empty, &mapped);
     if (FAILED(hr)) return hr;
-    const size_t row = layout.placed.Footprint.RowPitch;
-    layout.Copy(static_cast<unsigned char*>(mapped), row, row * layout.rows,
-        static_cast<const unsigned char*>(data), pitch, slice);
+    copy.Write(mapped, data);
     buffer->Unmap(0, nullptr);
     hr = Transition(frames, D3D12_RESOURCE_STATE_COPY_DEST, index);
     if (FAILED(hr)) return hr;
@@ -192,15 +225,77 @@ HRESULT Texture::Upload(Frames& frames, UINT index, const void* data,
     return S_OK;
 }
 
+HRESULT Texture::UploadAll(Frames& frames, const TextureUpload* inputs, UINT count)
+try
+{
+    auto* list = frames.List();
+    if (!list || !resource || !inputs || !count || count != tracked->current.size() ||
+        Description().SampleDesc.Count != 1)
+        return E_INVALIDARG;
+    if (count == 1)
+    {
+        const auto& input = inputs[0];
+        ComPtr<ID3D12Resource> staging;
+        return Upload(frames, 0, input.data, input.bytes, input.rowPitch, input.slicePitch, &staging);
+    }
+
+    ComPtr<ID3D12Device> device;
+    HRESULT hr = resource->GetDevice(IID_PPV_ARGS(&device));
+    if (FAILED(hr)) return hr;
+    std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints(count);
+    std::vector<UINT> rows(count);
+    std::vector<UINT64> rowBytes(count);
+    UINT64 total = 0;
+    device->GetCopyableFootprints(&Description(), 0, count, 0, footprints.data(), rows.data(), rowBytes.data(), &total);
+    if (!total || total == UINT64_MAX || total > SIZE_MAX) return E_INVALIDARG;
+
+    std::vector<TextureCopy> copies(count);
+    for (UINT i = 0; i < count; ++i)
+    {
+        const auto& input = inputs[i];
+        auto& copy = copies[i];
+        copy.layout = {footprints[i], rows[i], rowBytes[i], 0};
+        copy.rowPitch = input.rowPitch;
+        copy.slicePitch = input.slicePitch;
+        if (!input.data || !copy.layout.Valid() ||
+            !copy.layout.ResolvePitches(input.bytes, copy.rowPitch, copy.slicePitch))
+            return E_INVALIDARG;
+    }
+
+    ComPtr<ID3D12Resource> staging;
+    hr = StagingBuffer(device.Get(), total, true, &staging);
+    if (FAILED(hr)) return hr;
+    void* mapped{};
+    const D3D12_RANGE empty{};
+    hr = staging->Map(0, &empty, &mapped);
+    if (FAILED(hr)) return hr;
+    for (UINT i = 0; i < count; ++i)
+        copies[i].Write(mapped, inputs[i].data);
+    staging->Unmap(0, nullptr);
+    hr = frames.KeepAlive(staging.Get());
+    if (FAILED(hr)) return hr;
+    hr = Transition(frames, D3D12_RESOURCE_STATE_COPY_DEST);
+    if (FAILED(hr)) return hr;
+    for (UINT i = 0; i < count; ++i)
+        Record(list, Get(), i, staging.Get(), copies[i].layout, true);
+    return S_OK;
+}
+catch (const std::bad_alloc&) { return E_OUTOFMEMORY; }
+
 HRESULT Texture::Readback(Frames& frames, UINT index, ID3D12Resource** staging)
 {
     if (!staging) return E_POINTER;
     *staging = nullptr;
     auto* list = frames.List();
     if (!resource || !list || index >= tracked->current.size()) return E_INVALIDARG;
+    ComPtr<ID3D12Device> device;
+    HRESULT hr = resource->GetDevice(IID_PPV_ARGS(&device));
+    if (FAILED(hr)) return hr;
     Layout layout;
+    hr = layout.Resolve(device.Get(), Description(), index);
+    if (FAILED(hr)) return hr;
     ComPtr<ID3D12Resource> buffer;
-    HRESULT hr = Stage(Get(), index, false, layout, &buffer);
+    hr = StagingBuffer(device.Get(), layout.bytes, false, &buffer);
     if (FAILED(hr)) return hr;
     hr = Transition(frames, D3D12_RESOURCE_STATE_COPY_SOURCE, index);
     if (FAILED(hr)) return hr;
@@ -227,7 +322,7 @@ HRESULT Texture::ReadPixels(ID3D12Resource* staging, const D3D12_RESOURCE_DESC& 
     if (FAILED(hr)) return hr;
     const auto desc = staging->GetDesc();
     if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || desc.Width < layout.bytes ||
-        !layout.Fits(bytes, pitch, slice)) return E_INVALIDARG;
+        !layout.ResolvePitches(bytes, pitch, slice)) return E_INVALIDARG;
     void* mapped{};
     const D3D12_RANGE range{0, static_cast<size_t>(layout.bytes)};
     hr = staging->Map(0, &range, &mapped);

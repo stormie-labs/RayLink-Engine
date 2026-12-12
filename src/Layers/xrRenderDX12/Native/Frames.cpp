@@ -83,6 +83,7 @@ struct Frames::State
     UINT64 submitted = 0;
     UINT64 serial = 0, frequency = 0;
     double waitMs = 0, totalWaitMs = 0, gpuMs = 0;
+    FenceWaitTotals waitTotals;
     HRESULT failure = S_OK;
     UINT64 output = 1, collecting = 0;
     UINT seen = 0;
@@ -124,7 +125,7 @@ struct Frames::State
         return queue->Signal(fence.Get(), ++serial);
     }
 
-    HRESULT Collect(UINT64 required)
+    HRESULT Collect(UINT64 required, FenceWait reason)
     {
         waitMs = 0;
         UINT64 done = fence->GetCompletedValue();
@@ -137,6 +138,9 @@ struct Frames::State
             waitMs = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - start).count();
             totalWaitMs += waitMs;
+            auto& sample = waitTotals.samples[static_cast<UINT>(reason)];
+            ++sample.calls;
+            sample.milliseconds += waitMs;
             done = fence->GetCompletedValue();
         }
         if (done == UINT64_MAX) return device->GetDeviceRemovedReason();
@@ -237,7 +241,7 @@ HRESULT Frames::Begin(UINT index)
     FRAME_TRY(state->failure);
     if (index >= state->slots.size()) return E_INVALIDARG;
     auto& slot = state->slots[index];
-    FRAME_TRY(state->Collect(slot.pending));
+    FRAME_TRY(state->Collect(slot.pending, FenceWait::Allocator));
     FRAME_TRY(slot.allocator->Reset());
     FRAME_TRY(slot.list->Reset(slot.allocator.Get(), nullptr));
     state->recent.fill(nullptr);
@@ -325,7 +329,7 @@ HRESULT Frames::WaitIdle()
 {
     if (!state || state->recording) return E_UNEXPECTED;
     FRAME_TRY(state->Signal());
-    return state->Collect(state->serial);
+    return state->Collect(state->serial, FenceWait::Drain);
 }
 
 void Frames::Barrier(const D3D12_RESOURCE_BARRIER& barrier)
@@ -412,6 +416,7 @@ catch (const std::bad_alloc&) { return E_OUTOFMEMORY; }
 
 double Frames::LastWaitMs() const { return state ? state->waitMs : 0; }
 double Frames::TotalWaitMs() const { return state ? state->totalWaitMs : 0; }
+FenceWaitTotals Frames::WaitTotals() const { return state ? state->waitTotals : FenceWaitTotals{}; }
 double Frames::LastGpuMs() const { return state ? state->gpuMs : 0; }
 UINT64 Frames::LastSubmission() const { return state ? state->submitted : 0; }
 UINT64 Frames::CompletedSubmission() const
@@ -421,11 +426,12 @@ UINT64 Frames::CompletedSubmission() const
     return value == UINT64_MAX ? 0 : value;
 }
 
-HRESULT Frames::WaitFor(UINT64 value)
+HRESULT Frames::WaitFor(UINT64 value, FenceWait reason)
 {
     if (!state || state->recording) return E_UNEXPECTED;
-    if (value > state->submitted) return E_INVALIDARG;
-    return state->Collect(value);
+    if (value > state->submitted || static_cast<UINT>(reason) >= static_cast<UINT>(FenceWait::Count))
+        return E_INVALIDARG;
+    return state->Collect(value, reason);
 }
 #undef FRAME_TRY
 }

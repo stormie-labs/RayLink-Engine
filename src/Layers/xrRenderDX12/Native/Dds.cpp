@@ -1,4 +1,5 @@
 #include "Dds.h"
+#include "DdsBlocks.h"
 #include "Frames.h"
 #include <algorithm>
 #include <cstring>
@@ -10,6 +11,7 @@ namespace dx12::native
 namespace
 {
 using Microsoft::WRL::ComPtr;
+using dds_detail::BlockEncoding;
 constexpr HRESULT unsupported = HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
 constexpr HRESULT invalid = HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
 constexpr UINT Four(char a, char b, char c, char d)
@@ -168,33 +170,63 @@ void View(D3D12_SHADER_RESOURCE_VIEW_DESC& srv, bool cube, UINT layers, UINT lev
 
 UINT Extent(UINT base, UINT mip) { return (std::max)(1u, base >> mip); }
 
+BlockEncoding DecodableBlocks(DXGI_FORMAT format)
+{
+    switch (format)
+    {
+    case DXGI_FORMAT_BC1_UNORM: case DXGI_FORMAT_BC1_UNORM_SRGB: return BlockEncoding::bc1;
+    case DXGI_FORMAT_BC2_UNORM: case DXGI_FORMAT_BC2_UNORM_SRGB: return BlockEncoding::bc2;
+    case DXGI_FORMAT_BC3_UNORM: case DXGI_FORMAT_BC3_UNORM_SRGB: return BlockEncoding::bc3;
+    default: return BlockEncoding::none;
+    }
+}
+
+DXGI_FORMAT DecodedFormat(DXGI_FORMAT format)
+{
+    switch (format)
+    {
+    case DXGI_FORMAT_BC1_UNORM_SRGB:
+    case DXGI_FORMAT_BC2_UNORM_SRGB:
+    case DXGI_FORMAT_BC3_UNORM_SRGB:
+        return DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+    default:
+        return DXGI_FORMAT_R8G8B8A8_UNORM;
+    }
+}
+
 struct Level
 {
-    size_t offset, pitch, rowBytes, rows;
+    size_t offset, pitch, inputRows, width, height, depth;
 };
 
-HRESULT Upload(Dds& image, Frames& frames, UINT index, const unsigned char* source,
-    const Level& level, bool expand, std::vector<unsigned char>& rgba)
+HRESULT UploadConverted(Dds& image, Frames& frames, UINT index, const unsigned char* source,
+    const Level& level, BlockEncoding blocks, std::vector<unsigned char>& rgba)
 {
-    size_t pitch = level.pitch;
-    if (expand)
+    const size_t pitch = level.width * 4;
+    const size_t rows = level.height;
+    const size_t slicePitch = pitch * rows;
+    rgba.resize(slicePitch * level.depth);
+    if (blocks != BlockEncoding::none)
+        dds_detail::DecodeBlocks(blocks, source, level.pitch, rgba.data(), level.width, rows);
+    else
     {
-        rgba.resize(level.rowBytes * level.rows);
-        for (size_t y = 0; y < level.rows; ++y)
+        const size_t inputSlice = level.pitch * level.inputRows;
+        for (size_t slice = 0; slice < level.depth; ++slice)
         {
-            auto* dst = rgba.data() + y * level.rowBytes;
-            auto* src = source + y * pitch;
-            for (size_t x = 0; x < level.rowBytes; x += 4, src += 3)
+            for (size_t y = 0; y < rows; ++y)
             {
-                std::memcpy(dst + x, src, 3);
-                dst[x + 3] = 255;
+                auto* dst = rgba.data() + slice * slicePitch + y * pitch;
+                auto* src = source + slice * inputSlice + y * level.pitch;
+                for (size_t x = 0; x < pitch; x += 4, src += 3)
+                {
+                    std::memcpy(dst + x, src, 3);
+                    dst[x + 3] = 255;
+                }
             }
         }
-        source = rgba.data();
-        pitch = level.rowBytes;
     }
     ComPtr<ID3D12Resource> staging;
-    return image.texture.Upload(frames, index, source, pitch * level.rows, pitch, 0, &staging);
+    return image.texture.Upload(frames, index, rgba.data(), rgba.size(), pitch, slicePitch, &staging);
 }
 struct Plan
 {
@@ -202,8 +234,47 @@ struct Plan
     Level layout[D3D12_REQ_MIP_LEVELS]{};
     size_t stride{};
     bool expand{};
+    BlockEncoding blocks{};
     D3D12_RESOURCE_DESC desc{};
 };
+
+HRESULT UploadDds(Dds& image, Frames& frames, const Plan& plan)
+{
+    const UINT layers = plan.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : plan.desc.DepthOrArraySize;
+    const UINT skip = image.skippedMips;
+    const UINT levels = skip + plan.desc.MipLevels;
+    if (!plan.expand && plan.blocks == BlockEncoding::none)
+    {
+        std::vector<TextureUpload> sources;
+        sources.reserve(layers * plan.desc.MipLevels);
+        for (UINT layer = 0; layer < layers; ++layer)
+        {
+            const auto* base = plan.payload.data + layer * plan.stride;
+            for (UINT mip = skip; mip < levels; ++mip)
+            {
+                const auto& level = plan.layout[mip];
+                const size_t slicePitch = level.pitch * level.inputRows;
+                sources.push_back({base + level.offset, slicePitch * level.depth, level.pitch, slicePitch});
+            }
+        }
+        return image.texture.UploadAll(frames, sources.data(), static_cast<UINT>(sources.size()));
+    }
+
+    // Keep only one converted mip in CPU memory while the copies are recorded.
+    UINT index = 0;
+    std::vector<unsigned char> rgba;
+    for (UINT layer = 0; layer < layers; ++layer)
+    {
+        const auto* base = plan.payload.data + layer * plan.stride;
+        for (UINT mip = skip; mip < levels; ++mip)
+        {
+            const auto& level = plan.layout[mip];
+            const HRESULT hr = UploadConverted(image, frames, index++, base + level.offset, level, plan.blocks, rgba);
+            if (FAILED(hr)) return hr;
+        }
+    }
+    return S_OK;
+}
 
 HRESULT Parse(Plan& plan, Dds& next, const void* data, size_t length, UINT skipMips, UINT maxDimension)
 {
@@ -213,17 +284,27 @@ HRESULT Parse(Plan& plan, Dds& next, const void* data, size_t length, UINT skipM
     Header h{};
     if (!payload.Read(h) || h.magic != Four('D','D','S',' ') || h.size != 124 ||
         h.pixel.size != sizeof(Pixel) || !h.width || !h.height) return invalid;
-    if ((h.caps2 & 0x200000) || h.depth > 1) return unsupported;
-
     next.srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     auto& expand = plan.expand;
     bool cube = (h.caps2 & 0x200) != 0;
+    bool volume = (h.caps2 & 0x200000) != 0;
     UINT count = 1;
     if ((h.pixel.flags & 4) && h.pixel.code == Four('D','X','1','0'))
     {
         Extended ext{};
         if (!payload.Read(ext) || !ext.count) return invalid;
-        if (ext.dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) return unsupported;
+        switch (ext.dimension)
+        {
+        case D3D12_RESOURCE_DIMENSION_TEXTURE1D:
+            if (h.height != 1 || (ext.misc & 4)) return invalid;
+            break; // Material lookup tables use the engine's 2D sampling path.
+        case D3D12_RESOURCE_DIMENSION_TEXTURE2D:
+        case D3D12_RESOURCE_DIMENSION_TEXTURE3D:
+            break;
+        default:
+            return unsupported;
+        }
+        volume = ext.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
         cube = (ext.misc & 4) != 0;
         count = ext.count;
         next.srv.Format = static_cast<DXGI_FORMAT>(ext.format);
@@ -235,22 +316,46 @@ HRESULT Parse(Plan& plan, Dds& next, const void* data, size_t length, UINT skipM
     }
     const Unit unit = Storage(next.srv.Format);
     if (!unit.edge) return unsupported;
+    if (volume)
+    {
+        if (cube || count != 1 || !h.depth) return invalid;
+        if (unit.edge != 1) return unsupported;
+    }
+    else if (h.depth > 1)
+        return invalid;
+    const UINT baseDepth = volume ? h.depth : 1;
     const UINT faces = cube ? 6u : 1u;
     if ((cube && h.width != h.height) || count > D3D12_REQ_TEXTURE2D_ARRAY_AXIS_DIMENSION / faces)
         return invalid;
     const UINT layers = faces * count;
-    const UINT largest = (std::max)(h.width, h.height);
+    const UINT largest = (std::max)({h.width, h.height, baseDepth});
+    const UINT dimensionLimit = volume ? D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION : D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION;
     const UINT levels = h.levels ? h.levels : 1;
-    if (largest > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION || levels > D3D12_REQ_MIP_LEVELS ||
+    if (largest > dimensionLimit || levels > D3D12_REQ_MIP_LEVELS ||
         !(largest >> (levels - 1))) return invalid;
+    const auto aligned = [&](UINT mip)
+    {
+        return Extent(h.width, mip) % unit.edge == 0 && Extent(h.height, mip) % unit.edge == 0;
+    };
     UINT skip = (std::min)(skipMips, levels - 1);
     // Keep a valid block-aligned base on devices without unaligned BC support.
-    while (skip && (Extent(h.width, skip) % unit.edge || Extent(h.height, skip) % unit.edge)) --skip;
+    while (skip && !aligned(skip)) --skip;
     if (maxDimension)
     {
-        while (skip < levels && (Extent(largest, skip) > maxDimension ||
-            Extent(h.width, skip) % unit.edge || Extent(h.height, skip) % unit.edge)) ++skip;
+        while (skip < levels && Extent(largest, skip) > maxDimension) ++skip;
         if (skip == levels) return unsupported;
+        UINT gpuMip = skip;
+        while (gpuMip < levels && !aligned(gpuMip)) ++gpuMip;
+        if (gpuMip < levels)
+            skip = gpuMip;
+        else if (DecodableBlocks(next.srv.Format) == BlockEncoding::none)
+            return unsupported;
+    }
+    if (!aligned(skip))
+    {
+        plan.blocks = DecodableBlocks(next.srv.Format);
+        if (plan.blocks != BlockEncoding::none)
+            next.srv.Format = DecodedFormat(next.srv.Format);
     }
 
     // DDS orders a complete mip chain per face. Bound the entire file before allocating GPU memory.
@@ -258,8 +363,11 @@ HRESULT Parse(Plan& plan, Dds& next, const void* data, size_t length, UINT skipM
     auto& stride = plan.stride;
     for (UINT mip = 0; mip < levels; ++mip)
     {
-        const size_t cols = (Extent(h.width, mip) + unit.edge - 1) / unit.edge;
-        const size_t rows = (Extent(h.height, mip) + unit.edge - 1) / unit.edge;
+        const size_t width = Extent(h.width, mip);
+        const size_t height = Extent(h.height, mip);
+        const size_t depth = Extent(baseDepth, mip);
+        const size_t cols = (width + unit.edge - 1) / unit.edge;
+        const size_t rows = (height + unit.edge - 1) / unit.edge;
         const size_t rowBytes = cols * unit.bytes;
         size_t pitch = expand ? cols * 3 : rowBytes;
         if (!mip && unit.edge == 1 && (h.flags & 8))
@@ -268,19 +376,31 @@ HRESULT Parse(Plan& plan, Dds& next, const void* data, size_t length, UINT skipM
             if (levels > 1 && h.pitch != pitch) return unsupported; // Lower pitches are ambiguous.
             pitch = h.pitch;
         }
-        if (pitch > (payload.length - stride) / rows) return invalid;
-        layout[mip] = {stride, pitch, rowBytes, rows};
-        stride += pitch * rows;
-        if (mip >= skip) next.bytes += UINT64(rowBytes) * rows * layers;
+        if (pitch > (payload.length - stride) / rows / depth) return invalid;
+        layout[mip] = {stride, pitch, rows, width, height, depth};
+        stride += pitch * rows * depth;
+        if (mip >= skip)
+        {
+            const size_t outputBytes = plan.blocks != BlockEncoding::none ? width * height * 4 : rowBytes * rows;
+            next.bytes += UINT64(outputBytes) * layers * depth;
+        }
     }
     if (stride > payload.length / layers) return invalid;
 
-    plan.desc = {D3D12_RESOURCE_DIMENSION_TEXTURE2D,0,
-        Extent(h.width,skip),Extent(h.height,skip),static_cast<UINT16>(layers),
+    const auto dimension = volume ? D3D12_RESOURCE_DIMENSION_TEXTURE3D : D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    const UINT depthOrLayers = volume ? Extent(baseDepth, skip) : layers;
+    plan.desc = {dimension,0,
+        Extent(h.width,skip),Extent(h.height,skip),static_cast<UINT16>(depthOrLayers),
         static_cast<UINT16>(levels-skip),next.srv.Format,{1,0},
         D3D12_TEXTURE_LAYOUT_UNKNOWN,D3D12_RESOURCE_FLAG_NONE};
     next.skippedMips = skip;
-    View(next.srv,cube,layers,levels-skip);
+    if (volume)
+    {
+        next.srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+        next.srv.Texture3D = {0, levels - skip, 0};
+    }
+    else
+        View(next.srv,cube,layers,levels-skip);
     return S_OK;
 }
 }
@@ -310,21 +430,8 @@ try
     if (FAILED(hr)) return hr;
     hr = next.texture.Create(device.Get(),plan.desc,D3D12_RESOURCE_STATE_COPY_DEST);
     if (FAILED(hr)) return hr;
-    const UINT layers = plan.desc.DepthOrArraySize;
-    const UINT skip = next.skippedMips;
-    const UINT levels = skip + plan.desc.MipLevels;
-    const auto& layout = plan.layout;
-    std::vector<unsigned char> rgba;
-    UINT index = 0;
-    for (UINT layer = 0; layer < layers; ++layer)
-    {
-        const auto* base = plan.payload.data + layer * plan.stride;
-        for (UINT mip = skip; mip < levels; ++mip)
-        {
-            hr = Upload(next, frames, index++, base + layout[mip].offset, layout[mip], plan.expand, rgba);
-            if (FAILED(hr)) return hr;
-        }
-    }
+    hr = UploadDds(next, frames, plan);
+    if (FAILED(hr)) return hr;
     hr = next.texture.Transition(frames, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
     if (FAILED(hr)) return hr;
     *this = std::move(next);

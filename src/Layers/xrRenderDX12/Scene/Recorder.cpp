@@ -74,7 +74,7 @@ try
 }
 catch (const std::bad_alloc&) { return E_OUTOFMEMORY; }
 
-HRESULT Recorder::Submit(bool wait)
+HRESULT Recorder::Submit(bool wait, native::FenceWait reason)
 {
     if (!device) return E_UNEXPECTED;
     if (List())
@@ -91,7 +91,7 @@ HRESULT Recorder::Submit(bool wait)
         if (FAILED(hr)) return hr;
         index = (index + 1) % count;
     }
-    return wait ? frames.WaitFor(frames.LastSubmission()) : S_OK;
+    return wait ? frames.WaitFor(frames.LastSubmission(), reason) : S_OK;
 }
 
 HRESULT Recorder::Discard()

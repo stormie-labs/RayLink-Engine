@@ -206,7 +206,7 @@ try
     ComPtr<ID3D12Resource> staging;
     hr = image.Surface().Readback(rec.Frames(), 0, &staging);
     if (FAILED(hr)) return hr;
-    hr = rec.Submit(true);
+    hr = rec.Submit(true, native::FenceWait::Readback);
     if (SUCCEEDED(hr) && resume) hr = rec.Begin();
     if (FAILED(hr)) return hr;
     const UINT width = static_cast<UINT>(d.Width);

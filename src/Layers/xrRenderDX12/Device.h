@@ -31,6 +31,7 @@ struct FrameReport
 {
     OutputTimings output;
     native::PassTimings passes;
+    native::FenceWaitTotals fenceWaits;
     FarSunTimings farSun;
     unsigned treeInstances{}, treeDraws{};
     unsigned canopyInstances{}, canopyDraws{};
