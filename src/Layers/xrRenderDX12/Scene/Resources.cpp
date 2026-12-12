@@ -24,6 +24,34 @@ HRESULT detail::AllocateBuffer(ID3D12Device* device, UINT64 bytes, D3D12_HEAP_TY
 
 namespace
 {
+// Allocation metadata only. The draw passes still choose the actual clear color,
+// depth and stencil. In particular, distortion can reuse a black target with a different clear.
+const D3D12_CLEAR_VALUE* SceneClear(const D3D12_RESOURCE_DESC& d, D3D12_CLEAR_VALUE& clear)
+{
+    if (d.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+    {
+        clear.Format = detail::DefaultFormat(d.Format, true);
+        clear.DepthStencil = {1.f, 0};
+        return &clear;
+    }
+    if (!(d.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)) return nullptr;
+    // The scene, bloom, SSAO and fluid passes clear these typed targets to transparent black.
+    // Leave other formats (including typeless color with several legal RTVs) to the caller.
+    switch (d.Format)
+    {
+    case DXGI_FORMAT_R8G8B8A8_UNORM:
+    case DXGI_FORMAT_R10G10B10A2_UNORM:
+    case DXGI_FORMAT_R16G16B16A16_FLOAT:
+    case DXGI_FORMAT_R11G11B10_FLOAT:
+    case DXGI_FORMAT_R16_FLOAT:
+    case DXGI_FORMAT_R8_UNORM:
+        clear.Format = d.Format;
+        return &clear;
+    default:
+        return nullptr;
+    }
+}
+
 bool ValidUsage(D3D11_USAGE usage, UINT bind, UINT access, bool initialized)
 {
     switch (usage)
@@ -232,7 +260,8 @@ HRESULT Resources::CreateImage(D3D12_RESOURCE_DIMENSION dim, UINT width, UINT he
     const D3D12_RESOURCE_DESC d{dim, 0, width, height, static_cast<UINT16>(layers), static_cast<UINT16>(mips),
         format, samples, D3D12_TEXTURE_LAYOUT_UNKNOWN, flags};
     native::Texture texture;
-    RESOURCE_TRY(texture.Create(recording.Device(), d, D3D12_RESOURCE_STATE_COMMON));
+    D3D12_CLEAR_VALUE clear{};
+    RESOURCE_TRY(texture.Create(recording.Device(), d, D3D12_RESOURCE_STATE_COMMON, SceneClear(d, clear)));
     ComPtr<Image> next;
     RESOURCE_TRY(Attach(std::move(texture), &next));
     next->usage = usage;

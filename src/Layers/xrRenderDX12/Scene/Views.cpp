@@ -202,6 +202,7 @@ HRESULT View::Transition(Recorder& rec, D3D12_RESOURCE_STATES state, const Depth
 
 namespace
 {
+using detail::DefaultFormat;
 using detail::Range;
 using Srv = D3D11_SHADER_RESOURCE_VIEW_DESC;
 using Rtv = D3D11_RENDER_TARGET_VIEW_DESC;
@@ -213,27 +214,6 @@ bool Span(UINT first, UINT& count, UINT total)
     if (first >= total) return false;
     if (count == UINT_MAX) count = total - first;
     return count && count <= total - first;
-}
-
-DXGI_FORMAT DefaultFormat(DXGI_FORMAT f, bool depth)
-{
-    switch (f)
-    {
-    case DXGI_FORMAT_R24G8_TYPELESS:
-        return depth ? DXGI_FORMAT_D24_UNORM_S8_UINT : DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
-    case DXGI_FORMAT_R32G8X24_TYPELESS:
-        return depth ? DXGI_FORMAT_D32_FLOAT_S8X24_UINT : DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
-    case DXGI_FORMAT_R32_TYPELESS:
-        return depth ? DXGI_FORMAT_D32_FLOAT : DXGI_FORMAT_R32_FLOAT;
-    case DXGI_FORMAT_R16_TYPELESS:
-        return depth ? DXGI_FORMAT_D16_UNORM : DXGI_FORMAT_R16_UNORM;
-    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
-        return DXGI_FORMAT_R8G8B8A8_UNORM;
-    case DXGI_FORMAT_B8G8R8A8_TYPELESS:
-        return DXGI_FORMAT_B8G8R8A8_UNORM;
-    default:
-        return f;
-    }
 }
 
 bool Compatible(DXGI_FORMAT base, DXGI_FORMAT view)
