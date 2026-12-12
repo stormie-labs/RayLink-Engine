@@ -53,17 +53,23 @@ inline bool find(const arrival::Point& at, bool camp, const arrival::Ground& gro
 class Ticket
 {
 public:
-	void arm(uint32_t level, arrival::Point target, bool camp, uint64_t now)
+	bool busy(uint64_t now) const { return m_armed && now - m_at < kLifetimeMs; }
+	bool arm(uint32_t level, arrival::Point target, bool camp, uint64_t now)
 	{
+		if (busy(now))
+		{
+			return false;
+		}
 		m_level = level;
 		m_target = target;
 		m_camp = camp;
 		m_at = now;
 		m_armed = true;
+		return true;
 	}
 	bool take(uint32_t level, bool near_anchor, uint64_t now, arrival::Point& out, bool& camp)
 	{
-		const bool valid = m_armed && m_level == level && near_anchor && now - m_at < kLifetimeMs;
+		const bool valid = busy(now) && m_level == level && near_anchor;
 		m_armed = false;
 		if (valid)
 		{

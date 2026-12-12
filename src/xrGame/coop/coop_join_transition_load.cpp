@@ -391,6 +391,7 @@ void host_load_watch(u64 now)
 		return;
 	::Msg("! [coop] load: no reload followed the go in %u s: the simultaneous load is off, everybody rejoins this world",
 	    u32(transition::kReloadWatchMs / 1000));
+	debug::destinations::cancel();
 	travel::stop("reload_timeout");
 	host_load_void("no reload followed the go");
 	g_join.gate.world_replaced();
@@ -677,6 +678,7 @@ void player_load_step(u64 now)
 	{
 		::Msg("! [coop] load: the host's save stopped coming %u s ago: asking for the world the usual way",
 		    u32(transition::kLoadBlobStallMs / 1000));
+		debug::destinations::cancel();
 		travel::stop("stalled");
 		load_screen_off();
 		mgr().session().send(kHostPeer, Lane::Reliable, Msg::JoinRequest, Writer());
@@ -827,6 +829,22 @@ bool host_release(u32 goal)
 	return true;
 }
 
+constexpr int kRouteFade = 1313;
+
+// ChangeLevel(..., true) schedules a single named timer. Its fade starts
+// before the transition request exists and a second timer would be ignored.
+bool transition_busy()
+{
+	if (!mgr().active())
+		return false;
+	const u64 now = mgr().now_ms();
+	return group_moves() || g_board.guide.set || g_load.move_held ||
+	    (g_load.move_sent_at != 0 && now - g_load.move_sent_at < kTripAnswerMs) ||
+	    (g_board.view.state != transition::State::Idle && now - g_board.view_at <= 3000) ||
+	    (!mode().decides_world() && !mgr().is_live_client()) ||
+	    (g_actor && g_actor->Cameras().GetPPEffector(EEffectorPPType(kRouteFade)));
+}
+
 // He stands in an exit (host numbering). Once per exit and five seconds; refused, not again until he
 // leaves its zone.
 // The stock route darkens the screen before it asks to change the level (ui_sr_teleport, sleep_fade.ppe, id 1313): if the level
@@ -834,7 +852,6 @@ bool host_release(u32 goal)
 void client_stays_on_level()
 {
 	debug::destinations::cancel();
-	constexpr int kRouteFade = 1313;
 	if (!g_actor)
 		return;
 	if (CPostprocessAnimator* pp = smart_cast<CPostprocessAnimator*>(g_actor->Cameras().GetPPEffector(EEffectorPPType(kRouteFade))))
@@ -974,6 +991,7 @@ void client_on_load_wait(PeerId from, Reader& r)
 	case levels::wire::LoadWaitMsg::Cancel:
 		if (g_load.screen.cancel(m.epoch))
 		{
+			debug::destinations::cancel();
 			travel::stop("host");
 			load_screen_line(false);
 			::Msg("[coop] load: the host called the simultaneous load of epoch %u off", m.epoch);
@@ -1072,6 +1090,7 @@ void client_seat_holds(u64 now)
 			g_load.move_held = false;
 			if (!mgr().is_live_client())
 			{
+				debug::destinations::cancel();
 				travel::stop("seat_world");
 				::Msg("! [coop] level move: the move held for the detach is void, this player left his world meanwhile");
 			}

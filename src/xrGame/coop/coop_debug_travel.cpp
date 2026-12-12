@@ -2,6 +2,8 @@
 #include "pch_script.h"
 #include "coop_debug_travel.h"
 #include "coop_debug.h"
+#include "coop_join.h"
+#include "coop_survival.h"
 #include "coop_manager.h"
 #include "coop_lua.h"
 #include "coop_ground.h"
@@ -162,7 +164,7 @@ bool read_target(lua_State* L, arrival::Point& at)
 bool player_ready()
 {
 	return mgr().active() && mode().actor_is_player() && on() && g_pGameLevel && ai().get_level_graph() &&
-	    g_actor && g_actor->g_Alive() && !g_actor->Holder();
+	    g_actor && g_actor->g_Alive() && !g_actor->Holder() && survival::life_of(0) == survival::Life::Alive;
 }
 
 // Safe coordinates only. The existing Lua order moves the owner's actor.
@@ -178,6 +180,12 @@ int l_safe_point(lua_State* L)
 	lua_pushnumber(L, result.y);
 	lua_pushnumber(L, result.z);
 	return 3;
+}
+
+int l_landing_busy(lua_State* L)
+{
+	lua_pushboolean(L, pending.busy(mgr().now_ms()) || join::transition_busy());
+	return 1;
 }
 
 // The regular level change takes the party to a game-graph vertex. The
@@ -197,8 +205,11 @@ int l_stage_landing(lua_State* L)
 	{
 		return 0;
 	}
+	if (join::transition_busy() || !pending.arm(vertex->level_id(), target, lua_toboolean(L, 4) != 0, mgr().now_ms()))
+	{
+		return 0;
+	}
 	anchor = vertex->level_point();
-	pending.arm(vertex->level_id(), target, lua_toboolean(L, 4) != 0, mgr().now_ms());
 	lua_pushboolean(L, 1);
 	return 1;
 }
@@ -238,6 +249,7 @@ void register_lua(lua_State* L)
 	static const luaL_Reg fns[] = {
 	    {"landmarks", &l_landmarks},
 	    {"safe_point", &l_safe_point},
+	    {"landing_busy", &l_landing_busy},
 	    {"stage_landing", &l_stage_landing},
 	    {"take_landing", &l_take_landing},
 	    {"cancel_landing", &l_cancel_landing},

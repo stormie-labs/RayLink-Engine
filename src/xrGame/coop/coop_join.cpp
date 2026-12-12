@@ -3,6 +3,7 @@
 #include "coop_join_impl.h"
 #include "coop_death.h"
 #include "coop_debug.h"
+#include "coop_debug_travel.h"
 #include "coop_voice.h"
 #include "coop_manager.h"
 #include "coop_script.h"
@@ -578,7 +579,10 @@ void client_on_session_reset(PeerId from, Reader& r)
 	if (epoch == mgr().session().world_epoch() && why != kRejoinNewCharacter)
 		world_leaving(epoch);
 	else
+	{
+		debug::destinations::cancel();
 		players::condition_carry_drop();
+	}
 	g_join.my_proxy = kNoId;
 	g_join.load_issued = false;
 	g_join.swap_done = false;

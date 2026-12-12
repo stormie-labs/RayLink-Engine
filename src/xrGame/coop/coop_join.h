@@ -171,6 +171,8 @@ bool exit_without_dialog(bool exit_enabled, u16 next_vertex);
 // yes); false = the stock change goes on (no players besides the host, or the board's own change). `P` is read, not
 // consumed.
 bool host_gate_level_change(NET_Packet& P);
+// A local route, group vote or outstanding map move already owns the next load.
+bool transition_busy();
 // Console coop_transition_consent (any player who is NOT at the exit the board waits at): the key held: he goes
 // with the group from where he is (no distance) until he holds it again. coop_transition_cancel (any player): the key held
 // while ready: withdraw (at an exit: no claim until he leaves the zone; coming along: not any more); a guide trip: not
