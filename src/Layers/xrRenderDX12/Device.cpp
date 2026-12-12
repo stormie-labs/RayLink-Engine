@@ -1,4 +1,5 @@
 #include "Device.h"
+#include "Native/Present.h"
 #include "FrameTrace.h"
 #include "FrameComparison.h"
 #include "FrameLatency.h"
@@ -80,6 +81,7 @@ FrameReports reports;
 
 struct Graphics
 {
+    native::Presentation presentation;
     scene::Recorder recorder;
     ComPtr<scene::Context> context;
     ComPtr<scene::Image> color;
@@ -275,6 +277,8 @@ HRESULT CheckDisplays()
 HRESULT CreateSwapChain(IDXGIFactory2* factory, HWND window, DXGI_SWAP_CHAIN_DESC1& desc,
     DXGI_SWAP_CHAIN_FULLSCREEN_DESC& fullscreen, IDXGISwapChain1** chain)
 {
+    if (!gpu) return E_UNEXPECTED;
+    gpu->presentation = {};
     latency::Detach();
     desc.Flags |= latency::Flag();
     const auto waitable = [&](bool borrowed) {
@@ -314,7 +318,11 @@ HRESULT CreateSwapChain(IDXGIFactory2* factory, HWND window, DXGI_SWAP_CHAIN_DES
         desc.Flags &= ~UINT(DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT);
         hr = factory->CreateSwapChainForHwnd(Queue(), window, &desc, &fullscreen, nullptr, chain);
     }
-    if (SUCCEEDED(hr)) waitable(false);
+    if (SUCCEEDED(hr))
+    {
+        gpu->presentation.AttachNative(desc.Flags);
+        waitable(false);
+    }
     return hr;
 }
 
@@ -386,7 +394,8 @@ HRESULT Present(IDXGISwapChain1* chain, UINT interval, UINT flags)
     DX_TRY(RayLinkNv::PresentStart());
 #endif
     const auto start = Clock::now();
-    const HRESULT status = chain->Present(interval, flags);
+    const HRESULT status = gpu->presentation.Show(interval, flags,
+        [&](UINT options) { return chain->Present(interval, options); });
 #ifndef RAYLINK_DX12_STANDALONE
     RayLinkFsr::AfterSwapPresent(status, flags);
 #endif
