@@ -842,7 +842,7 @@ void CHW::DestroyDevice()
     BOOL is_windowed = m_ChainDesc.Windowed;
 #endif
 
-    if (!is_windowed) {
+    if (m_pSwapChain && !is_windowed) {
         m_pSwapChain->SetFullscreenState(FALSE, NULL);
 
 #ifndef RAYLINK_DX12
@@ -1415,6 +1415,7 @@ Msg							("[%s]",_tmp[i]);
 */
 void free_vid_mode_list()
 {
+	if (!vid_mode_token) return;
 	for (int i = 0; vid_mode_token[i].name; i++)
 	{
         xr_free(vid_mode_token[i].name);
@@ -1427,32 +1428,16 @@ void fill_vid_mode_list(CHW* _hw)
 {
 	if (vid_mode_token != NULL) return;
 	xr_vector<LPCSTR> _tmp;
-    xr_vector<DXGI_MODE_DESC> modes;
 
-	UINT num = 0;
-	DXGI_FORMAT format = DXGI_FORMAT_R8G8B8A8_UNORM;
-	UINT flags = 0;
-
-	// coop: a server's process has no display output (CHW::CreateDevice): its list is empty, still allocated and terminated
-	if (_hw->m_pOutput)
-	{
-		// Get the number of display modes available
-		_hw->m_pOutput->GetDisplayModeList(format, flags, &num, 0);
-
-		// Get the list of display modes
-		modes.resize(num);
-		_hw->m_pOutput->GetDisplayModeList(format, flags, &num, &modes.front());
-	}
-
-	for (u32 i = 0; i < num; ++i)
-	{
-        DXGI_MODE_DESC& desc = modes[i];
+    // A server has no display. It still gets the same terminated empty list as a disconnected output.
+    for (const auto& desc : coop_render::display_modes(_hw->m_pOutput, DXGI_FORMAT_R8G8B8A8_UNORM))
+    {
 		string32 str;
 
         if (desc.Width < 800)
             continue;
 
-            xr_sprintf(str, sizeof(str), "%dx%d", desc.Width, desc.Height);
+        xr_sprintf(str, sizeof(str), "%ux%u", desc.Width, desc.Height);
 
         if (_tmp.end() != std::find_if(_tmp.begin(), _tmp.end(), _uniq_mode(str)))
             continue;

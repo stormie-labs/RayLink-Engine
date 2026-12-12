@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../../../xrCore/gpu_device_lost.h"
 #include "device_output_hdr.h"
 #include "device_output_mode.h"
 #ifdef RAYLINK_DX12
@@ -99,20 +100,51 @@ inline void resize_target(CHW& hw)
         Msg("! ResizeTarget failed (0x%08x)", u32(targetResult));
 }
 
-inline void resize_output(CHW& hw)
+inline HRESULT resize_buffers(CHW& hw)
 {
+    const auto device_failed = [](HRESULT result)
+    {
+        return xr_gpu::is_device_lost(result) || result == DXGI_ERROR_DRIVER_INTERNAL_ERROR;
+    };
     auto& cd = hw.m_ChainDesc;
     HRESULT resized = hw.m_pSwapChain->ResizeBuffers(cd.BufferCount, cd.Width, cd.Height, cd.Format, cd.Flags);
-    if (FAILED(resized) && hdr10_active(hw))
+    if (FAILED(resized) && !device_failed(resized) && hdr10_active(hw))
     {
         Msg("! HDR10 resize failed (0x%08x), retrying SDR", u32(resized));
         cd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
         resized = hw.m_pSwapChain->ResizeBuffers(cd.BufferCount, cd.Width, cd.Height, cd.Format, cd.Flags);
     }
-    // The stock Reset checked this with CHK_DX, which a release build skips: a failed resize keeps the old buffers and
-    // the game runs on. The line in the log is all that is added.
+    if (device_failed(resized))
+        return resized;
+    if (SUCCEEDED(resized) && cd.Width && cd.Height)
+        return S_OK;
+
+    // A refused resize retains the old buffers. A zero dimension lets DXGI choose the size.
+    // In both cases the depth view must use the same dimensions as the actual color buffer.
+    DXGI_SWAP_CHAIN_DESC1 actual{};
+    const HRESULT described = hw.m_pSwapChain->GetDesc1(&actual);
+    if (FAILED(described))
+        return described;
+    if (!actual.Width || !actual.Height || !actual.BufferCount || actual.Format == DXGI_FORMAT_UNKNOWN)
+        return DXGI_ERROR_INVALID_CALL;
     if (FAILED(resized))
-        Msg("! ResizeBuffers failed (0x%08x)", u32(resized));
+        Msg("! ResizeBuffers failed (0x%08x), requested %ux%u, keeping %ux%u",
+            u32(resized), cd.Width, cd.Height, actual.Width, actual.Height);
+    cd.Width = actual.Width;
+    cd.Height = actual.Height;
+    cd.Format = actual.Format;
+    cd.BufferCount = actual.BufferCount;
+    return S_OK;
+}
+
+inline void resize_output(CHW& hw)
+{
+    const HRESULT resized = resize_buffers(hw);
+#ifdef RAYLINK_DX12
+    dx12::Require(resized, "swap chain resize");
+#else
+    R_CHK(resized);
+#endif
     configure_output(hw);
 }
 }
