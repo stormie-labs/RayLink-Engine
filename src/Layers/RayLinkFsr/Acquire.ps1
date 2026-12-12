@@ -1,12 +1,16 @@
 [CmdletBinding(DefaultParameterSetName='Verify')]
 param(
+    [switch]$Intel,
     [Parameter(ParameterSetName='Online', Mandatory=$true)][switch]$Fetch,
     [Parameter(ParameterSetName='Offline', Mandatory=$true)][string]$Source
 )
 $ErrorActionPreference = 'Stop'
-$manifest = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'sdk.json') | ConvertFrom-Json
-$base = 'https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/' + $manifest.commit
-$cache = Join-Path $PSScriptRoot 'sdk'
+$vendor = if ($Intel) { 'XeSS' } else { 'FidelityFX' }
+$repository = if ($Intel) { 'intel/xess' } else { 'GPUOpen-LibrariesAndSDKs/FidelityFX-SDK' }
+$directory = if ($Intel) { 'intel-sdk' } else { 'sdk' }
+$manifest = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot "$directory.json") | ConvertFrom-Json
+$base = "https://raw.githubusercontent.com/$repository/" + $manifest.commit
+$cache = Join-Path $PSScriptRoot $directory
 $allowed = @($manifest.files.PSObject.Properties.Name)
 
 function Assert-CacheContents([string]$directory) {
@@ -38,8 +42,8 @@ foreach ($entry in $manifest.files.PSObject.Properties) {
         else { Invoke-WebRequest -UseBasicParsing -MaximumRedirection 0 "$base/$($entry.Name)" -OutFile $file }
     }
     if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $entry.Value) {
-        throw "FidelityFX integrity check failed for $file"
+        throw "$vendor integrity check failed for $file"
     }
 }
 Assert-CacheContents $cache
-Write-Output "Verified FidelityFX SDK $($manifest.version) at $($manifest.commit)"
+Write-Output "Verified $vendor SDK $($manifest.version) at $($manifest.commit)"

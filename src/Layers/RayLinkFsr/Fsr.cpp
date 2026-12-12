@@ -1,5 +1,6 @@
 #define NOMINMAX
 #include "Fsr.h"
+#include "RuntimeLibrary.h"
 #include "Settings.h"
 #include "Temporal.h"
 #include "SkinMotion.h"
@@ -9,6 +10,10 @@
 #include <chrono>
 #ifdef RAYLINK_NVIDIA
 #include "../RayLinkNv/Nvidia.h"
+#endif
+#ifdef RAYLINK_INTEL
+#include "XeSS.h"
+#include "XeFrameGeneration.h"
 #endif
 #include "../xrRenderDX12/Scene/Context.h"
 #include <d3dcompiler.h>
@@ -45,16 +50,7 @@ struct Api
     bool load()
     {
         if (module) return true;
-        HMODULE owner{};
-        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                reinterpret_cast<LPCWSTR>(this), &owner)) return false;
-        wchar_t path[32768];
-        const auto length = GetModuleFileNameW(owner, path, ARRAYSIZE(path));
-        if (!length || length >= ARRAYSIZE(path)) return false;
-        std::wstring file(path, length);
-        file.resize(file.find_last_of(L"\\/") + 1);
-        file += L"amd_fidelityfx_dx12.dll";
-        module = LoadLibraryExW(file.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+        module = LoadAdjacentRuntime(this, L"amd_fidelityfx_dx12.dll");
         if (!module) return false;
         create = reinterpret_cast<PfnFfxCreateContext>(GetProcAddress(module, "ffxCreateContext"));
         destroy = reinterpret_cast<PfnFfxDestroyContext>(GetProcAddress(module, "ffxDestroyContext"));
@@ -95,7 +91,7 @@ struct State
     UINT64 frame{};
     Camera previous{}, current{};
     bool reset{}, history{}, submitted{}, failed{}, generationFailed{};
-    bool nvidia{}, nvUpscale{}, nvGenerate{};
+    bool nvidia{}, nvUpscale{}, nvGenerate{}, xeUpscale{}, xeGenerate{};
     float skippedMilliseconds{};
     std::unique_ptr<Context> effects, skinContext;
     ComPtr<Image> depth, skin;
@@ -189,7 +185,7 @@ bool resources(Context* device, ID3D12Device* native)
         !texture(device, s.depth, s.size, DXGI_FORMAT_R24G8_TYPELESS, depthFlags) ||
         !texture(device, s.z, s.size, DXGI_FORMAT_R32_FLOAT, uav) ||
         !texture(device, s.motion, s.size, DXGI_FORMAT_R16G16_FLOAT, uav)) return false;
-    if (!s.upscale && !s.nvUpscale) s.output = s.input;
+    if (!s.upscale && !s.nvUpscale && !s.xeUpscale) s.output = s.input;
     else if (!texture(device, s.output, s.display, DXGI_FORMAT_R8G8B8A8_UNORM, uav)) return false;
     s.skinContext = std::make_unique<Context>(device->Recording());
     if (FAILED(s.skinContext->Initialize()) ||
@@ -398,6 +394,9 @@ HRESULT disableGeneration(bool drainEvenIfDetached = false)
 #ifdef RAYLINK_NVIDIA
     if (s.nvidia && FAILED(RayLinkNv::SuspendTemporal())) return block("NVIDIA generation suspension failed");
 #endif
+#ifdef RAYLINK_INTEL
+    if (s.xeGenerate && FAILED(RayLinkXe::Generation::Suspend())) return block("XeSS frame generation suspension failed");
+#endif
     generationActive = Off;
     return S_OK;
 }
@@ -419,18 +418,65 @@ bool prepare()
     return api.dispatch(&s.generate, &d.header) == FFX_API_RETURN_OK;
 }
 
+#if defined(RAYLINK_NVIDIA) || defined(RAYLINK_INTEL)
+NativeFrame nativeFrame(bool up, bool generateFrames)
+{
+    return {s.frames->List(), s.input->Native(), s.z->Native(), s.motion->Native(),
+        s.output->Native(), &s.current, s.reset ? &s.current : &s.previous, s.jitter.x, s.jitter.y,
+        s.reset, up, generateFrames, s.size.width, s.size.height, s.display.width, s.display.height};
+}
+
+int nativeJitterPhases()
+{
+    const float ratio = float(s.display.width) / float(s.size.width);
+    return int(std::ceil(8.f * ratio * ratio));
+}
+#endif
+
+#ifdef RAYLINK_INTEL
+bool tagXeFrame()
+{
+    for (auto* image : {s.z.Get(), s.motion.Get(), s.output.Get()})
+    {
+        CHECK_DX(image->Surface().Transition(*s.frames, D3D12_RESOURCE_STATE_COPY_SOURCE));
+    }
+    if (!RayLinkXe::Generation::Tag(nativeFrame(s.xeUpscale, true)))
+    {
+        s.log("XeSS frame inputs rejected. Continuing with real frames");
+        s.generationFailed = true;
+        if (FAILED(RayLinkXe::Generation::Suspend()))
+        {
+            block("XeSS frame generation suspension failed");
+            return false;
+        }
+    }
+    for (auto* image : {s.z.Get(), s.motion.Get(), s.output.Get()})
+    {
+        CHECK_DX(image->Surface().Transition(*s.frames, readState));
+    }
+    return true;
+}
+#endif
+
 bool recordEffects()
 {
 #ifdef RAYLINK_NVIDIA
     if (s.nvidia)
     {
-        const NativeFrame frame{s.frames->List(), s.input->Native(), s.z->Native(), s.motion->Native(),
-            s.output->Native(), &s.current, s.reset ? &s.current : &s.previous, s.jitter.x, s.jitter.y,
-            s.reset, s.nvUpscale, s.nvGenerate, s.size.width, s.size.height, s.display.width, s.display.height};
-        if (!RayLinkNv::DispatchTemporal(frame)) return false;
+        if (!RayLinkNv::DispatchTemporal(nativeFrame(s.nvUpscale, s.nvGenerate))) return false;
         generationActive = RayLinkNv::GenerationActive() ? Dlss : Off;
         return true;
     }
+#endif
+#ifdef RAYLINK_INTEL
+    if (s.xeUpscale)
+    {
+        transition(readState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        const bool ok = RayLinkXe::Dispatch(nativeFrame(true, false));
+        transition(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, readState);
+        if (!ok) return false;
+    }
+    if (s.xeGenerate && !s.generationFailed) return tagXeFrame();
 #endif
     if (s.upscale && !upscale()) return false;
     if (s.generate && !s.generationFailed && !s.reset)
@@ -527,6 +573,31 @@ bool CreateSwapChain(IDXGIFactory* factory, HWND window, DXGI_SWAP_CHAIN_DESC1& 
     return true;
 }
 
+void UpdateXeSSAvailability(ID3D12Device* device)
+{
+#ifdef RAYLINK_INTEL
+    const bool hardware = device && hardwareAdapter(device);
+    xessAvailable = hardware && RayLinkXe::Available(device);
+    xessFgAvailable = hardware && RayLinkXe::Generation::Available(device);
+#else
+    (void)device;
+#endif
+}
+
+HRESULT CreateXeSSSwapChain(IDXGIFactory2* factory, HWND window, const DXGI_SWAP_CHAIN_DESC1& desc,
+    const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fullscreen, ID3D12CommandQueue* queue, IDXGISwapChain4** result)
+{
+#ifdef RAYLINK_INTEL
+    if (FAILED(s.fault) || RequestedGeneration() != Xess || !queue) return S_FALSE;
+    ComPtr<ID3D12Device> device;
+    if (FAILED(queue->GetDevice(IID_PPV_ARGS(&device))) || !hardwareAdapter(device.Get())) return S_FALSE;
+    return RayLinkXe::Generation::CreateSwapChain(factory, window, desc, fullscreen, queue, result);
+#else
+    (void)factory; (void)window; (void)desc; (void)fullscreen; (void)queue; (void)result;
+    return S_FALSE;
+#endif
+}
+
 Targets Initialize(Context* device, unsigned width, unsigned height, DXGI_FORMAT format, Log log)
 {
     if (FAILED(s.fault) || s.queue) return {};
@@ -550,7 +621,34 @@ Targets Initialize(Context* device, unsigned width, unsigned height, DXGI_FORMAT
         return {};
     }
     s.size = s.display = {width, height};
-    if (upscaler == Dlss || requested == Dlss)
+    if (upscaler == Xess || requested == Xess)
+    {
+#ifdef RAYLINK_INTEL
+        UpdateXeSSAvailability(native);
+        if (upscaler == Xess)
+        {
+            s.xeUpscale = xessAvailable && RayLinkXe::Initialize(native, quality, width, height, s.size.width, s.size.height);
+            if (!s.xeUpscale)
+            {
+                log("XeSS runtime or device unavailable. Using native rendering");
+                if (!RayLinkXe::Release()) { block("XeSS context destruction failed"); return {}; }
+            }
+            else s.phases = nativeJitterPhases();
+        }
+        s.xeGenerate = requested == Xess && RayLinkXe::Generation::UsesQueue(queue);
+        if (requested == Xess && !s.xeGenerate) log("XeSS frame generation proxy unavailable. Using real frames");
+        if (!s.xeUpscale && !s.xeGenerate)
+        {
+            BeforeResize();
+            return {};
+        }
+#else
+        log("XeSS integration unavailable in this build");
+        BeforeResize();
+        return {};
+#endif
+    }
+    else if (upscaler == Dlss || requested == Dlss)
     {
 #ifdef RAYLINK_NVIDIA
         s.nvidia = true;
@@ -565,8 +663,7 @@ Targets Initialize(Context* device, unsigned width, unsigned height, DXGI_FORMAT
             BeforeResize();
             return {};
         }
-        const float ratio = float(width) / float(s.size.width);
-        s.phases = int(std::ceil(8.f * ratio * ratio));
+        s.phases = nativeJitterPhases();
 #else
         log("NVIDIA integration unavailable in this build");
         BeforeResize();
@@ -609,13 +706,19 @@ Targets Initialize(Context* device, unsigned width, unsigned height, DXGI_FORMAT
         }
         else if (requested == Fsr) log("Frame generation needs a supported proxy on the scene queue");
     }
-    if ((!s.nvidia && !s.upscale && !s.generate) || !resources(s.effects.get(), native))
+    if ((!s.nvidia && !s.xeUpscale && !s.xeGenerate && !s.upscale && !s.generate) || !resources(s.effects.get(), native))
     {
         log("Temporal effects disabled. Using native rendering");
         BeforeResize();
         return {};
     }
-    upscaleActive = s.nvUpscale ? Dlss : (s.upscale ? Fsr : Off);
+    if (s.xeUpscale)
+    {
+        upscaleActive = Xess;
+        log("RayLink Intel XeSS active");
+    }
+    else if (s.nvUpscale) upscaleActive = Dlss;
+    else upscaleActive = s.upscale ? Fsr : Off;
     return {s.size.width, s.size.height, s.rtv.Get(), s.dsv.Get()};
 }
 
@@ -649,7 +752,7 @@ void Start(const Camera& camera, float& x, float& y)
     }
     s.reset = !s.history || CameraCut(s.previous, s.current);
     s.jitter = {};
-    if (s.nvUpscale && !s.failed && !camera.alternateView)
+    if ((s.nvUpscale || s.xeUpscale) && !s.failed && !camera.alternateView)
     {
         if (s.reset) s.sample = 0;
         s.jitter = {halton(s.sample + 1, 2), halton(s.sample + 1, 3)};
@@ -772,6 +875,30 @@ HRESULT Suspend()
     return s.fault;
 }
 
+HRESULT BeforeSwapPresent(UINT flags)
+{
+#ifdef RAYLINK_INTEL
+    if (FAILED(RayLinkXe::Generation::PresentStart(flags))) return block("XeSS frame presentation setup failed");
+#else
+    (void)flags;
+#endif
+    return S_OK;
+}
+
+void AfterSwapPresent(HRESULT status, UINT flags)
+{
+#ifdef RAYLINK_INTEL
+    const unsigned count = RayLinkXe::Generation::PresentEnd(status, flags);
+    if (s.xeGenerate && !(flags & DXGI_PRESENT_TEST))
+    {
+        if (count) generated.fetch_add(count);
+        generationActive = count ? Xess : Off;
+    }
+#else
+    (void)status; (void)flags;
+#endif
+}
+
 HRESULT BeforeResize()
 {
     // A failed drain or detach is retriable. Do not invalidate any borrowed
@@ -784,6 +911,9 @@ HRESULT BeforeResize()
 #ifdef RAYLINK_NVIDIA
     if (s.nvidia && FAILED(RayLinkNv::ReleaseTemporal())) return block("NVIDIA resource release failed");
 #endif
+#ifdef RAYLINK_INTEL
+    if (!RayLinkXe::Release()) return block("XeSS context destruction failed");
+#endif
     SkinMotion::Destroy();
     s = State{};
     temporalGpuUs = temporalWaitUs = proxyWaitUs = 0;
@@ -795,6 +925,11 @@ HRESULT BeforeResize()
 HRESULT Shutdown()
 {
     if (FAILED(BeforeResize())) return s.fault;
+#ifdef RAYLINK_INTEL
+    if (FAILED(RayLinkXe::Generation::Shutdown())) return block("XeSS frame generation shutdown failed");
+    if (!RayLinkXe::Shutdown()) return block("XeSS runtime shutdown failed");
+    xessAvailable = xessFgAvailable = 0;
+#endif
     if (!api.drop(proxy)) return block("AMD proxy destruction failed");
     proxyQueue = nullptr;
     swap = nullptr;

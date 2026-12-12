@@ -39,6 +39,32 @@ An enabled upscaler selects the provider. A mismatched generation request stays 
 
 AMD generation uses the same direct queue for interpolation and the next scene write. The renderer checks queue identity and disables asynchronous interpolation explicitly. Queue order protects the HUD-less color even when scaling is off and the next scene writes directly into that surface. See [AMD resource lifetime](https://gpuopen.com/manuals/fsr_sdk/techniques/frame-interpolation-api/#resource-lifetime). Enabling a separate interpolation queue requires independent color storage and synchronization. Presentation drains are reserved for detachment and teardown.
 
+## XeSS Super Resolution and Frame Generation
+
+The DX12 build accepts `-p:RayLinkIntel=true` to enable XeSS and XeLL. Provision or verify the pinned
+[Intel XeSS SDK 3.0.2](https://github.com/intel/xess/releases/tag/v3.0.2) with the same acquisition script.
+
+```powershell
+.\Acquire.ps1 -Intel -Fetch
+.\Acquire.ps1 -Intel
+```
+
+The target places `libxess.dll`, `libxess_fg.dll`, `libxell.dll`, and `XeSS-INTEL-LICENSE.txt` beside the executable.
+Distribute them together.
+The adapter loads the adjacent DLL and uses the SDK's input resolution for the selected quality preset.
+It converts the common current-to-previous UV motion into render pixels and uses low-resolution depth and
+LDR color. It dispatches on the normal temporal queue, with the same cut, resize and fallback paths as the
+other upscalers. Use `r4_upscaler xess` or the DX12 graphics menu. `r4_xess_available` reports that the
+adapter and runtime are available, and `r4_upscaler_active` reports the effective provider.
+
+Select `r4_framegen xess` with native resolution or XeSS upscaling. The proxy uses one interpolated frame per
+rendered frame and composites the existing HUD from the presented frame and the scene color before HUD drawing.
+The engine supplies the unjittered camera matrices, low-resolution depth and velocity, and display-resolution
+scene color. It records the vendor's input copies on the temporal queue before Present, then restores the
+input texture states. XeLL markers and frame inputs share one ID. Menu frames suspend generation and camera
+cuts reset the interpolation history. `r4_xess_fg_available` reports support. The effective mode and generated
+frame count come from the proxy's Present status.
+
 ## Presentation and overlay safety
 
 The proxy borrows the HUD-less output and the callback context. The renderer drains pending presentations, detaches generation and waits for completion before releasing either. A failed wait, detach or context destruction blocks presentation and retains the remaining resources. Full teardown can retry. On a terminal failure the process keeps the callback storage alive until exit. The standalone lifetime test injects failures at each stage.

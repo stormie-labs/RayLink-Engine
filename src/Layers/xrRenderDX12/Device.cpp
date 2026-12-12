@@ -280,6 +280,16 @@ HRESULT CreateSwapChain(IDXGIFactory2* factory, HWND window, DXGI_SWAP_CHAIN_DES
     if (nv != S_FALSE) return nv;
 #endif
     ComPtr<IDXGISwapChain4> proxy;
+    const HRESULT xe = RayLinkFsr::CreateXeSSSwapChain(factory, window, desc, &fullscreen, Queue(), &proxy);
+    if (FAILED(xe)) return xe;
+    if (xe != S_FALSE)
+    {
+        if (!proxy) return E_UNEXPECTED;
+        DX_TRY(proxy.CopyTo(chain));
+        // XeSS returns a fresh wait handle, as the native DXGI chain does.
+        waitable(false);
+        return S_OK;
+    }
     if (RayLinkFsr::CreateSwapChain(factory, window, desc, &fullscreen, Queue(), &proxy))
     {
         if (!proxy) return E_UNEXPECTED;
@@ -361,11 +371,17 @@ HRESULT Present(IDXGISwapChain1* chain, UINT interval, UINT flags)
     DX_TRY(RayLinkFsr::BeforePresent());
 #endif
     DX_TRY(Submit(chain));
+#ifndef RAYLINK_DX12_STANDALONE
+    DX_TRY(RayLinkFsr::BeforeSwapPresent(flags));
+#endif
 #ifdef RAYLINK_NVIDIA
     DX_TRY(RayLinkNv::PresentStart());
 #endif
     const auto start = Clock::now();
     const HRESULT status = chain->Present(interval, flags);
+#ifndef RAYLINK_DX12_STANDALONE
+    RayLinkFsr::AfterSwapPresent(status, flags);
+#endif
     if (compare::run)
     {
         ++compare::outputs;

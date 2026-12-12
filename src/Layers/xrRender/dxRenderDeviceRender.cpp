@@ -6,6 +6,9 @@
 #ifdef RAYLINK_NVIDIA
 #include "../RayLinkNv/Nvidia.h"
 #endif
+#ifdef RAYLINK_INTEL
+#include "../RayLinkFsr/XeFrameGeneration.h"
+#endif
 #endif
 
 #include "ResourceManager.h"
@@ -385,6 +388,9 @@ void dxRenderDeviceRender::Begin()
 {
 #ifdef RAYLINK_NVIDIA
 	RayLinkNv::RenderStart();
+#endif
+#ifdef RAYLINK_INTEL
+	RayLinkXe::Generation::RenderStart();
 #endif
 #if !defined(USE_DX10) && !defined(USE_DX11)
 	CHK_DX(HW.pDevice->BeginScene());

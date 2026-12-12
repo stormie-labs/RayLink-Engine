@@ -9,7 +9,7 @@
 // Present, after it already sampled input and simulated the next frame. With it the frame waits at its start, before
 // input and game logic, so the input a frame shows is younger by the time the queue had kept it.
 // Every swap chain of the renderer is created with the flag: the plain chain, the Streamline proxy and the FSR frame
-// generation proxy, which supplies its own object. The flag stays through every ResizeBuffers because they pass the
+// generation proxy, which supplies its own object, and the XeSS proxy. The flag stays through every ResizeBuffers via the
 // creation flags. Main thread only, except the counters the console reads.
 namespace dx12::latency
 {

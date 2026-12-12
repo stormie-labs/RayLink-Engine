@@ -114,14 +114,14 @@ public:
 
 static void RegisterTemporalCommands()
 {
-    CMD3(CCC_Token, "r4_upscaler", &RayLinkFsr::upscaler, RayLinkFsr::effects);
+    CMD3(CCC_Token, "r4_upscaler", &RayLinkFsr::upscaler, RayLinkFsr::upscalers);
     CMD3(CCC_Token, "r4_upscaler_quality", &RayLinkFsr::quality, RayLinkFsr::qualities);
     CMD4(CCC_Float, "r4_upscaler_sharpness", &RayLinkFsr::sharpness, 0.f, 1.f);
-    CMD3(CCC_Token, "r4_framegen", &RayLinkFsr::framegen, RayLinkFsr::effects);
+    CMD3(CCC_Token, "r4_framegen", &RayLinkFsr::framegen, RayLinkFsr::generators);
     CMD3(CCC_Token, "r4_reflex", &RayLinkFsr::reflex, RayLinkFsr::reflexModes);
     CMD4(CCC_Integer, "r4_dlss_multiplier", &RayLinkFsr::dlssMultiplier, 2, 6);
-    CMD3(CCC_ActiveEffect, "r4_upscaler_active", &RayLinkFsr::upscaleActive, RayLinkFsr::effects);
-    CMD3(CCC_ActiveEffect, "r4_framegen_active", &RayLinkFsr::generationActive, RayLinkFsr::effects);
+    CMD3(CCC_ActiveEffect, "r4_upscaler_active", &RayLinkFsr::upscaleActive, RayLinkFsr::upscalers);
+    CMD3(CCC_ActiveEffect, "r4_framegen_active", &RayLinkFsr::generationActive, RayLinkFsr::generators);
     CMD3(CCC_ActiveEffect, "r4_reflex_active", &RayLinkFsr::reflexActive, RayLinkFsr::reflexModes);
 #ifdef RAYLINK_DX12
     CMD1(CCC_FrameTimes, "r4_frame_times");
@@ -135,6 +135,8 @@ static void RegisterTemporalCommands()
 #endif
     CMD4(CCC_EffectCapability, "r4_nvidia_build", &RayLinkFsr::nvidiaBuild, 0, 1);
     CMD4(CCC_EffectCapability, "r4_dlss_available", &RayLinkFsr::dlssAvailable, 0, 1);
+    CMD4(CCC_EffectCapability, "r4_xess_available", &RayLinkFsr::xessAvailable, 0, 1);
+    CMD4(CCC_EffectCapability, "r4_xess_fg_available", &RayLinkFsr::xessFgAvailable, 0, 1);
     CMD4(CCC_EffectCapability, "r4_dlss_fg_max", &RayLinkFsr::dlssFgMax, 0, 6);
     CMD4(CCC_EffectCapability, "r4_reflex_available", &RayLinkFsr::reflexAvailable, 0, 1);
 }

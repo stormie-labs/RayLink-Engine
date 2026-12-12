@@ -7,10 +7,14 @@ namespace RayLinkFsr
 {
 bool CreateSwapChain(IDXGIFactory*, HWND, DXGI_SWAP_CHAIN_DESC1&, DXGI_SWAP_CHAIN_FULLSCREEN_DESC*,
     ID3D12CommandQueue*, IDXGISwapChain4**);
+HRESULT CreateXeSSSwapChain(IDXGIFactory2*, HWND, const DXGI_SWAP_CHAIN_DESC1&, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*,
+    ID3D12CommandQueue*, IDXGISwapChain4**);
 HRESULT Suspend();
 HRESULT BeforeResize();
 UINT64 GeneratedFrameDispatches();
 HRESULT BeforePresent();
+HRESULT BeforeSwapPresent(UINT flags);
+void AfterSwapPresent(HRESULT, UINT flags);
 HRESULT Shutdown();
 
 struct Camera
@@ -38,6 +42,7 @@ struct Targets
     dx12::scene::DepthStencilView* depth;
 };
 using Log = void (*)(const char*);
+void UpdateXeSSAvailability(ID3D12Device*);
 Targets Initialize(dx12::scene::Context*,
     unsigned width, unsigned height, DXGI_FORMAT, Log);
 // Call before any scene writes, including menus and secondary cameras.

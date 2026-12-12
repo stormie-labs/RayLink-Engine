@@ -2,6 +2,9 @@
 #ifdef RAYLINK_NVIDIA
 #include "../Layers/RayLinkNv/Nvidia.h"
 #endif
+#ifdef RAYLINK_INTEL
+#include "../Layers/RayLinkFsr/XeFrameGeneration.h"
+#endif
 #include "../xrCDB/frustum.h"
 #include "xr_ioconsole.h"
 #include "xr_input.h"
@@ -440,10 +443,16 @@ void CRenderDevice::on_idle()
 #ifdef RAYLINK_NVIDIA
 	RayLinkNv::SimulationStart();
 #endif
+#ifdef RAYLINK_INTEL
+	RayLinkXe::Generation::SimulationStart();
+#endif
 	{
 		RL_FRAME_SPAN(Move);
 		FrameMove();
 	}
+#ifdef RAYLINK_INTEL
+	RayLinkXe::Generation::SimulationEnd();
+#endif
 
     if (g_pGamePersistent != nullptr)
     {

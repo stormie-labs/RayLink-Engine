@@ -58,7 +58,7 @@ void BindContactHistory(dx12::ContactHistory& history, unsigned group)
 
 float GeometryMipBias()
 {
-    if (!sceneBias || !Temporal() || upscaleActive != Fsr ||
+    if (!sceneBias || !Temporal() ||
         RImplementation.phase != RImplementation.PHASE_NORMAL ||
         RCache.get_ZB() != HW.pBaseZB || RCache.get_RT() != RImplementation.Target->rt_Position->pRT)
         return 0.f;
@@ -93,10 +93,14 @@ void RecordSkin(CKinematics* Parent, ref_geom& hGeom, unsigned weights, unsigned
 void Allocate()
 {
     targets = {};
-    if (!dx12::Device() || (!upscaler && !framegen)) return;
-    if (RImplementation.o.dx10_msaa || RImplementation.o.dx11_hdr10)
+    auto* device = dx12::Device();
+    const bool incompatible = RImplementation.o.dx10_msaa || RImplementation.o.dx11_hdr10 ||
+        HW.m_ChainDesc.Format != DXGI_FORMAT_R8G8B8A8_UNORM;
+    UpdateXeSSAvailability(incompatible ? nullptr : device);
+    if (!device || (!upscaler && !framegen)) return;
+    if (incompatible)
     {
-        log("MSAA or HDR10 active. Keeping native rendering");
+        log("Temporal effects unavailable with the current display format or multisampling. Using native rendering");
         return;
     }
     targets = Initialize(HW.pContext,
@@ -142,7 +146,10 @@ void BeginScene(bool temporal)
     camera.scopeActive = Device.m_SecondViewport.IsSVPActive();
     camera.scopeOverlay = scope_3D_fake_enabled != 0;
     Start(camera, jitterX, jitterY);
-    sceneBias = upscaleActive == Fsr ? RecommendedBias(targets.width, Device.dwWidth) : 0.f;
+    sceneBias = 0.f;
+    if (upscaleActive == Fsr) sceneBias = RecommendedBias(targets.width, Device.dwWidth);
+    else if (upscaleActive == Xess && targets.width < Device.dwWidth)
+        sceneBias = std::log2(float(targets.width) / float(Device.dwWidth));
     RCache.set_xform_project(Device.mProject);
 }
 

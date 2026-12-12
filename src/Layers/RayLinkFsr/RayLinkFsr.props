@@ -28,4 +28,23 @@
     <Copy SourceFiles="$(RayLinkFsrDir)sdk\PrebuiltSignedDLL\amd_fidelityfx_dx12.dll;$(RayLinkFsrDir)sdk\LICENSE.txt;$(RayLinkFsrDir)sdk\sdk\include\FidelityFX\host\backends\dx12\license.txt"
           DestinationFiles="$(xrGameDir)bin_dbg\amd_fidelityfx_dx12.dll;$(xrGameDir)bin_dbg\FidelityFX-AMD-LICENSE.txt;$(xrGameDir)bin_dbg\FidelityFX-Microsoft-LICENSE.txt" SkipUnchangedFiles="true" />
   </Target>
+  <ItemDefinitionGroup Condition="'$(RayLinkIntel)'=='true'">
+    <ClCompile>
+      <PreprocessorDefinitions>RAYLINK_INTEL;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+  </ItemDefinitionGroup>
+  <ItemGroup Condition="'$(RayLinkIntel)'=='true'">
+    <ClCompile Include="$(RayLinkFsrDir)XeSS.cpp;$(RayLinkFsrDir)XeFrameGeneration.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <ExceptionHandling>Sync</ExceptionHandling>
+      <ForcedIncludeFiles></ForcedIncludeFiles>
+    </ClCompile>
+  </ItemGroup>
+  <Target Name="VerifyRayLinkIntel" BeforeTargets="ClCompile" Condition="'$(RayLinkIntel)'=='true'">
+    <Exec Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(RayLinkFsrDir)Acquire.ps1&quot; -Intel" />
+  </Target>
+  <Target Name="StageRayLinkIntel" AfterTargets="Build" DependsOnTargets="VerifyRayLinkIntel" Condition="'$(RayLinkIntel)'=='true'">
+    <Copy SourceFiles="$(RayLinkFsrDir)intel-sdk\bin\libxess.dll;$(RayLinkFsrDir)intel-sdk\bin\libxess_fg.dll;$(RayLinkFsrDir)intel-sdk\bin\libxell.dll;$(RayLinkFsrDir)intel-sdk\LICENSE.txt"
+          DestinationFiles="$(xrGameDir)bin_dbg\libxess.dll;$(xrGameDir)bin_dbg\libxess_fg.dll;$(xrGameDir)bin_dbg\libxell.dll;$(xrGameDir)bin_dbg\XeSS-INTEL-LICENSE.txt" SkipUnchangedFiles="true" />
+  </Target>
 </Project>
