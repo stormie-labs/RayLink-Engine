@@ -428,7 +428,9 @@ UINT64 Frames::CompletedSubmission() const
 
 HRESULT Frames::WaitFor(UINT64 value, FenceWait reason)
 {
-    if (!state || state->recording) return E_UNEXPECTED;
+    // Begin retired its slot before opening the list. Collect only visits
+    // submitted slots, so a readback can finish without closing this list.
+    if (!state) return E_UNEXPECTED;
     if (value > state->submitted || static_cast<UINT>(reason) >= static_cast<UINT>(FenceWait::Count))
         return E_INVALIDARG;
     return state->Collect(value, reason);

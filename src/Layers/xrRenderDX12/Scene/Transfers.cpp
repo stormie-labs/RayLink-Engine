@@ -395,7 +395,7 @@ try
             }
             // A retry may arrive while unrelated commands are being recorded.
             if (recording.Frames().CompletedSubmission() < m.pending)
-                COPY_TRY(recording.Submit(true, native::FenceWait::Readback));
+                COPY_TRY(recording.Frames().WaitFor(m.pending, native::FenceWait::Readback));
             if (buffer)
             {
                 void* ptr{};
