@@ -382,7 +382,7 @@ void CRenderDevice::on_idle()
 
 	PROF_FRAME("Main Thread");
 
-	const u32 FrameStartTime = timeGetTime(); // Anomaly Coop: not TimerGlobal, a paused game has frames too
+	const u32 FrameStartTime = frame_latency::StartFrameTime(); // coop: wait for display room before recording frame work, even when the game is paused
 
 	START_PROFILE("Set stat gathering");
 	if (psDeviceFlags.test(rsStatistic))
@@ -1077,5 +1077,5 @@ void CRenderDevice::CSecondVPParams::SetSVPActive(bool bState) //--#SM+#-- +Seco
 
 bool CRenderDevice::CSecondVPParams::IsSVPFrame() //--#SM+#-- +SecondVP+
 {
-	return IsSVPActive() && Device.dwFrame % frameDelay == 0;
+	return coop::lens_view::second_view_frame(IsSVPActive(), Device.dwFrame, frameDelay); // coop: a renderer with the lens pass draws the second view inside the frame
 }

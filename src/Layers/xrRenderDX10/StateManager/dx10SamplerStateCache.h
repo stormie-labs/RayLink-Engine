@@ -1,9 +1,7 @@
 #ifndef	dx10SamplerStateCache_included
 #define	dx10SamplerStateCache_included
 #pragma once
-#ifdef RAYLINK_DX12
-#include "../../RayLinkFsr/GeometrySampler.h" // coop: DX12 geometry samplers
-#endif
+#include "../../xrRender/coop/sampler_record.h" // coop: spare state and DX12 geometry samplers of a record
 
 
 class dx10SamplerStateCache
@@ -45,13 +43,10 @@ private:
 	typedef ID3DSamplerState IDeviceState;
 	typedef D3D_SAMPLER_DESC StateDecs;
 
-	struct StateRecord
+	struct StateRecord : sampler_reuse::RecordExtras<IDeviceState> // coop: spare state, DX12 geometry variants
 	{
 		u32 m_crc;
 		IDeviceState* m_pState;
-#ifdef RAYLINK_DX12
-		RayLinkFsr::GeometrySampler geometry; // coop: variant follows its base sampler
-#endif
 	};
 
 private:

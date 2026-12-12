@@ -609,6 +609,7 @@ void install_server(Session& s)
 	s.on(Msg::ReqItemEvent, &host_on_item_event); // ReqMoney: coop_money
 	s.on(Msg::ReqLaunch, &host_on_launch);
 	s.on(Msg::IdLeaseAck, &host_on_lease_ack);
+	s.on(Msg::IdLeaseKeep, &host_on_lease_keep);
 }
 
 void install_client(Endpoint& e)
@@ -767,6 +768,9 @@ void print_status()
 		    ls.spent, g_hl.spawns, g_hl.clones, g_hl.ack_ids, g_hl.acks, g_hl.ack_not_his, g_hl.bad_acks, ls.dropped,
 		    ls.voided, g_hl.not_his, g_hl.short_of_ids,
 		    g_pGameLevel && Level().Server ? Level().Server->AvailableIDBlocks() : 0u);
+		::Msg("[coop]   ids kept for personal map zones: %llu kept in %llu messages (at most %u a player), %llu refused "
+		      "(not in the player's lease), %llu over the limit (left in the lease), %llu malformed",
+		    ls.kept, g_hl.keeps, u32(lease::kMaxKeptIds), ls.keep_not_his, ls.keep_full, g_hl.bad_keeps);
 		using ledger::UpgradeVerdict;
 		const auto upgrade_refused = [](UpgradeVerdict v) { return g_upgrades.verdicts[u32(v)]; };
 		::Msg("[coop]   upgrades at a mechanic (F2 T5): %llu bought (%llu RU charged), %llu already there, refused: no "
@@ -826,16 +830,20 @@ void print_status()
 	    g_lc.held, (u32)held, g_lc.held_dropped, g_lc.clones_refused, g_lc.temps_left, g_lc.quarantine_left);
 	size_t backlog = 0;
 	zones::Book::Stats zone_stats;
-	size_t zones_alive = 0;
+	size_t zones_alive = 0, zones_spare = 0, zones_kept = 0;
 	{
 		xrCriticalSectionGuard guard(g_out_lock);
 		backlog = g_spawn_backlog.size();
 		zone_stats = g_zones.stats();
 		zones_alive = g_zones.size();
+		zones_spare = g_zones.spare();
+		zones_kept = g_zones.kept();
 	}
-	::Msg("[coop]   personal map zones: %u alive here, %llu made, %llu released, %llu refused (no leased id to spare), "
-	      "%llu ids not lent out again, %llu let go of while their world was going",
-	    (u32)zones_alive, zone_stats.issued, zone_stats.retired, zone_stats.refused, zone_stats.lost, g_lc.zones_left);
+	::Msg("[coop]   personal map zones: %u alive here, %u spare ids, %u of %u ids kept; %llu made (%llu on a spare id), %llu "
+	      "released, %llu refused (no id to spare), %llu ids not lent out again, %llu let go of while their world was going; "
+	      "%llu ids told to the host in %llu messages",
+	    (u32)zones_alive, (u32)zones_spare, (u32)zones_kept, u32(lease::kMaxKeptIds), zone_stats.issued, zone_stats.reused,
+	    zone_stats.retired, zone_stats.refused, zone_stats.lost, g_lc.zones_left, g_lc.kept_ids, g_lc.keeps);
 	::Msg("[coop]   leased ids, round 2: %u spawn requests wait for the pace (%llu frames paced), %llu creates in the "
 	      "host's budget queue, %llu asked again for want of an answer, %llu taken back unanswered, %llu clones refused "
 	      "as not a variant",

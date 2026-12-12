@@ -52,7 +52,7 @@ void CRender::level_Load(IReader* fs)
 			LPSTR delim = strchr(n_sh, '/');
 			*delim = 0;
 			xr_strcpy(n_tlist, delim + 1);
-			RL_LEVEL_LOAD(dx12::LevelLoadTimings::MaterialSlot material(timings, i));
+			RL_LEVEL_LOAD(dx12::LevelLoadTimings::MaterialSlot material(timings, i, n_sh, n_tlist));
 			Shaders[i] = dxRenderDeviceRender::Instance().Resources->Create(n_sh, n_tlist);
 		}
 		chunk->close();

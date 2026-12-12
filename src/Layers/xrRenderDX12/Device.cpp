@@ -1,6 +1,7 @@
 #include "Device.h"
 #include "FrameTrace.h"
 #include "FrameComparison.h"
+#include "FrameLatency.h"
 #include "Scene/Context.h"
 #include "Scene/Recorder.h"
 #include <d3d12sdklayers.h>
@@ -83,6 +84,7 @@ struct Graphics
     ComPtr<scene::Context> context;
     ComPtr<scene::Image> color;
     OutputTimings timings;
+    native::Frames::BarrierCounts barrierMark;
     unsigned treeInstances{}, treeDraws{};
     unsigned canopyInstances{}, canopyDraws{};
     bool samplePasses{};
@@ -113,7 +115,11 @@ try
     D3D12_COMMAND_QUEUE_DESC desc{};
     DX_TRY(native->CreateCommandQueue(&desc, IID_PPV_ARGS(&queue)));
     auto next = std::make_unique<Graphics>();
-    DX_TRY(next->recorder.Initialize(native.Get(), queue.Get()));
+    char store[MAX_PATH]{};
+#ifndef RAYLINK_DX12_STANDALONE
+    if (!pipeline_time::PipelineStore(store, sizeof(store))) store[0] = 0;
+#endif
+    DX_TRY(next->recorder.Initialize(native.Get(), queue.Get(), 3, store));
     next->context.Attach(new scene::Context(next->recorder));
     DX_TRY(next->context->Initialize());
     *level = D3D_FEATURE_LEVEL_11_0; // The renderer selects SM5 shader permutations from this value.
@@ -256,19 +262,41 @@ HRESULT CheckDisplays()
     return found ? S_OK : DXGI_ERROR_NOT_FOUND;
 }
 
+// desc keeps the flags the chain was created with: every ResizeBuffers passes them on.
 HRESULT CreateSwapChain(IDXGIFactory2* factory, HWND window, DXGI_SWAP_CHAIN_DESC1& desc,
     DXGI_SWAP_CHAIN_FULLSCREEN_DESC& fullscreen, IDXGISwapChain1** chain)
 {
+    latency::Detach();
+    desc.Flags |= latency::Flag();
+    const auto waitable = [&](bool borrowed) {
+        if (desc.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT)
+            latency::Attach(*chain, borrowed);
+    };
 #ifndef RAYLINK_DX12_STANDALONE
 #ifdef RAYLINK_NVIDIA
     const HRESULT nv = RayLinkNv::CreateSwapChain(Device(), Queue(), factory, window, desc, fullscreen, chain);
+    if (SUCCEEDED(nv) && nv != S_FALSE) waitable(false);
     if (nv != S_FALSE) return nv;
 #endif
     ComPtr<IDXGISwapChain4> proxy;
     if (RayLinkFsr::CreateSwapChain(factory, window, desc, &fullscreen, Queue(), &proxy))
-        return proxy ? proxy.CopyTo(chain) : E_UNEXPECTED;
+    {
+        if (!proxy) return E_UNEXPECTED;
+        DX_TRY(proxy.CopyTo(chain));
+        // The frame generation proxy hands out an object of its own, which it signals as it presents.
+        waitable(true);
+        return S_OK;
+    }
 #endif
-    return factory->CreateSwapChainForHwnd(Queue(), window, &desc, &fullscreen, nullptr, chain);
+    HRESULT hr = factory->CreateSwapChainForHwnd(Queue(), window, &desc, &fullscreen, nullptr, chain);
+    if (FAILED(hr) && (desc.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT))
+    {
+        // A system without the waitable object keeps DXGI's limit inside Present.
+        desc.Flags &= ~UINT(DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT);
+        hr = factory->CreateSwapChainForHwnd(Queue(), window, &desc, &fullscreen, nullptr, chain);
+    }
+    if (SUCCEEDED(hr)) waitable(false);
+    return hr;
 }
 
 HRESULT CreateColor(IDXGISwapChain1* chain, scene::Image** texture)
@@ -301,16 +329,23 @@ HRESULT Submit(IDXGISwapChain1* chain)
     DX_TRY(rec.Begin());
     auto& frames = rec.Frames();
     DX_TRY(frames.KeepAlive(output.Get()));
-    DX_TRY(gpu->color->Surface().Transition(frames, D3D12_RESOURCE_STATE_COPY_SOURCE));
     D3D12_RESOURCE_BARRIER barrier{};
     barrier.Transition = {output.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
         D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST};
-    rec.List()->ResourceBarrier(1, &barrier);
+    {
+        native::Frames::Batch pair(frames);
+        DX_TRY(gpu->color->Surface().Transition(frames, D3D12_RESOURCE_STATE_COPY_SOURCE));
+        frames.Barrier(barrier);
+    }
     rec.List()->CopyResource(output.Get(), gpu->color->Native());
     std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
-    rec.List()->ResourceBarrier(1, &barrier);
+    frames.Barrier(barrier);
     gpu->timings.waitUs = frames.LastWaitMs() * 1000.0;
     gpu->timings.gpuBatchUs = frames.LastGpuMs() * 1000.0;
+    const auto barriers = frames.Barriers();
+    gpu->timings.barrierCalls = barriers.calls - gpu->barrierMark.calls;
+    gpu->timings.barriers = barriers.barriers - gpu->barrierMark.barriers;
+    gpu->barrierMark = barriers;
     if (auto* row = trace::capture.Current()) frames.FinishPasses(row->ticket, trace::Receive);
     else if (gpu->samplePasses) frames.FinishPasses();
     const auto start = Clock::now();
@@ -336,6 +371,7 @@ HRESULT Present(IDXGISwapChain1* chain, UINT interval, UINT flags)
         compare::presented = status == S_OK && !(flags & DXGI_PRESENT_TEST) ? trace::Now() : 0;
     }
     gpu->timings.presentUs = ElapsedUs(start);
+    if (status == S_OK && !(flags & DXGI_PRESENT_TEST)) latency::Presented();
 #ifdef RAYLINK_NVIDIA
     RayLinkNv::PresentEnd();
 #endif
@@ -393,6 +429,7 @@ HRESULT BeforeResize(bool keepSceneViews)
 
 HRESULT Shutdown()
 {
+    latency::Detach();
     if (!gpu) return S_OK;
     DX_TRY(BeforeResize());
 #ifndef RAYLINK_DX12_STANDALONE

@@ -5,7 +5,6 @@
 #include "../coop_manager.h"
 #include "../coop_requests.h" // the world takes a weapon's stamp from its map server's spawn
 #include "xrCoop/coop_mode.h"
-#include "xrCoop/coop_voice_rules.h"
 #include "xrCoop/srv/coop_session_srv.h"
 #include "xrCoop/srv/coop_srv_departure_rules.h"
 
@@ -25,85 +24,6 @@ namespace coop
 {
 namespace mapserver
 {
-namespace
-{
-struct RemoteRadio
-{
-	voice_radio::Radio radio;
-	u64 seen = 0;
-	u16 level = kNoLevel;
-	PeerId bridge = kInvalidPeer;
-	PlayerKey player{};
-};
-
-std::array<RemoteRadio, kMaxPeerSlots> radio_directory;
-
-bool radio_is_current(const RemoteRadio& entry, const PeerInfo& player, u64 now)
-{
-	return entry.radio.kind == voice_radio::Kind::Walkie && entry.player == player.key &&
-		now - entry.seen <= voice_radio::kStateLifeMs && levels::level_of_player(player.id) == entry.level &&
-		entry.bridge == bridge_of(entry.level);
-}
-}
-
-void trunk_reset_voice_radio()
-{
-	radio_directory.fill({});
-}
-
-void trunk_host_on_voice_radio(PeerId from, Reader& r)
-{
-	if (!is_bridge(from) || !mode().decides_world())
-		return;
-	const u16 level = level_of_bridge(from);
-	const u8 op = r.u8();
-	const PeerId speaker = r.u32();
-	if (level == kNoLevel || speaker == kHostPeer || speaker >= kMaxPeerSlots || levels::level_of_player(speaker) != level)
-		return;
-	auto& session = mgr().session();
-	const auto* peer = session.peer(speaker);
-	if (!peer || !peer->plays || peer->state != PeerState::Joined)
-		return;
-	voice_radio::Radio tx;
-	if (!tx.read(r))
-		return;
-	const u64 now = mgr().now_ms();
-	auto& entry = radio_directory[speaker];
-	if (op == 0 && r.remaining() == 0)
-	{
-		entry = {tx, now, level, from, peer->key};
-		return;
-	}
-	if (op != 1 || !radio_is_current(entry, *peer, now) || tx.kind != voice_radio::Kind::Walkie ||
-		tx.frequency != entry.radio.frequency || tx.revision != entry.radio.revision)
-		return;
-
-	voice::Audio audio;
-	audio.speaker = r.u16();
-	if (audio.speaker == kNoId || audio.speaker != join::proxy_of_peer(speaker) || !audio.frame.read(r) ||
-		!(audio.frame.paths & voice_radio::RadioPath) || audio.frame.radio_revision != tx.revision)
-		return;
-	audio.frame.paths = voice_radio::RadioPath;
-	audio.kind = voice_radio::Kind::Walkie;
-	audio.frequency = tx.frequency;
-	session.for_each_joined([&](const PeerInfo& listener)
-	{
-		if (!listener.plays || listener.id == kHostPeer || listener.id >= kMaxPeerSlots)
-			return;
-		const auto& receiver = radio_directory[listener.id];
-		if (receiver.level == level || !radio_is_current(receiver, listener, now) || receiver.radio.frequency != tx.frequency)
-			return;
-		audio.quality = voice_radio::quantize(voice_radio::signal(0.f, tx, receiver.radio, false));
-		if (audio.quality == 0)
-			return;
-		audio.radiation = std::max(tx.radiation, receiver.radio.radiation);
-		audio.frame.radio_revision = receiver.radio.revision;
-		Writer packet(voice::kSamples + 44);
-		packet.u32(speaker);
-		audio.write(packet);
-		session.send(listener.id, Lane::Unreliable, Msg::VoiceRadioDelivery, packet);
-	});
-}
 namespace wire = levels::wire;
 
 bool host_incoming(PeerId from, Msg type, Lane lane, const u8* packet, size_t size)

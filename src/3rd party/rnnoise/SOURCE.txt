@@ -1,0 +1,19 @@
+RNNoise, noise suppression for the optional voice denoiser. License: BSD-3 (COPYING).
+
+Source:  https://github.com/xiph/rnnoise.git
+Commit:  70f1d256acd4b34a572f999a05c87bf00b67730d (2025-02-22, after tag v0.2)
+Model:   rnnoise_data-0a8755f8e2d834eff6a54714ecc7d75f9932e845df35f8b59bc52a7cfe6e8b37.tar.gz
+         (the file named by model_version at that commit; SHA-256 equals its name)
+
+Taken: include/rnnoise.h, the library sources of src/ (Makefile.am RNNOISE_SOURCES, no x86 RTCD
+files) and the headers they include, COPYING, AUTHORS, README. Unchanged except one file:
+
+src/rnnoise_data.c is the model file with its "#ifndef DISABLE_DEBUG_FLOAT ... #endif" blocks
+removed, which is what the preprocessor keeps when DISABLE_DEBUG_FLOAT is defined:
+  model file    SHA-256 d6021b7697677c4d2274c912975e143765552b0e6f25500aa660fdb4a9849be5
+  stripped file SHA-256 ccb6309f32e52ce6ab03ff36fe6ca3437188c1e9b3130e384313c1b039e38aed
+src/rnnoise_data.h is the model's header unchanged.
+
+Build as C11 without precompiled headers, defines _USE_MATH_DEFINES, DISABLE_DEBUG_FLOAT,
+OPUS_X86_MAY_HAVE_SSE and OPUS_X86_MAY_HAVE_SSE2 (every x64 CPU has SSE2; MSVC defines no __SSE2__, and
+without it vec_avx.h under /arch:AVX finds no instruction set).

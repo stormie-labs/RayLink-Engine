@@ -359,8 +359,9 @@ STAGE(CS, Compute, D3D12_SHADER_VISIBILITY_ALL)
 void Context::Draw(UINT count, UINT first)
 {
     const auto start = pipeline_time::Start();
-    state->Fail(state->Prepare(false, false));
-    if (FAILED(Status())) return;
+    const HRESULT prepared = state->Prepare(false, false);
+    state->Fail(prepared);
+    if (FAILED(Status()) || prepared == State::kSkipDraw) return;
     state->rec.List()->DrawInstanced(count, 1, first, 0);
     if (opaque::active) ++opaque::current.drawCommands;
     if (pipeline_time::enabled && count)
@@ -369,8 +370,9 @@ void Context::Draw(UINT count, UINT first)
 void Context::DrawIndexed(UINT count, UINT first, INT base, UINT instances)
 {
     const auto start = pipeline_time::Start();
-    state->Fail(state->Prepare(false, true));
-    if (FAILED(Status())) return;
+    const HRESULT prepared = state->Prepare(false, true);
+    state->Fail(prepared);
+    if (FAILED(Status()) || prepared == State::kSkipDraw) return;
     state->rec.List()->DrawIndexedInstanced(count, instances, first, base, 0);
     if (opaque::active) ++opaque::current.drawCommands;
     if (pipeline_time::enabled && count && instances)
@@ -383,6 +385,6 @@ void Context::Dispatch(UINT x, UINT y, UINT z)
     state->rec.List()->Dispatch(x,y,z);
     D3D12_RESOURCE_BARRIER barrier{};
     barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-    state->rec.List()->ResourceBarrier(1, &barrier);
+    state->rec.Frames().Barrier(barrier);
 }
 }

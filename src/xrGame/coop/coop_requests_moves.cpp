@@ -492,7 +492,8 @@ void log_script_move_refused(u16 item, u16 from, u16 to, Reason why, const xr_st
 	const u16 holder = e ? e->ID_Parent : o && o->H_Parent() ? u16(o->H_Parent()->ID()) : kNoId;
 	CSE_Abstract* h = world::server_entity(holder);
 	const char* holder_section = h ? h->s_name.c_str() : nullptr;
-	::Msg("! [coop] script transfer item %u [%s] from %u to %u refused: %s%s%s; it is in %u [%s]%s", item,
+	::Msg("%s[coop] script transfer item %u [%s] from %u to %u refused: %s%s%s; it is in %u [%s]%s",
+	    moves::script_refusal_is_fault(why == Reason::Moved, !refused.empty()) ? "! " : "", item,
 	    section ? section : "?", from, to, reason_name(why), refused.empty() ? "" : ": ", refused.c_str(), holder,
 	    holder_section ? holder_section : "-", e ? "" : " (no server object here, its game object only)");
 }

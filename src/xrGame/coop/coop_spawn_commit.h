@@ -54,6 +54,8 @@ bool mirror_spawn_pending(const CSE_ALifeDynamicObject* object);
 // The authority still wants this NPC online. A new explicit confirmation may reopen an exhausted local attempt.
 void repair_mirror(CSE_ALifeDynamicObject* object, bool confirmed = false);
 void forget(u16 id);
+// The squad's last switches rolled back in a row: its next switch waits (a bounded backoff; a published switch ends the run).
+bool held_back(const CSE_ALifeOnlineOfflineGroup* squad);
 void reset();
 void frame();
 }

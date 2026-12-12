@@ -9,17 +9,21 @@ namespace
 {
 // Resolve each upload once, even on a miss. Invalidate before changing cached
 // views so a failed upload or a heap rollover cannot leave a stale table hit.
-HRESULT prepareConstants(Recorder& rec, Stage& stage, const native::StageTable& table)
+HRESULT prepareConstants(Recorder& rec, UINT64 openBatch, Stage& stage, const native::StageTable& table)
 {
     if (table.slots.size() > stage.constants.size()) return E_INVALIDARG;
-    if (stage.constantLayout != &table) stage.constantLayout = nullptr;
+    // A cached layout is immutable and all its slots passed validation when
+    // the table was built. Buffer contents can still change independently.
+    const bool validated = stage.constantLayout == &table;
+    if (!validated) stage.constantLayout = nullptr;
     UINT ordinal = 0;
     for (const auto& slot : table.slots)
     {
-        if (slot.type != D3D12_DESCRIPTOR_RANGE_TYPE_CBV || slot.space || slot.index >= stage.constants.size())
+        if (!validated && (slot.type != D3D12_DESCRIPTOR_RANGE_TYPE_CBV ||
+            slot.space || slot.index >= stage.constants.size()))
             return E_INVALIDARG;
         D3D12_CONSTANT_BUFFER_VIEW_DESC view{};
-        if (auto* buffer = stage.constants[slot.index].Get())
+        if (auto* buffer = stage.constants[slot.index].Get(); buffer && !buffer->RecordedConstant(openBatch, view))
         {
             const HRESULT hr = buffer->ConstantView(rec, view);
             if (FAILED(hr)) return hr;
@@ -166,7 +170,7 @@ HRESULT Context::State::Bind(const Material& material, bool observeReuse)
         const bool constants = table.slots.front().type == D3D12_DESCRIPTOR_RANGE_TYPE_CBV;
         if (constants)
         {
-            BIND_TRY(prepareConstants(rec, stage, table));
+            BIND_TRY(prepareConstants(rec, list ? rec.Generation() : 0, stage, table));
             if (table.directBytes)
             {
                 // Root arguments are identified by signature and index. Keep

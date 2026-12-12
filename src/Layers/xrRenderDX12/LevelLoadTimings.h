@@ -9,6 +9,11 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <memory>
+#include <new>
+#include <set>
+#include <string>
+#include <utility>
 
 namespace dx12
 {
@@ -55,6 +60,28 @@ class LevelLoadTimings
     ShaderSourceCrcStats crcBefore{}, crcAfter{};
     shader_load::Session materials;
     shader_load::Cost slotsBuilt;
+    using MaterialPairs = std::set<std::pair<std::string, std::string>>;
+    std::unique_ptr<MaterialPairs> materialPairs;
+    unsigned uniquePairs{};
+    bool pairsUnavailable{};
+
+    bool RepeatedPair(const char* shader, const char* textures)
+    {
+        if (pairsUnavailable) return false;
+        try
+        {
+            if (!materialPairs) materialPairs = std::make_unique<MaterialPairs>();
+            return !materialPairs->emplace(shader, textures).second;
+        }
+        catch (const std::bad_alloc&)
+        {
+            // Drop this optional metric for the entire table. Keep the slot timers.
+            materialPairs.reset();
+            pairsUnavailable = true;
+            return false;
+        }
+    }
+    shader_load::Cost repeatedPairs;
     long long slowestSlot = -1;
     double slowestMs{};
     double shadersMs{}, geometryMs{}, visualsMs{}, detailsMs{}, worldMs{};
@@ -71,11 +98,15 @@ public:
         LevelLoadTimings& load;
         unsigned slot;
         Clock::time_point begin{};
+        bool repeated{};
 
     public:
-        MaterialSlot(LevelLoadTimings& owner, unsigned index) : load(owner), slot(index)
+        MaterialSlot(LevelLoadTimings& owner, unsigned index, const char* shader, const char* textures)
+            : load(owner), slot(index)
         {
-            if (load.materials.timing) begin = Clock::now();
+            if (!load.materials.timing) return;
+            repeated = load.RepeatedPair(shader, textures);
+            begin = Clock::now();
         }
 
         MaterialSlot(const MaterialSlot&) = delete;
@@ -87,6 +118,11 @@ public:
             const double ms = ElapsedMs(begin);
             ++load.slotsBuilt.calls;
             load.slotsBuilt.ms += ms;
+            if (repeated)
+            {
+                ++load.repeatedPairs.calls;
+                load.repeatedPairs.ms += ms;
+            }
             if (load.slowestSlot < 0 || ms > load.slowestMs)
             {
                 load.slowestSlot = slot;
@@ -98,6 +134,11 @@ public:
     void BeginShaders()
     {
         materials.Begin();
+        if (materials.timing)
+        {
+            pairsUnavailable = false;
+            repeatedPairs = {};
+        }
         crcBefore = shaderSourceCrcStats();
         BeginPhase();
         if (materials.timing) beforeShadersMs = std::chrono::duration<double, std::milli>(phase - start).count();
@@ -110,7 +151,12 @@ public:
         shadersMs = ElapsedMs(phase);
         crcAfter = shaderSourceCrcStats();
         materials.End();
-        if (materials.timing) shadersDone = Clock::now();
+        if (materials.timing)
+        {
+            shadersDone = Clock::now();
+            uniquePairs = materialPairs ? unsigned(materialPairs->size()) : 0;
+            materialPairs.reset();
+        }
     }
 
     // Keep title updates outside individual phase timings.
@@ -147,6 +193,11 @@ public:
             geometryMs, visualsMs, detailsMs, worldMs, intervals);
         if (!materials.timing) return;
         const auto& s = materials.stats;
+        if (pairsUnavailable)
+            Msg("* [DX12-material-pairs] pairs_unavailable=allocation load_id=%llu", loadId);
+        else
+            Msg("* [DX12-material-pairs] unique_pairs=%u repeated_pairs=%u repeated_ms=%.3f load_id=%llu",
+                uniquePairs, repeatedPairs.calls, repeatedPairs.ms, loadId);
         Msg("* [DX12-shader-load] early_bump=%d early_reads=%u bump_waits=%u bump_wait_ms=%.3f "
             "texture_requests=%u texture_ms=%.3f vs_ps_hits=%u vs_ps_misses=%u variants=%u variants_ms=%.3f "
             "vs_ps_lookup_ms=%.3f material_calls=%u material_ms=%.3f slowest_slot=%lld slowest_ms=%.3f load_id=%llu",

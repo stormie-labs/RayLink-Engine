@@ -220,7 +220,7 @@ bool CSE_ALifeOnlineOfflineGroup::synchronize_location()
 
 void CSE_ALifeOnlineOfflineGroup::try_switch_online()
 {
-	if (m_members.empty() || !coop::squad::bound(*this)) // coop: only bound members switch together
+	if (m_members.empty() || !coop::squad::bound(*this) || coop::spawn_commit::held_back(this)) // coop: only bound members switch together; after rollbacks in a row the next switch waits
 		return;
 
 	// coop: on a client the host decides what is online

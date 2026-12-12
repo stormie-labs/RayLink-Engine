@@ -198,6 +198,9 @@
     <ClCompile Include="xrDebugNew.cpp">
       <Filter>Debug core</Filter>
     </ClCompile>
+    <ClCompile Include="dbghelp_walk_lock.cpp">
+      <Filter>Debug core</Filter>
+    </ClCompile>
     <ClCompile Include="blackbox\BlackBoxUI.cpp">
       <Filter>Debug core\BlackBox</Filter>
     </ClCompile>
@@ -484,6 +487,9 @@
       <Filter>Memory manager</Filter>
     </ClInclude>
     <ClInclude Include="xrDebug.h">
+      <Filter>Debug core</Filter>
+    </ClInclude>
+    <ClInclude Include="dbghelp_walk_lock.h">
       <Filter>Debug core</Filter>
     </ClInclude>
     <ClInclude Include="xrDebug_macros.h">

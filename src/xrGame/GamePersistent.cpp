@@ -1,6 +1,7 @@
 #include "pch_script.h"
 #include "gamepersistent.h"
 #include "coop/coop_manager.h"
+#include "../xrEngine/frame_move_trace.h"
 #include "coop/coop_join.h" // coop: hold_loading_screen
 #include "coop/coop_worldstate.h" // coop: a bolt is the host's
 #include "../xrEngine/fmesh.h"
@@ -318,9 +319,7 @@ float CGamePersistent::OnRainSound(LPCSTR file)
 	return 1.0f;
 }
 
-// coop: a device reset (an options change of the resolution, vid_restart) can block the frame loop for 10-20 s with a
-// large mod pack, longer than the session's silence timeout (10 s): the host would drop a client for it. Arming the link hold lets the keep-alive thread answer for the stalled thread; the first frames
-// after the reset (precache) keep it (Manager::frame, coop_link_hold.h).
+// Reset and precache can exceed the session timeout. Hold the link so keep-alive can reply until frames resume.
 void CGamePersistent::OnDeviceResetBegin() { coop::on_blocking_work(); }
 
 // coop: a window switch in exclusive fullscreen blocks the frame loop inside its window message; the next frame lets the hold go
@@ -820,6 +819,7 @@ void CGamePersistent::OnFrame()
 		if (!mt_Scheduler)
 		{
 			PROF_EVENT("Sheduler");
+			dx12::trace::MoveWork work(dx12::trace::MovePart::Scheduler);
 			::Engine.Sheduler.Update();
 		}
 		else
@@ -827,6 +827,7 @@ void CGamePersistent::OnFrame()
             if (!mt_SchedulerRT)
             {
                 PROF_EVENT("Sheduler RT");
+                dx12::trace::MoveWork work(dx12::trace::MovePart::Scheduler);
                 ::Engine.Sheduler.UpdateInit();
                 ::Engine.Sheduler.UpdateRT();
             }
@@ -890,9 +891,7 @@ void CGamePersistent::OnEvent(EVENT E, u64 P1, u64 P2)
 		if (Device.Paused())
 			Device.Pause(FALSE, TRUE, TRUE, "eQuickLoad");
 
-		// coop: the tutorials stop first, while the dialogs they show are still alive (a new game of a mod pack may be a
-		// tempsave plus a quickload). A stop function of a tutorial item calls Lua that touches its window (Show/Hide);
-		// stopped after HideShownDialogs, that window would be gone - an access violation in CallFunctions.
+		// Stop callbacks can touch dialogs during quickload. Run them before HideShownDialogs destroys the windows.
 		if (g_tutorial)
 			g_tutorial->Stop();
 

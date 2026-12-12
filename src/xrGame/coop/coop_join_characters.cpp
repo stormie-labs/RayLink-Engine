@@ -235,16 +235,31 @@ bool set_faction(CSE_ALifeHumanStalker& proxy, const std::string& faction)
 } // namespace
 
 // A character the host puts on a level it has no
-// ground of (the movers of a transition, a late one brought to the group) carries `placed = 1` in its [coop] block; the
-// client puts its actor on the ground of the new level (on_alife_registered, xrCoop/coop_arrival.h). WorldLoaded clears it.
-void mark_arrival(u16 proxy)
+// ground of (the movers of a transition, a late one brought to the group) carries `placed = 1` and the group's point of
+// arrival `arrival` (where the host's actor goes) in its [coop] block; the client puts its actor on the ground of the new level
+// around that point (on_alife_registered, xrCoop/coop_arrival.h). WorldLoaded clears it.
+void mark_arrival(u16 proxy, const Fvector& arrival)
 {
 	CSE_ALifeDynamicObject* e = ai().get_alife() ? ai().alife().objects().object(proxy, true) : nullptr;
 	if (!e || !world::is_player_proxy(proxy))
 		return;
 	std::string text = e->m_ini_string.size() ? e->m_ini_string.c_str() : "";
-	arrival::mark_placed(text);
+	arrival::mark_placed(text, arrival::Point{arrival.x, arrival.y, arrival.z});
 	e->m_ini_string = text.c_str();
+}
+
+void face_arrival(u16 proxy, const Fvector& angles)
+{
+	CSE_ALifeDynamicObject* d = ai().get_alife() ? ai().alife().objects().object(proxy, true) : nullptr;
+	CSE_ALifeCreatureAbstract* e = smart_cast<CSE_ALifeCreatureAbstract*>(d);
+	if (!e || !world::is_player_proxy(proxy))
+		return;
+	const arrival::Facing f = arrival::facing(arrival::Point{angles.x, angles.y, angles.z});
+	e->o_Angle.set(f.angles.x, f.angles.y, f.angles.z);
+	e->o_model = f.model;
+	e->o_torso.yaw = f.torso_yaw;
+	e->o_torso.pitch = f.torso_pitch;
+	e->o_torso.roll = f.torso_roll;
 }
 
 namespace
@@ -275,7 +290,7 @@ void bring_proxy_to_level(CSE_ALifeHumanStalker& proxy, LPCSTR nick)
 	Fvector pos = actor->o_Position;
 	pos.x += 1.5f;
 	alife_rw().teleport_object(proxy.ID, actor->m_tGraphID, actor->m_tNodeID, pos);
-	mark_arrival(proxy.ID); // put there blind, his machine puts him on the ground of the new level
+	mark_arrival(proxy.ID, actor->o_Position); // put there blind, his machine puts him on the ground of the new level
 	::Msg("[coop] character of '%s' was on another level, moved to the group", nick);
 }
 } // namespace

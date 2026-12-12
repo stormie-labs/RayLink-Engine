@@ -529,7 +529,7 @@ bool ParticleRenderStream(FVF::LIT* pv, u32 count, PAPI::Particle * particles, C
 				m.velI.set(m.vel);
 				m.sizeI.set(m.size);
 			}
-			else
+			else if (!coop::lens_view::drawing()) // coop: the scope's view draws the smoothed state and leaves the step to the main view
 			{
 				float dt = 1.f-10.f*Device.fTimeDelta;
 				clamp(dt,0.f,0.99f);

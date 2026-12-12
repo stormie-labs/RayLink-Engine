@@ -1,5 +1,6 @@
 #include "pch_script.h"
 #include "Actor_Flags.h"
+#include "../xrEngine/frame_move_trace.h"
 #include "hudmanager.h"
 #ifdef DEBUG
 
@@ -11,8 +12,7 @@
 #include "coop/coop_objects.h" // coop: client_usable_tip
 #include "coop/coop_survival.h" // coop: camera_left_body
 #include "coop/coop_health_ledger.h" // coop: the hits in the own actor's health ledger
-#include "coop/coop_vehicles.h" // coop: the decider's own actor in the seat table
-#include "coop/coop_vehicles_ride.h" // coop: a passenger's ride (hooks below)
+#include "coop/coop_actor_view.h" // coop: scopes and passenger seats supply their own view at the actor hooks
 #include "PHDestroyable.h"
 #include "Car.h"
 #include "xrserver_objects_alife_monsters.h"
@@ -1117,6 +1117,7 @@ float CActor::currentFOV()
 		(!pWeapon->ZoomTexture() || (!pWeapon->IsRotatingToZoom() && pWeapon->ZoomTexture()))
 	)
 	{
+		if (coop::pip::lens_leads()) return g_fov; // coop: the lens view magnifies, the view around the scope does not
 		if (pWeapon->GetZoomFactor() == 0)
 			return atan(tan(g_fov * (0.5 * PI / 180)) / g_ironsights_factor) / (0.5 * PI / 180);
 		else
@@ -1782,6 +1783,7 @@ void CActor::set_state_box(u32 mstate)
 void CActor::shedule_Update(u32 DT)
 {
 	PROF_EVENT("CActor shedule_Update");
+	dx12::trace::MoveWork actorWork(dx12::trace::MovePart::SchedulerActor, static_cast<CGameObject*>(this));
 	setSVU(OnServer());
 	//.	UpdateInventoryOwner			(DT);
 
@@ -1814,18 +1816,14 @@ void CActor::shedule_Update(u32 DT)
 		}
 	}
 
-	if (coop::vehicles::riding()) // coop: a passenger sits as the stock driver does (below): no controls, no physics of his own
+	// coop: a passenger sits as the stock driver does (below): no controls, no physics of his own
+	const bool riding = coop::vehicles::riding();
+	if (riding && pCamBobbing) // as CActor::attach_Vehicle: no walking sway in a seat
 	{
-		if (pCamBobbing) // as CActor::attach_Vehicle: no walking sway in a seat
-		{
-			Cameras().RemoveCamEffector(eCEBobbing);
-			pCamBobbing = NULL;
-		}
-		m_sDefaultObjAction = NULL;
-		inherited::shedule_Update(DT);
-		return;
+		Cameras().RemoveCamEffector(eCEBobbing);
+		pCamBobbing = NULL;
 	}
-	if (m_holder || !getEnabled() || !Ready())
+	if (riding || m_holder || !getEnabled() || !Ready())
 	{
 		m_sDefaultObjAction = NULL;
 		inherited::shedule_Update(DT);

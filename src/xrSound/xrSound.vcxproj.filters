@@ -86,6 +86,9 @@
     <ClCompile Include="SoundRender_Core.cpp">
       <Filter>Core</Filter>
     </ClCompile>
+    <ClCompile Include="coop\coop_sound_environment.cpp">
+      <Filter>Core</Filter>
+    </ClCompile>
     <ClCompile Include="SoundRender_Core_Processor.cpp">
       <Filter>Core</Filter>
     </ClCompile>

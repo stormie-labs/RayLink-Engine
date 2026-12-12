@@ -3,6 +3,8 @@
 #include "../../../xrCoop/coop_device_rules.h"
 #ifdef USE_DX11
 #include "device_note_snapshot.h"
+#include "device_output_chain.h"
+#include "gpu_report.h"
 #endif
 
 // Private to dx10HW.cpp.
@@ -29,6 +31,23 @@ static bool renderer_device_lost_note(long /*code*/, char* out, unsigned int out
     return device_notes.read(out, out_size);
 }
 
+// perf_overlay 2 (coop_perf_overlay.h GpuReport): the pass times (gpu_report.h) and the adapter's video memory.
+static bool renderer_gpu_report(bool on, coop::gpu_passes::Report& out)
+{
+#ifdef RAYLINK_DX12
+    if (!on)
+        return true;
+    frame_report_passes(out);
+#else
+    if (!pass_timer.ask(on, out))
+        return false;
+    if (!on)
+        return true;
+#endif
+    device_notes.memory(out.vram_used, out.vram_budget);
+    return true;
+}
+
 static void install_device_lost_note(r4gpu::Device* device)
 {
     Microsoft::WRL::ComPtr<IDXGIAdapter3> memory_adapter;
@@ -47,14 +66,34 @@ static void install_device_lost_note(r4gpu::Device* device)
     device_notes.set(device, memory_adapter.Get());
 #endif
     Debug.set_device_lost_note(renderer_device_lost_note);
+    coop_perf_overlay::publish_gpu_report(renderer_gpu_report);
 }
 
 static void remove_device_lost_note()
 {
+    coop_perf_overlay::publish_gpu_report(nullptr);
+#ifndef RAYLINK_DX12
+    pass_timer.stop();
+#endif
     Debug.set_device_lost_note(nullptr);
     device_notes.set(nullptr, nullptr);
 }
 #endif // USE_DX11
+
+// A 10-bit output can have no listed fullscreen modes. Keep the caller's default
+// refresh rate if the list is empty or the display changes between queries.
+static xr_vector<DXGI_MODE_DESC> display_modes(IDXGIOutput* output, DXGI_FORMAT format)
+{
+    UINT count = 0;
+    if (!output || FAILED(output->GetDisplayModeList(format, 0, &count, nullptr)) || !count)
+        return {};
+    xr_vector<DXGI_MODE_DESC> modes;
+    modes.resize(count);
+    if (FAILED(output->GetDisplayModeList(format, 0, &count, modes.data())))
+        return {};
+    modes.resize(count);
+    return modes;
+}
 
 // The size of a borderless or fullscreen swap chain: choose_video_mode over the saved vid_mode, the output's own modes
 // (modes) and its desktop. A fullscreen size the output does not have takes the desktop and says so once per saved

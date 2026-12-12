@@ -23,25 +23,6 @@
 #define SNDENV_FILENAME				"sEnvironment.xr"
 #define OGG_COMMENT_VERSION 		0x0003
 
-// The authored sound zone, without exposing the OpenAL implementation to its callers.
-struct SoundEnvironmentSample
-{
-	LPCSTR name = nullptr;
-	u32 id = 0;
-	float room = 0.f;
-	float reverb = 0.f;
-	float decay_time = 0.f;
-	float room_hf = 0.f;
-	float decay_hf_ratio = 0.f;
-	float density = 0.f;
-	float diffusion = 0.f;
-	float reflections = 0.f;
-	float reflections_delay = 0.f;
-	float reverb_delay = 0.f;
-};
-
-XRSOUND_API bool sample_sound_environment(const Fvector& position, SoundEnvironmentSample& sample);
-
 // refs
 class CObject;
 class XRSOUND_API CSound_params;

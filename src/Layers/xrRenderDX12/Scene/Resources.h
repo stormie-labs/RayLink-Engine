@@ -86,6 +86,16 @@ public:
     HRESULT Transition(Recorder&, D3D12_RESOURCE_STATES);
     BYTE* ConstantData() const { return constants.get(); }
     void ConstantChanged() { batch = 0; }
+    // Only immutable upload slices can bypass ConstantView. Native buffers
+    // still require state transitions, even on a repeated bind.
+    bool RecordedConstant(UINT64 openBatch, D3D12_CONSTANT_BUFFER_VIEW_DESC& view) const
+    {
+        if (!constants || !openBatch || batch != openBatch) return false;
+        constexpr UINT mask = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT - 1;
+        view.BufferLocation = constantAddress;
+        view.SizeInBytes = (desc.ByteWidth + mask) & ~mask;
+        return true;
+    }
     HRESULT ConstantView(Recorder&, D3D12_CONSTANT_BUFFER_VIEW_DESC&);
     // Freeze the current stream allocation for a delayed draw. Static geometry shares its owner.
     HRESULT Capture(Buffer** out);

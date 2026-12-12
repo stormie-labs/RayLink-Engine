@@ -30,6 +30,7 @@
 #include "coop_levels.h"
 #include "coop_monster_fx.h"
 #include "coop_debug.h"
+#include "coop_voice.h"
 #include "coop_vehicles.h"
 #include "coop_vehicles_client.h" // the client half's coop_status lines
 #include "coop_vehicles_state.h" // the state's coop_status lines
@@ -205,6 +206,7 @@ const PeerStep kPeerLeft[] = {
 	&syncapi::on_peer_left, // his request limits
 	&levels::on_peer_left,
 	&debug::on_peer_left, // his personal flags go
+	&voice::on_peer_left, // this listener's mute and volume of him go
 	&net::host_drop,
 	&forget_joining_peer,
 };

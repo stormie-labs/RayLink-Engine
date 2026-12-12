@@ -1,8 +1,13 @@
-// Proximity voice uses one capture, validation and playback path for every player.
+// Proximity voice uses one capture, validation and playback path for every player: the microphone, the listener (where a voice
+// stands between the ears, the walls between, the room it is heard in, a radio's colour) and the stereo playback. The relay of a
+// level is coop_voice_relay.cpp, the radio in the hands coop_voice_radio.cpp.
 #include "stdafx.h"
 #include "coop_voice.h"
+#include "../../xrSound/coop/coop_sound_environment.h"
+#include "coop_voice_denoise.h"
+#include "coop_voice_parts.h"
+#include "xrCoop/coop_voice_acoustic_rules.h"
 #include "xrCoop/coop_voice_rules.h"
-#include "xrCoop/coop_voice_reverb.h"
 #include "xrCoop/coop_hash.h"
 #include "xrCoop/coop_mode.h"
 #include "coop_manager.h"
@@ -10,24 +15,19 @@
 #include "coop_players.h"
 #include "coop_net.h"
 #include "coop_world.h"
-#include "CustomDetector.h"
-#include "CustomZone.h"
-#include "inventory.h"
-#include "inventory_item.h"
-#include "xrServerEntities/xrServer_Objects_ALife_Items.h"
 #include "../../xrEngine/XR_IOConsole.h"
 #include "../../xrEngine/xr_ioc_cmd.h"
 #include "../../xrEngine/xr_input.h"
-#include "../../xrEngine/GameMtlLib.h"
-#include "../../xrSound/Sound.h"
 #include "Level.h"
 #include "Actor.h"
+#include "CustomZone.h"
+#include "../../xrEngine/GameMtlLib.h"
 #include "MainMenu.h"
 #include "xr_level_controller.h"
 #include <mmsystem.h>
 #include <array>
+#include <cstdlib>
 #include <cstring>
-#include <utility>
 
 namespace coop
 {
@@ -36,35 +36,57 @@ namespace voice
 namespace
 {
 constexpr u64 kDeviceRetryMs = 3000;
-constexpr u64 kPositionFreshMs = 500;
-constexpr u64 kAcousticSampleMs = 125;
-constexpr u64 kOutdoorSampleMs = 750;
-constexpr float kOutdoorMovement = 1.25f;
-constexpr float kVoiceHeight = 1.55f;
-constexpr float kReverbSendScale = 0.72f;
-constexpr size_t kStereoChannels = 2;
-static_assert(kRate == voice_reverb::kSampleRate && kSamples == voice_reverb::kFrameSamples);
-int g_enabled = 1, g_muted = 0, g_volume = 100, g_mode = 0, g_threshold = 650;
-int g_input_index = -1, g_output_index = -1, g_self_loopback = 0;
-int g_open_input_index = -2, g_open_output_index = -2;
-int g_reverb_enabled = 1, g_previous_reverb = 1;
-int g_occlusion = 1, g_radio_volume = 100, g_radio_noise = 65;
-int g_normal_db = -30, g_noise_floor_db = -58, g_whisper_db = -96, g_shout_db = -96;
-int g_mic_db = -96;
+constexpr const char* kSection = "coop_voice";
+int g_enabled = 1, g_muted = 0, g_volume = 100, g_mic_volume = 100, g_mode = 0, g_threshold = 650, g_trace = 0;
+int g_input_index = -1, g_output_index = -1, g_self_loopback = 0, g_denoise = 0;
+// The listener's choices: the walls muffle a voice (occlusion), the room it is heard in echoes (reverb), a radio's volume and its
+// noise (percent); the speaker's calibration: the loudness of his normal speech, dB of full scale (coop_voice_rules.h Settings).
+int g_occlusion = 1, g_reverb = 1, g_radio_volume = 100, g_radio_noise = 65, g_normal_db = -30;
+constexpr u64 kAcousticSampleMs = 125; // the walls and the room are looked at this often
+constexpr float kVoiceSendScale = 0.75f, kRadioSendScale = 0.65f; // how much of a voice and of a radio goes into the room
+float g_mic_db = -100.f;
+int g_noise_floor_db = -58, g_whisper_db = -96, g_shout_db = -96;
+bool g_calibrating = false;
 u64 g_mic_sample_at = 0;
 float g_speech_envelope = 0.f;
-bool g_calibrating = false;
-bool g_radio_key_live = false, g_panel_key_down = false, g_radio_panel_request = false;
-int g_radio_steps = 0;
-u16 g_radio_steps_item = kNoId;
-int g_radio_rx_quality = -1;
 u64 g_radio_rx_until = 0;
+int g_radio_rx_quality = -1;
+constexpr u64 kOutdoorSampleMs = 750;
+constexpr float kOutdoorMovement = 1.25f;
+static_assert(kRate == voice_acoustic::kSampleRate && kSamples == voice_acoustic::kFrameSamples);
+struct OutdoorReflections
+{
+	Fvector position{};
+	u64 sampled_at = 0;
+	bool sampled = false;
+	float nearest = voice_acoustic::kOutdoorReflectionRange;
+	voice_acoustic::Parameters parameters{};
+};
+OutdoorReflections g_outdoor_reflections;
+const voice_acoustic::AcousticProfile* g_acoustic_profile = nullptr;
+bool g_have_indoor_parameters = false, g_outside = false;
+int g_previous_reverb = 1;
+struct Radiation
+{
+	u64 due = 0;
+	u8 level = 0;
+};
+Radiation g_listener_radiation;
+xr_vector<CObject*> g_voice_zones;
+int g_open_input_index = -2, g_open_output_index = -2;
 u64 g_input_retry_at = 0, g_output_retry_at = 0, g_last_tx = 0, g_last_audio_at = 0;
-u64 g_tx_frames = 0, g_rx_frames = 0, g_bad_frames = 0;
+u64 g_tx_frames = 0, g_world_changes = 0, g_trace_next = 0, g_tx_traced = 0, g_trimmed_traced = 0;
 u32 g_tx_sequence = 0, g_revision = 0;
+Settings g_settings;
+bool g_settings_loaded = false;
+WorldWatch g_world;
+Drops g_listen; // the listener's refusals (the relay's: coop_voice_relay.cpp)
+Drops g_relay_traced, g_listen_traced; // the counts at the last trace
 int g_previous_mode = 0, g_previous_input = -1, g_previous_output = -1, g_previous_volume = 100,
-	g_previous_loopback = 0;
+	g_previous_loopback = 0, g_previous_denoise = 0;
 bool g_input_error = false, g_output_error = false;
+bool g_denoising = false; // the open capture runs at 48 kHz through the noise suppressor
+bool g_denoise_refused = false; // the suppressor or the 48 kHz capture failed once: the capture stays at kRate until it is asked again
 const char* g_status = "off";
 std::array<u16, kMaxPeerSlots + 1> g_active_speakers = []
 {
@@ -77,89 +99,35 @@ u64 g_devices_checked = 0;
 bool g_devices_known = false;
 Vad g_vad;
 Mixer g_mixer;
-
-struct RadioRecord
+Choices g_choices; // this listener's mute and volume of each speaker, by his peer
+// The walls between this listener and each speaker, by his peer: sampled every kAcousticSampleMs, the change glides.
+struct Walls
 {
-	rf::Tuning tuning;
-	rf::HopState hop;
-	u16 owner = kNoId;
-	u64 seen = 0;
-	u64 environment_due = 0;
-	u8 interference = 0;
-	u8 radiation = 0;
-	rf::RfTier tier = rf::RfTier::Stock;
+	float occlusion = 1.f, target = 1.f;
+	u64 due = 0, room_due = 0;
+	voice_acoustic::EnvironmentGate room_gate{true};
+	float send = 0.f;
+	bool known = false;
+	Radiation radiation;
 };
-
-std::array<RadioRecord, kMaxPeerSlots> g_radio_by_peer;
-xr_vector<CObject*> g_nearby_zones;
-rf::Event g_radio_event = rf::Event::None;
-rf::Tuning g_radio_tuning;
-rf::TuningReporter g_tuning_reporter;
-rf::TuningSync g_radio_route;
-u16 g_local_radio_item = kNoId;
-u32 g_tuning_sequence = 0;
-
-struct AcousticSample
-{
-	u64 sampled_at = 0;
-	u32 id = 0;
-	bool sampled = false;
-	bool valid = false;
-	voice_reverb::EnvironmentGate gate;
-
-	bool due(u64 now) const { return !sampled || now < sampled_at || now - sampled_at >= kAcousticSampleMs; }
-	bool indoor() const { return valid && voice_reverb::is_indoor_environment(id); }
-
-	void sample(const Fvector& position, u64 now, SoundEnvironmentSample& result)
-	{
-		sampled = true;
-		sampled_at = now;
-		valid = sample_sound_environment(position, result);
-		id = valid ? voice_reverb::environment_id(result.id, result.name) : 0;
-	}
-};
-
-struct SourceAcoustics
-{
-	u16 character = kNoId;
-	AcousticSample environment;
-	u64 occlusion_due = 0;
-	float occlusion = 1.f;
-	float target_occlusion = 1.f;
-};
-
-struct OutdoorReflections
-{
-	Fvector position{};
-	u64 sampled_at = 0;
-	float nearest = voice_reverb::kOutdoorReflectionRange;
-	voice_reverb::Parameters parameters{};
-	bool sampled = false;
-};
-
-AcousticSample g_listener_environment;
-std::array<SourceAcoustics, kMaxPeerSlots> g_source_environments;
-OutdoorReflections g_outdoor_reflections;
-const voice_reverb::AcousticProfile* g_acoustic_profile = nullptr;
-voice_reverb::Parameters g_reverb_parameters;
-voice_reverb::Processor g_reverb;
-float g_listener_reverb_send = 0.f;
-bool g_have_indoor_parameters = false;
-u32 g_audio_world_generation = 0;
-u32 g_audio_world_epoch = 0;
-u64 g_reverb_blocks = 0;
-bool g_output_stereo = false;
+std::map<PeerId, Walls> g_walls;
+voice_acoustic::EnvironmentGate g_room_gate{true};
+voice_acoustic::Parameters g_room;
+voice_acoustic::Processor g_room_echo;
+u64 g_room_due = 0;
+float g_room_send = 0.f;
+bool g_keep_choices = false; // the next reset is of a world replaced inside the session (keep_choices_through_next_reset)
 size_t g_capture_next = 0;
 struct CaptureBuffer
 {
 	WAVEHDR header{};
-	Pcm samples{};
+	std::array<int16_t, kDenoiseCapture> samples{}; // kSamples of them at kRate, all at 48 kHz
 	bool prepared = false;
 };
 struct OutputBuffer
 {
 	WAVEHDR header{};
-	std::array<int16_t, kSamples * kStereoChannels> samples{};
+	Stereo mix;
 	bool prepared = false;
 };
 HWAVEIN g_capture_device = nullptr;
@@ -194,6 +162,8 @@ void close_capture()
 	waveInClose(g_capture_device);
 	g_capture_device = nullptr;
 	g_open_input_index = -2;
+	denoise::close();
+	g_denoising = false;
 }
 
 bool open_capture()
@@ -212,10 +182,11 @@ bool open_capture()
 	{
 		close_capture();
 	}
+	g_denoising = g_denoise != 0 && !g_denoise_refused;
 	WAVEFORMATEX format{};
 	format.wFormatTag = WAVE_FORMAT_PCM;
 	format.nChannels = 1;
-	format.nSamplesPerSec = kRate;
+	format.nSamplesPerSec = g_denoising ? kDenoiseRate : kRate;
 	format.wBitsPerSample = 16;
 	format.nBlockAlign = format.nChannels * format.wBitsPerSample / 8;
 	format.nAvgBytesPerSec = format.nSamplesPerSec * format.nBlockAlign;
@@ -227,6 +198,21 @@ bool open_capture()
 		return false;
 	}
 	MMRESULT result = waveInOpen(&g_capture_device, input_device_id(), &format, 0, 0, CALLBACK_NULL);
+	if (g_denoising && (result != MMSYSERR_NOERROR || !denoise::open()))
+	{
+		if (result == MMSYSERR_NOERROR)
+		{
+			waveInClose(g_capture_device);
+		}
+		::Msg("! [coop] voice: the microphone at 48 kHz with noise suppression is not available (MMRESULT %u): it goes on at "
+			  "%u Hz without it",
+			  u32(result), kRate);
+		g_denoise_refused = true;
+		g_denoising = false;
+		format.nSamplesPerSec = kRate;
+		format.nAvgBytesPerSec = format.nSamplesPerSec * format.nBlockAlign;
+		result = waveInOpen(&g_capture_device, input_device_id(), &format, 0, 0, CALLBACK_NULL);
+	}
 	if (result != MMSYSERR_NOERROR)
 	{
 		g_capture_device = nullptr;
@@ -240,7 +226,7 @@ bool open_capture()
 	{
 		b.header = WAVEHDR{};
 		b.header.lpData = reinterpret_cast<LPSTR>(b.samples.data());
-		b.header.dwBufferLength = DWORD(sizeof(b.samples));
+		b.header.dwBufferLength = DWORD((g_denoising ? kDenoiseCapture : kSamples) * sizeof(int16_t));
 		result = waveInPrepareHeader(g_capture_device, &b.header, sizeof(b.header));
 		if (result != MMSYSERR_NOERROR)
 		{
@@ -295,7 +281,6 @@ void close_output()
 	waveOutClose(g_output_device);
 	g_output_device = nullptr;
 	g_open_output_index = -2;
-	g_output_stereo = false;
 }
 
 bool open_output()
@@ -316,7 +301,7 @@ bool open_output()
 	}
 	WAVEFORMATEX format{};
 	format.wFormatTag = WAVE_FORMAT_PCM;
-	format.nChannels = g_reverb_enabled ? WORD(kStereoChannels) : 1;
+	format.nChannels = 2; // a voice stands between the ears
 	format.nSamplesPerSec = kRate;
 	format.wBitsPerSample = 16;
 	format.nBlockAlign = format.nChannels * format.wBitsPerSample / 8;
@@ -328,15 +313,7 @@ bool open_output()
 		g_output_error = true;
 		return false;
 	}
-	MMRESULT result = waveOutOpen(&g_output_device, output_device_id(), &format, 0, 0, CALLBACK_NULL);
-	if (result != MMSYSERR_NOERROR && format.nChannels == kStereoChannels)
-	{
-		g_output_device = nullptr;
-		format.nChannels = 1;
-		format.nBlockAlign = format.wBitsPerSample / 8;
-		format.nAvgBytesPerSec = format.nSamplesPerSec * format.nBlockAlign;
-		result = waveOutOpen(&g_output_device, output_device_id(), &format, 0, 0, CALLBACK_NULL);
-	}
+	const MMRESULT result = waveOutOpen(&g_output_device, output_device_id(), &format, 0, 0, CALLBACK_NULL);
 	if (result != MMSYSERR_NOERROR)
 	{
 		g_output_device = nullptr;
@@ -346,63 +323,18 @@ bool open_output()
 		return false;
 	}
 	g_open_output_index = g_output_index;
-	g_output_stereo = format.nChannels == kStereoChannels;
 	g_output_retry_at = 0;
 	g_output_error = false;
 	return true;
 }
 
-void clear_reverb()
-{
-	if (!g_listener_environment.sampled && !g_reverb.has_tail())
-		return;
-	g_listener_environment = {};
-	g_source_environments.fill({});
-	g_outdoor_reflections = {};
-	g_acoustic_profile = nullptr;
-	g_reverb_parameters = {};
-	g_reverb.clear();
-	g_listener_reverb_send = 0.f;
-	g_have_indoor_parameters = false;
-}
-
-void reset_radio_world()
-{
-	g_radio_tuning = {};
-	g_radio_route = {};
-	g_tuning_reporter.invalidate();
-	g_local_radio_item = kNoId;
-	g_radio_rx_quality = -1;
-	g_radio_rx_until = 0;
-	g_radio_steps = 0;
-	g_radio_steps_item = kNoId;
-	g_radio_panel_request = false;
-	g_calibrating = false;
-	g_mic_sample_at = 0;
-	g_radio_by_peer.fill({});
-	g_radio_event = rf::Event::None;
-}
-
-void observe_audio_world()
-{
-	const u32 generation = join::world_generation();
-	const u32 epoch = mgr().session().world_epoch();
-	if (generation == g_audio_world_generation && epoch == g_audio_world_epoch)
-		return;
-	g_audio_world_generation = generation;
-	g_audio_world_epoch = epoch;
-	reset_radio_world();
-	g_source_environments.fill({});
-	close_output();
-	g_mixer.clear_audio();
-	g_last_audio_at = 0;
-	clear_reverb();
-}
-
+} // namespace
 u32 map_stamp()
 {
 	return g_pGameLevel ? fnv1a32(Level().name().c_str()) : 0;
 }
+namespace
+{
 bool focused()
 {
 	return pInput && GetForegroundWindow() == Device.m_hWnd && !(Console && Console->bVisible) &&
@@ -428,6 +360,7 @@ bool has_ptt_binding()
 {
 	return get_action_dik(kCOOP_VOICE, 0) > 0 || get_action_dik(kCOOP_VOICE, 1) > 0;
 }
+} // namespace
 bool local_actor_position(Fvector& pos)
 {
 	if (!world_up() || !mode().actor_is_player())
@@ -442,126 +375,6 @@ bool local_actor_position(Fvector& pos)
 	pos = actor->Position();
 	return _valid(pos);
 }
-void sample_listener(const Fvector& listener, u64 now)
-{
-	auto& sample = g_listener_environment;
-	if (!sample.due(now))
-		return;
-
-	SoundEnvironmentSample environment;
-	sample.sample(listener, now, environment);
-	g_listener_reverb_send = sample.gate.update(sample.indoor(), sample.valid, now);
-	if (sample.valid && !g_acoustic_profile)
-		g_acoustic_profile = &voice_reverb::acoustic_profile(Level().name().c_str());
-	if (sample.indoor())
-	{
-		g_outdoor_reflections = {};
-		const auto target = voice_reverb::parameters(sample.id, environment.room, environment.reverb,
-			environment.decay_time, environment.room_hf, environment.decay_hf_ratio,
-			environment.density, environment.diffusion, environment.reflections,
-			environment.reflections_delay, environment.reverb_delay, *g_acoustic_profile);
-		g_reverb_parameters = g_have_indoor_parameters ?
-			voice_reverb::blend(g_reverb_parameters, target, 0.2f) : target;
-		g_have_indoor_parameters = true;
-	}
-	else if (g_listener_reverb_send <= 0.f && !g_reverb.has_tail())
-	{
-		g_have_indoor_parameters = false;
-		g_reverb_parameters = g_outdoor_reflections.parameters;
-	}
-}
-
-bool sample_outdoor(const Fvector& listener, u64 now)
-{
-	if (!g_listener_environment.valid || g_listener_environment.indoor() || g_listener_reverb_send > 0.f)
-		return false;
-
-	auto& outdoor = g_outdoor_reflections;
-	const bool moved = !outdoor.sampled ||
-		distance_squared(&listener.x, &outdoor.position.x) >= kOutdoorMovement * kOutdoorMovement;
-	if (!outdoor.sampled || now < outdoor.sampled_at || (moved && now - outdoor.sampled_at >= kOutdoorSampleMs))
-	{
-		const Fvector directions[] = {{1.f, 0.f, 0.f}, {-1.f, 0.f, 0.f}, {0.f, 0.f, 1.f}, {0.f, 0.f, -1.f}};
-		auto& space = Level().ObjectSpace;
-		float nearest = voice_reverb::kOutdoorReflectionRange;
-		for (const Fvector& direction : directions)
-		{
-			collide::rq_result hit;
-			if (!space.RayPick(listener, direction, voice_reverb::kOutdoorReflectionRange, collide::rqtStatic, hit, nullptr) ||
-				hit.O || hit.element < 0)
-				continue;
-			const auto& triangle = space.GetStaticTris()[hit.element];
-			const auto* material = GMLib.GetMaterialByIdx(u16(triangle.material));
-			if (material && voice_reverb::outdoor_reflective_surface(
-				material->Flags.test(SGameMtl::flPassable), material->fSndOcclusionFactor))
-				nearest = std::min(nearest, hit.range);
-		}
-		outdoor.parameters = voice_reverb::outdoor_parameters(nearest, *g_acoustic_profile);
-		outdoor.position = listener;
-		outdoor.sampled_at = now;
-		outdoor.nearest = nearest;
-		outdoor.sampled = true;
-	}
-	if (outdoor.parameters.wet <= 0.f)
-		return false;
-	g_have_indoor_parameters = false;
-	g_reverb_parameters = outdoor.parameters;
-	return true;
-}
-
-SourceAcoustics& source_acoustics(PeerId peer, u16 speaker)
-{
-	auto& source = g_source_environments[peer];
-	if (source.character != speaker)
-	{
-		source = {};
-		source.character = speaker;
-	}
-	return source;
-}
-
-float reverb_send_for(PeerId peer, const Audio& audio, Fvector listener, u64 now)
-{
-	listener.y += kVoiceHeight;
-	sample_listener(listener, now);
-	const bool outside = sample_outdoor(listener, now);
-	auto& source = source_acoustics(peer, audio.speaker);
-	auto& environment = source.environment;
-	if (environment.due(now))
-	{
-		Fvector position;
-		position.set(audio.pos[0], audio.pos[1] + kVoiceHeight, audio.pos[2]);
-		SoundEnvironmentSample value;
-		environment.sample(position, now, value);
-	}
-	const float indoor = environment.gate.update(environment.indoor(), environment.valid, now);
-	const float send = outside && environment.valid && !environment.indoor() ?
-		1.f - indoor : indoor * g_listener_reverb_send;
-	return send * kReverbSendScale;
-}
-
-float voice_occlusion(const Fvector& listener, const Fvector& source)
-{
-	constexpr float minimum = 0.15f;
-	Fvector direction;
-	direction.sub(source, listener);
-	const float distance = direction.magnitude();
-	if (distance < 0.05f || !Sound || !Sound->is_ready())
-		return 1.f;
-	const float transmission = clampr(Sound->get_occlusion_to(listener, source), minimum, 1.f);
-	if (transmission < 0.9f)
-		return transmission;
-	direction.div(distance);
-	auto& space = Level().ObjectSpace;
-	collide::rq_result hit;
-	if (!space.RayPick(listener, direction, distance, collide::rqtStatic, hit, nullptr) || hit.O || hit.element < 0)
-		return transmission;
-	const auto* material = GMLib.GetMaterialByIdx(u16(space.GetStaticTris()[hit.element].material));
-	if (!material || material->Flags.test(SGameMtl::flPassable))
-		return transmission;
-	return std::min(transmission, clampr(material->fSndOcclusionFactor, minimum, 1.f));
-}
-
 u16 character_of(PeerId peer)
 {
 	if (peer == mgr().self() && mode().actor_is_player())
@@ -578,440 +391,342 @@ bool position_of(PeerId peer, Fvector& pos)
 	}
 	const u16 id = character_of(peer);
 	u64 age = 0;
-	return id != kNoId && players::reported_position(id, pos, age) && age <= kPositionFreshMs && _valid(pos);
+	return id != kNoId && players::reported_position(id, pos, age) && age <= g_settings.position_fresh_ms && _valid(pos);
 }
-
-rf::Kind device_kind(LPCSTR section)
+const Settings& settings()
 {
-	const int kind = READ_IF_EXISTS(pSettings, r_s32, section, "coop_voice_radio", 0);
-	if (kind == int(rf::Kind::Rf) || kind == int(rf::Kind::Walkie))
-		return rf::Kind(kind);
-	return rf::Kind::None;
+	return g_settings;
 }
-
-bool valid_frequency(LPCSTR section, rf::Kind kind, u16 frequency)
+namespace
 {
-	if (!rf::frequency_valid(frequency) || kind == rf::Kind::None)
-		return false;
-	if (kind == rf::Kind::Walkie)
-		return true;
-	return frequency >= READ_IF_EXISTS(pSettings, r_s32, section, "coop_voice_rf_min", rf::kMinFrequency) &&
-		frequency <= READ_IF_EXISTS(pSettings, r_s32, section, "coop_voice_rf_max", rf::kMaxFrequency);
-}
-
-rf::Kind owned_radio(u16 owner, const rf::Tuning& tuning, const CSE_ALifeInventoryItem** rf_device = nullptr)
+// A sound map can miss geometry. Sample the first solid material when the map reports a clear path.
+float voice_transmission(const Fvector& ears, const Fvector& source)
 {
-	const auto* item = world::server_entity(tuning.device);
-	if (!item || owner == kNoId || item->ID_Parent != owner)
-		return rf::Kind::None;
-	const LPCSTR section = item->s_name.c_str();
-	const auto kind = device_kind(section);
-	if (!valid_frequency(section, kind, tuning.frequency))
-		return rf::Kind::None;
-	if (kind == rf::Kind::Rf)
+	const float distance = source.distance_to(ears);
+	if (distance < 0.05f)
 	{
-		const auto* detector = smart_cast<const CSE_ALifeInventoryItem*>(item);
-		const float minimum = READ_IF_EXISTS(pSettings, r_float, section, "power_critical", 0.f);
-		if (!detector || detector->m_fCondition < minimum)
-			return rf::Kind::None;
-		if (rf_device)
-			*rf_device = detector;
+		return 1.f;
 	}
-	return kind;
+	const float transmission = clampr(::Sound->get_occlusion_to(ears, source), 0.15f, 1.f);
+	if (transmission < 0.9f)
+	{
+		return transmission;
+	}
+	const Fvector direction{(source.x - ears.x) / distance, (source.y - ears.y) / distance, (source.z - ears.z) / distance};
+	auto& space = Level().ObjectSpace;
+	collide::rq_result hit;
+	if (!space.RayPick(ears, direction, distance, collide::rqtStatic, hit, nullptr) || hit.O || hit.element < 0)
+	{
+		return transmission;
+	}
+	const auto* material = GMLib.GetMaterialByIdx(u16(space.GetStaticTris()[hit.element].material));
+	if (!material || material->Flags.test(SGameMtl::flPassable))
+	{
+		return transmission;
+	}
+	return std::min(transmission, clampr(material->fSndOcclusionFactor, 0.15f, 1.f));
+}
+// How much of a voice comes through the level's geometry between the ears and the speaker's mouth (1: nothing between).
+float walls_between(PeerId peer, const Fvector& ears, const Fvector& source, u64 now)
+{
+	Walls& w = g_walls[peer];
+	if (!g_occlusion)
+	{
+		w.target = w.occlusion = 1.f;
+		w.due = 0;
+		return 1.f;
+	}
+	if (now >= w.due && ::Sound && ::Sound->is_ready())
+	{
+		w.target = voice_transmission(ears, source);
+		w.due = now + kAcousticSampleMs;
+	}
+	w.occlusion += (w.target - w.occlusion) * 0.3f;
+	return w.occlusion;
+}
+bool sample_outdoor(const Fvector& listener, u64 now)
+{
+	auto& outdoor = g_outdoor_reflections;
+	const bool moved = !outdoor.sampled ||
+		listener.distance_to(outdoor.position) >= kOutdoorMovement;
+	if (!outdoor.sampled || now < outdoor.sampled_at || (moved && now - outdoor.sampled_at >= kOutdoorSampleMs))
+	{
+		const Fvector directions[] = {{1.f, 0.f, 0.f}, {-1.f, 0.f, 0.f}, {0.f, 0.f, 1.f}, {0.f, 0.f, -1.f}};
+		auto& space = Level().ObjectSpace;
+		float nearest = voice_acoustic::kOutdoorReflectionRange;
+		for (const Fvector& direction : directions)
+		{
+			collide::rq_result hit;
+			if (!space.RayPick(listener, direction, voice_acoustic::kOutdoorReflectionRange, collide::rqtStatic, hit, nullptr) ||
+				hit.O || hit.element < 0)
+				continue;
+			const auto& triangle = space.GetStaticTris()[hit.element];
+			const auto* material = GMLib.GetMaterialByIdx(u16(triangle.material));
+			if (material && voice_acoustic::outdoor_reflective_surface(
+				material->Flags.test(SGameMtl::flPassable), material->fSndOcclusionFactor))
+				nearest = std::min(nearest, hit.range);
+		}
+		outdoor.parameters = voice_acoustic::outdoor_parameters(nearest, *g_acoustic_profile);
+		outdoor.position = listener;
+		outdoor.sampled_at = now;
+		outdoor.nearest = nearest;
+		outdoor.sampled = true;
+	}
+	if (outdoor.parameters.wet <= 0.f)
+		return false;
+	g_have_indoor_parameters = false;
+	g_room = outdoor.parameters;
+	return true;
 }
 
-rf::RfTier rf_upgrade_tier(const CSE_ALifeInventoryItem& detector)
+// Sample the listener only for audible frames. A source on another map has no local sound geometry.
+void sample_room(u64 now)
 {
-	static const shared_str antenna("up_firsta_coop_rf");
-	static const shared_str amplifier("up_firstc_coop_rf");
-	static const shared_str calibrated("up_firste_coop_rf");
-	const auto& upgrades = detector.m_upgrades;
-	if (std::find(upgrades.begin(), upgrades.end(), calibrated) != upgrades.end())
-		return rf::RfTier::Calibrated;
-	if (std::find(upgrades.begin(), upgrades.end(), amplifier) != upgrades.end())
-		return rf::RfTier::Amplifier;
-	if (std::find(upgrades.begin(), upgrades.end(), antenna) != upgrades.end())
-		return rf::RfTier::Antenna;
-	return rf::RfTier::Stock;
+	if (!g_reverb || now < g_room_due)
+	{
+		return;
+	}
+	g_room_due = now + kAcousticSampleMs;
+	if (!g_acoustic_profile)
+	{
+		g_acoustic_profile = &voice_acoustic::acoustic_profile(Level().name().c_str());
+	}
+	SoundEnvironmentSample env;
+	const bool known = ::Sound && sound_environment_at(Device.vCameraPosition, env);
+	const u32 id = voice_acoustic::environment_id(env.environment, env.name);
+	const bool indoor = known && voice_acoustic::is_indoor_environment(id);
+	g_room_send = g_room_gate.update(indoor, known, now);
+	g_outside = false;
+	if (indoor)
+	{
+		const auto here = voice_acoustic::parameters(id, env.room, env.reverb, env.decay_time, env.room_hf,
+			env.decay_hf_ratio, env.density, env.diffusion, env.reflections, env.reflections_delay,
+			env.reverb_delay, *g_acoustic_profile);
+		g_room = g_have_indoor_parameters ? voice_acoustic::blend(g_room, here, 0.2f) : here;
+		g_have_indoor_parameters = true;
+		g_outdoor_reflections = {};
+	}
+	else if (known && g_room_send <= 0.f)
+	{
+		g_outside = sample_outdoor(Device.vCameraPosition, now);
+		if (!g_outside && !g_room_echo.has_tail())
+		{
+			g_have_indoor_parameters = false;
+			g_room = {};
+		}
+	}
 }
-
-void sample_radio_environment(RadioRecord& state, const Fvector& point)
+float source_send(PeerId peer, const Fvector& position, u64 now)
 {
-	Level().ObjectSpace.GetNearest(g_nearby_zones, point, rf::kElectroRange, nullptr);
-	float quality = 1.f;
-	float radiation = 0.f;
-	for (CObject* object : g_nearby_zones)
+	Walls& w = g_walls[peer];
+	if (now >= w.room_due)
+	{
+		SoundEnvironmentSample env;
+		w.known = ::Sound && sound_environment_at(position, env);
+		const u32 id = voice_acoustic::environment_id(env.environment, env.name);
+		w.send = w.room_gate.update(voice_acoustic::is_indoor_environment(id), w.known, now);
+		w.room_due = now + kAcousticSampleMs;
+	}
+	return g_outside && w.known ? 1.f - w.send : w.send * g_room_send;
+}
+// Radiation colours the local receiver. A speaker on this level contributes from the transmitted mouth position.
+u8 radiation_at(Radiation& sample, const Fvector& position, u64 now)
+{
+	if (now < sample.due)
+	{
+		return sample.level;
+	}
+	Level().ObjectSpace.GetNearest(g_voice_zones, position, g_settings.electro_range, nullptr);
+	float power = 0.f;
+	for (CObject* object : g_voice_zones)
 	{
 		auto* zone = smart_cast<CCustomZone*>(object);
-		if (!zone || !zone->IsEnabled())
-			continue;
-		if (zone->GetHitType() == ALife::eHitTypeShock)
-		{
-			const float pulse = zone->ZoneState() == CCustomZone::eZoneStateBlowout ? 1.3f : 1.f;
-			quality *= 1.f - std::min(1.f, rf::electro(point.distance_to(zone->Position())) * pulse);
-		}
-		else if (zone->GetHitType() == ALife::eHitTypeRadiation)
+		if (zone && zone->IsEnabled() && zone->GetHitType() == ALife::eHitTypeRadiation)
 		{
 			float distance = 0.f, radius = 0.f;
-			zone->CalcDistanceTo(point, distance, radius);
+			zone->CalcDistanceTo(position, distance, radius);
 			if (zone->effective_radius(radius) > 0.f)
-				radiation = std::max(radiation, zone->Power(distance, radius));
+			{
+				power = std::max(power, zone->Power(distance, radius));
+			}
 		}
 	}
-	state.interference = rf::quantize(1.f - quality);
-	state.radiation = rf::radiation_level(radiation);
+	g_voice_zones.clear();
+	sample.level = voice_radio::radiation_level(power);
+	sample.due = now + g_settings.interference_sample_ms;
+	return sample.level;
 }
-
-rf::Radio radio_of(RadioRecord& state, u16 owner, const Fvector& pos)
+Drop listen_frame(PeerId from, Reader& r)
 {
-	const u64 now = mgr().now_ms();
-	if (state.owner != owner || state.tuning.device == kNoId || now - state.seen > rf::kStateLifeMs ||
-		!world::alive(world::find_owner(owner)))
-		return {};
-	const CSE_ALifeInventoryItem* detector = nullptr;
-	const auto kind = owned_radio(owner, state.tuning, &detector);
-	if (kind == rf::Kind::None)
-		return {};
-	if (now >= state.environment_due)
+	if (from != kHostPeer)
 	{
-		sample_radio_environment(state, pos);
-		state.tier = detector ? rf_upgrade_tier(*detector) : rf::RfTier::Stock;
-		state.environment_due = now + kAcousticSampleMs;
+		return Drop::NotFromHost;
 	}
-	return {kind, state.hop.effective_frequency, state.hop.routing_revision,
-		rf::combine_interference(state.interference, state.hop.event), state.radiation, state.tier};
-}
-
-void publish_radio_state(PeerId peer, RadioRecord& state)
-{
-	const rf::TuningSync snapshot{state.tuning.device, state.tuning.frequency, state.hop.effective_frequency,
-		state.tuning.revision, state.hop.routing_revision, state.hop.event_epoch, state.hop.event};
-	Writer packet(24);
-	snapshot.write(packet);
-	net::host_send(peer, Msg::VoiceRadioSync, packet);
-	if (mode().decides_world())
-		return;
-	Fvector pos;
-	const auto radio = position_of(peer, pos) ? radio_of(state, state.owner, pos) : rf::Radio{};
-	Writer report(16);
-	report.u8(0);
-	report.u32(peer);
-	radio.write(report);
-	net::client_send(Msg::VoiceRadioTrunk, report);
-}
-
-void apply_radio_event(PeerId peer, RadioRecord& state, rf::Kind kind, u64 now)
-{
-	const u32 seed = (peer + 1) * 0x9e3779b9u ^ state.tuning.device ^ state.tuning.revision;
-	rf::set_event(state.hop, g_radio_event, now, seed);
-	if (kind == rf::Kind::Walkie)
-		rf::advance(state.hop, now);
-}
-
-void on_radio_tuning(PeerId from, Reader& r)
-{
-	rf::Tuning intent;
-	if (from >= kMaxPeerSlots || !world_up() || !mode().leads_level() || mode().where(from) != Where::Here ||
-		!intent.read(r))
-		return;
-	const u16 owner = character_of(from);
-	const auto kind = owned_radio(owner, intent);
-	if (owner == kNoId || (intent.device != kNoId && kind == rf::Kind::None))
-		return;
-	auto& state = g_radio_by_peer[from];
-	const u64 now = mgr().now_ms();
-	const bool owner_changed = state.owner != owner || now - state.seen > rf::kStateLifeMs;
-	if (!owner_changed && state.tuning.revision)
+	if (!g_enabled || !net::live() || !world_up() || !mode().actor_is_player())
 	{
-		const s32 age = s32(intent.revision - state.tuning.revision);
-		if (age < 0 || (age == 0 && (state.tuning.device != intent.device || state.tuning.frequency != intent.frequency)))
-			return;
+		return Drop::Off;
 	}
-	if (owner_changed || state.tuning.device != intent.device)
-	{
-		rf::reset_device(state.hop);
-		state.environment_due = 0;
-	}
-	state.owner = owner;
-	state.tuning = intent;
-	state.seen = now;
-	if (intent.device != kNoId)
-	{
-		rf::set_tuned(state.hop, intent.frequency);
-		apply_radio_event(from, state, kind, now);
-	}
-	publish_radio_state(from, state);
-}
-
-void clear_radio_playout()
-{
-	g_radio_rx_quality = -1;
-	g_radio_rx_until = 0;
-	g_last_audio_at = 0;
-	g_mixer.clear_audio();
-	close_output();
-}
-
-void on_radio_sync(PeerId from, Reader& r)
-{
-	rf::TuningSync route;
-	if (from != kHostPeer || !world_up() || !mode().actor_is_player() || !route.read(r) ||
-		route.device != g_radio_tuning.device || route.intent_revision != g_radio_tuning.revision ||
-		route.tuned_frequency != g_radio_tuning.frequency)
-		return;
-	const s32 age = s32(route.routing_revision - g_radio_route.routing_revision);
-	if (g_radio_route.routing_revision && age < 0)
-		return;
-	if (route.routing_revision != g_radio_route.routing_revision || route.effective_frequency != g_radio_route.effective_frequency)
-		clear_radio_playout();
-	g_radio_route = route;
-	g_tuning_reporter.acknowledge(route.intent_revision, mgr().now_ms());
-}
-
-void on_frame_from_player(PeerId from, Reader& r)
-{
-	// Relay does not inherit the decider machine's personal enable/mute/device settings.
-	if (from >= kMaxPeerSlots || !mode().leads_level() || !world_up() || mode().where(from) != Where::Here)
-	{
-		return;
-	}
-	const PeerInfo* sender = mgr().session().peer(from);
-	const bool own = from == mgr().self() && mode().actor_is_player();
-	if (!own && (!sender || !sender->plays || sender->state != PeerState::Joined))
-	{
-		return;
-	}
-	Frame frame;
-	if (!frame.read(r) || !(frame.paths & rf::Acoustic) || frame.map != map_stamp())
-	{
-		++g_bad_frames;
-		return;
-	}
-	Audio audio;
-	audio.frame = frame;
-	audio.speaker = character_of(from);
-	Fvector source;
-	if (audio.speaker == kNoId || !position_of(from, source))
-	{
-		return;
-	}
-	audio.pos[0] = source.x;
-	audio.pos[1] = source.y;
-	audio.pos[2] = source.z;
-	auto& tx_state = g_radio_by_peer[from];
-	const auto tx = (frame.paths & rf::RadioPath) && tx_state.hop.routing_revision == frame.radio_revision ?
-		radio_of(tx_state, audio.speaker, source) : rf::Radio{};
-	const float radius = rf::range(frame.speech);
-	const auto relay = [&](PeerId to)
-	{
-		Fvector listener;
-		if (to >= kMaxPeerSlots || mode().where(to) != Where::Here || !position_of(to, listener))
-			return;
-		const auto rx = to != from && tx.kind != rf::Kind::None ?
-			radio_of(g_radio_by_peer[to], character_of(to), listener) : rf::Radio{};
-		const float distance = source.distance_to(listener);
-		audio.frame.paths = rf::paths(distance, radius, true, tx, rx);
-		audio.quality = (audio.frame.paths & rf::RadioPath) ? rf::quantize(rf::signal(distance, tx, rx, true)) : 0;
-		if (!audio.quality)
-			audio.frame.paths &= ~rf::RadioPath;
-		if (!audio.frame.paths)
-			return;
-		const bool radio = (audio.frame.paths & rf::RadioPath) != 0;
-		audio.kind = radio ? rx.kind : rf::Kind::None;
-		audio.radiation = radio ? std::max(tx.radiation, rx.radiation) : 0;
-		audio.frequency = radio ? rx.frequency : 0;
-		audio.frame.radio_revision = radio ? rx.revision : 0;
-		Writer out(kSamples + 40);
-		audio.write(out);
-		net::host_send(to, Msg::VoiceAudio, out, Lane::Unreliable);
-	};
-	mgr().session().for_each_joined([&](const PeerInfo& peer)
-	{
-		if (peer.id != kHostPeer && peer.plays)
-			relay(peer.id);
-	});
-	if (mode().actor_is_player() && mgr().session().local())
-		relay(kHostPeer);
-
-	if (tx.kind == rf::Kind::Walkie && !mode().decides_world())
-	{
-		Writer packet(kSamples + 36);
-		packet.u8(1);
-		packet.u32(from);
-		tx.write(packet);
-		packet.u16(audio.speaker);
-		frame.write(packet);
-		net::client_send(Msg::VoiceRadioTrunk, packet, Lane::Unreliable);
-	}
-}
-
-void receive_audio(PeerId from, Reader& r, bool cross_map)
-{
-	if (from != kHostPeer || !g_enabled || !net::live() || !world_up() || !mode().actor_is_player())
-	{
-		return;
-	}
-	const PeerId remote = cross_map ? r.u32() : kInvalidPeer;
 	Audio audio;
 	if (!audio.read(r))
 	{
-		++g_bad_frames;
-		return;
+		return Drop::Malformed;
 	}
-	observe_audio_world();
-	const u32 map = map_stamp();
-	const u16 local = cross_map ? kNoId : join::to_local(audio.speaker);
-	const bool self = !cross_map && local == 0;
-	const PeerId peer = cross_map ? remote : (self ? mgr().self() : world::avatar_peer(local));
-	if (peer >= kMaxPeerSlots)
-		return;
-	if (cross_map)
+	const u16 local = join::to_local(audio.speaker);
+	const bool self = local == 0;
+	const bool by_air = (audio.paths & voice_radio::Acoustic) != 0;
+	const PeerId peer = self ? mgr().self() : world::avatar_peer(local);
+	// A walkie of another map speaks with a character that is no object here; his peer is still known to this world.
+	if (peer == kInvalidPeer || (by_air && !self && !world::is_player_proxy(local)))
 	{
-		if (remote == mgr().self() || mode().where(remote) != Where::Away ||
-			audio.frame.paths != rf::RadioPath || audio.kind != rf::Kind::Walkie)
-			return;
-		audio.frame.map = map;
+		return Drop::UnknownSpeaker;
 	}
-	else if (audio.frame.map != map || mode().where(peer) != Where::Here || (!self && !world::is_player_proxy(local)))
+	if (by_air && mode().where(peer) != Where::Here)
 	{
-		return;
+		return Drop::SpeakerAway;
+	}
+	if (!self && g_choices.muted(peer))
+	{
+		return Drop::Muted;
 	}
 	Fvector listener;
 	if (!local_actor_position(listener))
 	{
-		return;
+		return Drop::NoListener;
+	}
+	const voice_radio::Radio mine = local_radio();
+	const bool by_radio = (audio.paths & voice_radio::RadioPath) && mine.kind != voice_radio::Kind::None &&
+						  mine.frequency == audio.frequency && mine.revision == audio.revision;
+	if (!by_air && !by_radio)
+	{
+		return Drop::Detuned;
 	}
 	const u64 now = mgr().now_ms();
-	const bool acoustic = (audio.frame.paths & rf::Acoustic) != 0;
-	const bool radio = !self && (audio.frame.paths & rf::RadioPath) && g_radio_tuning.device != kNoId &&
-		audio.frequency == g_radio_route.effective_frequency && audio.frame.radio_revision == g_radio_route.routing_revision;
-	if (!acoustic && !radio)
-		return;
-
-	float proximity = 0.f, filter = 1.f;
-	if (acoustic)
+	const float volume = float(g_volume) / 100.f * float(g_choices.volume(peer)) / 100.f;
+	sample_room(now);
+	Shape shape;
+	float voice_gain = 0.f;
+	if (by_air)
 	{
-		const float distance = std::sqrt(distance_squared(audio.pos, &listener.x));
-		const float radius = rf::range(audio.frame.speech);
-		float transmission = 1.f;
-		if (!self && g_occlusion && distance < radius)
+		const Fvector source{audio.pos[0], audio.pos[1], audio.pos[2]};
+		const Fvector ears = Device.vCameraPosition;
+		const float distance = source.distance_to(ears);
+		const float walls = self ? 1.f : walls_between(peer, ears, source, now);
+		voice_gain = (audio.paths & voice_radio::Legacy) ? gain_at(audio.pos, &listener.x, 100, float(audio.reach))
+														 : voice_radio::attenuation(distance, voice_radio::occluded_range(float(audio.reach), walls));
+		const voice_radio::LocalSpeaker place = voice_radio::local_speaker(source.x - ears.x, source.z - ears.z,
+																		   Device.vCameraRight.x, Device.vCameraRight.z, distance);
+		const float gain = voice_gain * volume * place.distance_gain * (0.35f + 0.65f * walls);
+		shape.left = gain * place.left * 1.41421356f;
+		shape.right = gain * place.right * 1.41421356f;
+		shape.lowpass = 0.08f + 0.82f * walls; // the walls take the high voice first
+		shape.send = g_reverb && !self ? gain * kVoiceSendScale * source_send(peer, source, now) : 0.f;
+	}
+	if (by_radio)
+	{
+		shape.kind = audio.kind;
+		shape.radio_quality = float(audio.quality) / 255.f;
+		shape.radio_noise = float(g_radio_noise) / 100.f;
+		shape.radio = voice_radio::radio_gain(shape.radio_quality, voice_gain) * volume * float(g_radio_volume) / 100.f;
+		shape.radio_send = g_reverb ? shape.radio * kRadioSendScale * (g_outside ? 1.f : g_room_send) : 0.f;
+		if (g_radio_noise && shape.radio > 0.f)
 		{
-			auto& source = source_acoustics(peer, audio.speaker);
-			if (now >= source.occlusion_due)
+			u8 level = radiation_at(g_listener_radiation, listener, now);
+			if (mode().where(peer) == Where::Here)
 			{
-				Fvector ears = listener, mouth;
-				ears.y += kVoiceHeight;
-				mouth.set(audio.pos[0], audio.pos[1] + kVoiceHeight, audio.pos[2]);
-				source.target_occlusion = voice_occlusion(ears, mouth);
-				if (source.occlusion_due == 0)
-					source.occlusion = source.target_occlusion;
-				source.occlusion_due = now + kAcousticSampleMs;
+				const Fvector source{audio.pos[0], audio.pos[1], audio.pos[2]};
+				level = std::max(level, radiation_at(g_walls[peer].radiation, source, now));
 			}
-			source.occlusion += (source.target_occlusion - source.occlusion) * 0.3f;
-			transmission = source.occlusion;
-			filter = 0.08f + 0.92f * transmission;
-		}
-		proximity = self ? 1.f : rf::attenuation(distance, rf::occluded_range(radius, transmission)) * transmission;
-	}
-	const float volume = float(g_volume) / 100.f;
-	const float radio_volume = radio ? volume * float(g_radio_volume) / 100.f *
-		rf::radio_gain(float(audio.quality) / 255.f, proximity) : 0.f;
-	float reverb_send = 0.f;
-	if (g_reverb_enabled && !self && !g_mixer.muted(local))
-	{
-		if (proximity > 0.f)
-			reverb_send = reverb_send_for(peer, audio, listener, now);
-		else if (radio)
-		{
-			listener.y += kVoiceHeight;
-			sample_listener(listener, now);
-			reverb_send = (sample_outdoor(listener, now) ? 1.f : g_listener_reverb_send) * kReverbSendScale;
+			shape.radio_hiss = voice_radio::radiation_hiss(level, shape.radio_noise);
 		}
 	}
-	const Mixer::RadioMix mix{radio_volume, float(g_radio_noise) / 100.f, filter};
-	if (g_mixer.enqueue(audio, local, map, now, proximity * volume, self, g_self_loopback != 0, reverb_send, mix))
+	const Drop d = g_mixer.enqueue(audio, local, map_stamp(), now, shape, self, g_self_loopback != 0);
+	if (d == Drop::None)
 	{
-		++g_rx_frames;
 		g_last_audio_at = now;
-		if (radio)
+		if (by_radio)
 		{
 			g_radio_rx_quality = int(audio.quality) * 100 / 255;
 			g_radio_rx_until = now + 1000;
 		}
 	}
+	return d;
 }
-
-void on_audio(PeerId from, Reader& r) { receive_audio(from, r, false); }
-void on_radio_delivery(PeerId from, Reader& r) { receive_audio(from, r, true); }
-
-CCustomDevice* held_detector()
+void on_audio(PeerId from, Reader& r)
 {
-	auto* actor = world_up() ? smart_cast<CActor*>(Level().CurrentEntity()) : nullptr;
-	auto* item = actor && actor->g_Alive() ? actor->inventory().ItemFromSlot(DETECTOR_SLOT) : nullptr;
-	auto* device = item ? item->cast_custom_device() : nullptr;
-	if (!device || !device->IsAttachedToHUD())
-		return nullptr;
-	const auto state = device->GetState();
-	return state == CHUDState::eIdle || state == CCustomDevice::eIdleZoom ? device : nullptr;
+	g_listen.add(listen_frame(from, r));
 }
-
-bool radio_key_down()
-{
-	auto* device = held_detector();
-	const int bound = get_action_dik(kCOOP_RADIO_TALK, -1);
-	return g_radio_route.effective_frequency && device && device->ID() == g_local_radio_item && device->IsWorking() &&
-		pInput && pInput->iGetAsyncKeyState(bound > 0 ? bound : DIK_INSERT);
-}
-
-void update_local_radio(u64 now)
-{
-	if (g_radio_tuning.device != kNoId)
-	{
-		const auto* actor = smart_cast<CActor*>(Level().CurrentEntity());
-		const auto* equipped = actor && actor->g_Alive() ? actor->inventory().ItemFromSlot(DETECTOR_SLOT) : nullptr;
-		if (!equipped || equipped->object_id() != g_local_radio_item)
-			tune_radio(kNoId, 0);
-	}
-	if (g_radio_tuning.device == kNoId && g_tuning_reporter.acknowledged_revision == g_radio_tuning.revision)
-		return;
-	if (!g_tuning_reporter.due(g_radio_tuning.revision, now))
-		return;
-	Writer packet(8);
-	g_radio_tuning.write(packet);
-	net::client_send(Msg::VoiceRadioState, packet);
-	g_tuning_reporter.sent(g_radio_tuning.revision, now);
-}
-
-void update_radio_hops(u64 now)
-{
-	if (!world_up() || !mode().leads_level() || g_radio_event == rf::Event::None)
-		return;
-	for (PeerId peer = 0; peer < kMaxPeerSlots; ++peer)
-	{
-		auto& state = g_radio_by_peer[peer];
-		if (state.tuning.device != kNoId && now - state.seen <= rf::kStateLifeMs &&
-			mode().where(peer) == Where::Here && owned_radio(state.owner, state.tuning) == rf::Kind::Walkie &&
-			rf::advance(state.hop, now))
-			publish_radio_state(peer, state);
-	}
-}
-
 void clear_capture_state()
 {
 	close_capture();
 	g_vad.reset();
-	g_last_tx = 0;
-	g_speech_envelope = 0.f;
-	g_mic_db = -96;
 	g_mic_sample_at = 0;
-	g_radio_key_live = false;
+	g_speech_envelope = 0.f;
+	g_last_tx = 0;
+}
+// The voice of a world that is gone, or of no world: the capture, the queued audio and the order of every stream. The session's
+// end (reset), each change of the world and each frame without a world or without voice come here, and nowhere else.
+void clear_world()
+{
+	clear_capture_state();
+	close_output();
+	g_mixer.clear_audio();
+	g_last_audio_at = 0;
+	g_walls.clear();
+	g_listener_radiation = {};
+	clear_radio_signal();
+	g_calibrating = false;
+	g_have_indoor_parameters = g_outside = false;
+	g_outdoor_reflections = {};
+	g_acoustic_profile = nullptr;
+	g_room_gate.clear();
+	g_room = voice_acoustic::Parameters();
+	g_room_echo.clear();
+	g_room_due = 0;
+	g_room_send = 0.f;
+}
+// configs\coop_voice.ltx, once per process.
+void load_settings()
+{
+	if (g_settings_loaded)
+	{
+		return;
+	}
+	g_settings_loaded = true;
+	string_path path;
+	FS.update_path(path, "$game_config$", "coop_voice.ltx");
+	if (!FS.exist(path))
+	{
+		::Msg("! [coop] configs\\coop_voice.ltx not found: voice settings are the defaults");
+	}
+	else
+	{
+		CInifile ini(path, TRUE, TRUE, FALSE);
+		if (!ini.section_exist(kSection))
+		{
+			::Msg("! [coop] configs\\coop_voice.ltx has no [%s]: voice settings are the defaults", kSection);
+		}
+		else
+		{
+			for (const CInifile::Item& line : ini.r_section(kSection).Data)
+			{
+				const char* value = line.second.c_str();
+				char* end = nullptr;
+				const double number = value ? std::strtod(value, &end) : 0.0;
+				if (!value || end == value || !g_settings.set(line.first.c_str(), number))
+				{
+					::Msg("! [coop] configs\\coop_voice.ltx: [%s] %s = %s is unknown or out of bounds: the default stays", kSection,
+						  line.first.c_str(), value ? value : "");
+				}
+			}
+		}
+	}
+	g_mixer.configure(g_settings.prebuffer_frames, g_settings.prebuffer_wait_ms);
 }
 void capture_frame()
 {
-	const bool radio_key = !g_calibrating && radio_key_down();
+	const bool talk = radio_key_down();
 	const bool allowed = capture_allowed(g_enabled != 0, g_muted != 0, net::live() && world_up(),
-										 mode().actor_is_player(), focused(), g_mode == 1,
-										 bound_key_down() || radio_key || g_calibrating);
+										 mode().actor_is_player(), focused(), g_mode == 1, bound_key_down() || talk || g_calibrating);
 	if (!allowed)
 	{
 		clear_capture_state();
@@ -1021,7 +736,6 @@ void capture_frame()
 	{
 		return;
 	}
-	g_radio_key_live = radio_key;
 	for (size_t count = 0; count < 3; ++count)
 	{
 		CaptureBuffer& b = g_capture[g_capture_next];
@@ -1029,38 +743,52 @@ void capture_frame()
 		{
 			break;
 		}
-		if (b.header.dwBytesRecorded == sizeof(b.samples))
+		Pcm pcm;
+		const bool whole = b.header.dwBytesRecorded == b.header.dwBufferLength;
+		if (whole && !(g_denoising && denoise::run(b.samples.data(), pcm)))
 		{
-			const u64 now = mgr().now_ms();
-			u64 squares = 0;
-			for (const int sample : b.samples)
-				squares += u64(sample * sample);
-			const float rms = std::sqrt(float(squares) / float(kSamples));
-			const float db = clampr(20.f * std::log10(std::max(1.f, rms) / 32768.f), -96.f, 0.f);
-			g_mic_db = int(std::lround(db));
-			g_speech_envelope = rf::smooth(g_speech_envelope,
-				rf::speech_level(db, g_noise_floor_db, g_whisper_db, g_normal_db, g_shout_db));
-			if (g_calibrating)
-				g_mic_sample_at = now;
-			else if (radio_key || g_mode == 0 || g_vad.accepts(b.samples, now, g_threshold))
+			std::copy_n(b.samples.begin(), kSamples, pcm.begin());
+		}
+		if (whole)
+		{
+			apply_gain(pcm, g_mic_volume, g_settings.capture_gain);
+			double sum = 0.0;
+			for (const int16_t v : pcm)
 			{
-				Frame frame;
-				frame.map = map_stamp();
-				frame.sequence = ++g_tx_sequence;
-				frame.speech = rf::quantize(g_speech_envelope);
-				if (radio_key)
-				{
-					frame.paths |= rf::RadioPath;
-					frame.radio_revision = g_radio_route.routing_revision;
-				}
-				for (size_t i = 0; i < kSamples; ++i)
-					frame.audio[i] = encode_mulaw(b.samples[i]);
-				Writer payload(kSamples + 14);
-				frame.write(payload);
-				net::client_send(Msg::VoiceFrame, payload, Lane::Unreliable);
-				++g_tx_frames;
-				g_last_tx = now;
+				sum += double(v) * double(v);
 			}
+			const double rms = std::sqrt(sum / double(kSamples));
+			g_mic_db = rms > 0.0 ? float(20.0 * std::log10(rms / 32768.0)) : -100.f;
+		}
+		if (whole && g_calibrating)
+		{
+			g_mic_sample_at = mgr().now_ms();
+		}
+		else if (whole && (g_mode == 0 || talk || g_vad.accepts(pcm, mgr().now_ms(), g_threshold)))
+		{
+			// Normalize the captured signal, keeping reach a decision of the relay from the actual audio.
+			float correction = g_settings.speech_normal_db - float(g_normal_db);
+			if (voice_radio::calibration_valid(g_noise_floor_db, g_whisper_db, g_normal_db, g_shout_db))
+			{
+				const float speech = voice_radio::speech_level(g_mic_db, g_noise_floor_db, g_whisper_db, g_normal_db, g_shout_db);
+				correction = g_mic_db <= g_noise_floor_db ? 0.f : g_settings.speech_normal_db + 40.f * (speech - 0.5f) - g_mic_db;
+			}
+			apply_gain(pcm, 100, u32(std::lround(100.f * std::pow(10.f, std::clamp(correction, -60.f, 60.f) / 20.f))));
+			Frame frame;
+			frame.map = map_stamp();
+			frame.sequence = ++g_tx_sequence;
+			frame.talk = talk ? 1 : 0;
+			for (size_t i = 0; i < kSamples; ++i)
+			{
+				frame.audio[i] = encode_mulaw(pcm[i]);
+			}
+			g_speech_envelope = voice_radio::smooth(g_speech_envelope,
+				float(voice_radio::level(rms_of(frame.audio), g_settings.speech_normal_db, g_settings.speech_floor_db)));
+			Writer payload;
+			frame.write(payload);
+			net::client_send(Msg::VoiceFrame, payload, Lane::Unreliable);
+			++g_tx_frames;
+			g_last_tx = mgr().now_ms();
 		}
 		b.header.dwBytesRecorded = 0;
 		if (waveInAddBuffer(g_capture_device, &b.header, sizeof(b.header)) != MMSYSERR_NOERROR)
@@ -1076,7 +804,8 @@ void capture_frame()
 void playback_frame()
 {
 	const u64 now = mgr().now_ms();
-	if (g_last_audio_at == 0 || (now - g_last_audio_at > kStreamIdleMs && !g_reverb.has_tail()))
+	const bool echo = g_room_echo.has_tail();
+	if ((g_last_audio_at == 0 || now - g_last_audio_at > kStreamIdleMs) && !echo)
 	{
 		close_output();
 		return;
@@ -1096,49 +825,23 @@ void playback_frame()
 			waveOutUnprepareHeader(g_output_device, &b.header, sizeof(b.header));
 			b.prepared = false;
 		}
-		Pcm dry;
-		ReverbSend send;
-		const bool has_speech = g_mixer.mix(dry, now, g_reverb_enabled ? &send : nullptr);
-		if (!has_speech && !g_reverb.has_tail())
-			break;
-
-		const size_t sample_count = g_output_stereo ? b.samples.size() : kSamples;
-		if (g_reverb_enabled)
+		const bool voices = g_mixer.mix(b.mix, now);
+		if (!voices && !g_room_echo.has_tail())
 		{
-			std::array<int32_t, kSamples * kStereoChannels> wet{};
-			if (g_reverb_parameters.wet > 0.f || g_reverb.has_tail())
-			{
-				std::array<int32_t, kSamples * kStereoChannels> stereo_send;
-				for (size_t i = 0; i < kSamples; ++i)
-					stereo_send[i * 2] = stereo_send[i * 2 + 1] = send[i];
-				g_reverb.process(stereo_send.data(), wet.data(), kSamples, g_reverb_parameters);
-				if (g_reverb.has_tail())
-					++g_reverb_blocks;
-			}
-
-			int32_t peak = 32767;
-			std::array<int32_t, kSamples * kStereoChannels> mixed;
-			for (size_t i = 0; i < kSamples; ++i)
-			{
-				if (g_output_stereo)
-				{
-					mixed[i * 2] = dry[i] + wet[i * 2];
-					mixed[i * 2 + 1] = dry[i] + wet[i * 2 + 1];
-				}
-				else
-					mixed[i] = dry[i] + (wet[i * 2] + wet[i * 2 + 1]) / 2;
-			}
-			for (size_t i = 0; i < sample_count; ++i)
-				peak = std::max(peak, std::abs(mixed[i]));
-			for (size_t i = 0; i < sample_count; ++i)
-				b.samples[i] = int16_t(int64_t(mixed[i]) * 32767 / peak);
+			break;
 		}
-		else
-			std::copy(dry.begin(), dry.end(), b.samples.begin());
-
+		if (g_reverb)
+		{
+			std::array<int32_t, kSamples * 2> wet{};
+			g_room_echo.process(b.mix.send.data(), wet.data(), kSamples, g_room);
+			for (size_t i = 0; i < wet.size(); ++i)
+			{
+				b.mix.pcm[i] = int16_t(std::clamp(int32_t(b.mix.pcm[i]) + wet[i], -32768, 32767));
+			}
+		}
 		b.header = WAVEHDR{};
-		b.header.lpData = reinterpret_cast<LPSTR>(b.samples.data());
-		b.header.dwBufferLength = DWORD(sample_count * sizeof(int16_t));
+		b.header.lpData = reinterpret_cast<LPSTR>(b.mix.pcm.data());
+		b.header.dwBufferLength = DWORD(sizeof(b.mix.pcm));
 		MMRESULT result = waveOutPrepareHeader(g_output_device, &b.header, sizeof(b.header));
 		if (result == MMSYSERR_NOERROR)
 		{
@@ -1148,10 +851,10 @@ void playback_frame()
 		if (result != MMSYSERR_NOERROR)
 		{
 			g_output_error = true;
-			g_output_retry_at = mgr().now_ms() + kDeviceRetryMs;
+			g_output_retry_at = now + kDeviceRetryMs;
 			close_output();
 			g_mixer.clear_audio();
-			clear_reverb();
+			g_room_echo.clear();
 			return;
 		}
 	}
@@ -1174,7 +877,7 @@ const char* current_status()
 	{
 		return "transport_error";
 	}
-	if (g_mode == 0 && !has_ptt_binding() && !g_radio_key_live)
+	if (g_mode == 0 && !has_ptt_binding())
 	{
 		return "missing_key";
 	}
@@ -1215,46 +918,78 @@ void refresh_revision()
 		g_active_speakers = active;
 	}
 }
+void trace(u64 now)
+{
+	if (!g_trace || now < g_trace_next)
+	{
+		return;
+	}
+	g_trace_next = now + g_settings.trace_interval_ms;
+	const Drops relay_new = relay_drops().since(g_relay_traced), listen_new = g_listen.since(g_listen_traced);
+	char relay[320], listen[320];
+	relay_new.describe(relay, sizeof(relay));
+	listen_new.describe(listen, sizeof(listen));
+	::Msg("[coop] voice trace: %s, tx %llu; relayed %llu, refused%s; heard %llu, refused%s; trimmed %llu samples; "
+		  "world %u/%u (%llu changes); microphone %s, playback %s",
+		  current_status(), g_tx_frames - g_tx_traced, relay_new.passed(), relay_new.refused() ? relay : " 0",
+		  listen_new.passed(), listen_new.refused() ? listen : " 0", g_mixer.trimmed() - g_trimmed_traced,
+		  mgr().session().world_epoch(), join::world_generation(), g_world_changes, g_capture_device ? "open" : "closed",
+		  g_output_device ? "open" : "closed");
+	g_relay_traced = relay_drops();
+	g_listen_traced = g_listen;
+	g_tx_traced = g_tx_frames;
+	g_trimmed_traced = g_mixer.trimmed();
+}
 } // namespace
 void install_server(Session& s)
 {
-	s.on(Msg::VoiceFrame, &on_frame_from_player);
-	s.on(Msg::VoiceRadioState, &on_radio_tuning);
+	s.on(Msg::VoiceFrame, &relay_on_frame);
+	s.on(Msg::VoiceRadioState, &relay_on_radio_state);
 }
 void install_client(Endpoint& e)
 {
 	e.on(Msg::VoiceAudio, &on_audio);
-	e.on(Msg::VoiceRadioDelivery, &on_radio_delivery);
-	e.on(Msg::VoiceRadioSync, &on_radio_sync);
+	e.on(Msg::VoiceRadioSync, &radio_on_sync);
+	e.on(Msg::VoiceRadioDown, &relay_on_radio_down); // a map server, a client of its world server
 }
 void register_console()
 {
 	CMD4(CCC_Integer, "coop_voice", &g_enabled, 0, 1);
 	CMD4(CCC_Integer, "coop_voice_mute", &g_muted, 0, 1);
 	CMD4(CCC_Integer, "coop_voice_volume", &g_volume, 0, 100);
+	CMD4(CCC_Integer, "coop_voice_mic_volume", &g_mic_volume, 0, 200);
 	CMD4(CCC_Integer, "coop_voice_mode", &g_mode, 0, 1);
 	CMD4(CCC_Integer, "coop_voice_threshold", &g_threshold, 1, 10000);
 	CMD4(CCC_Integer, "coop_voice_input", &g_input_index, -1, 255);
 	CMD4(CCC_Integer, "coop_voice_output", &g_output_index, -1, 255);
 	CMD4(CCC_Integer, "coop_voice_loopback", &g_self_loopback, 0, 1);
-	CMD4(CCC_Integer, "coop_voice_reverb", &g_reverb_enabled, 0, 1);
+	CMD4(CCC_Integer, "coop_voice_trace", &g_trace, 0, 1);
+	CMD4(CCC_Integer, "coop_voice_rnnoise", &g_denoise, 0, 1);
 	CMD4(CCC_Integer, "coop_voice_occlusion", &g_occlusion, 0, 1);
-	CMD4(CCC_Integer, "coop_voice_radio_volume", &g_radio_volume, 0, 100);
+	CMD4(CCC_Integer, "coop_voice_reverb", &g_reverb, 0, 1);
+	CMD4(CCC_Integer, "coop_voice_radio_volume", &g_radio_volume, 0, 200);
 	CMD4(CCC_Integer, "coop_voice_radio_noise", &g_radio_noise, 0, 100);
 	CMD4(CCC_Integer, "coop_voice_noise_floor_db", &g_noise_floor_db, -96, -30);
 	CMD4(CCC_Integer, "coop_voice_whisper_db", &g_whisper_db, -96, 0);
-	CMD4(CCC_Integer, "coop_voice_normal_db", &g_normal_db, -96, 0);
+	CMD4(CCC_Integer, "coop_voice_normal_db", &g_normal_db, -96, -4);
 	CMD4(CCC_Integer, "coop_voice_shout_db", &g_shout_db, -96, 0);
 }
 void frame()
 {
-	observe_audio_world();
+	load_settings();
 	const u64 now = mgr().now_ms();
-	update_radio_hops(now);
-	const bool panel = pInput && pInput->iGetAsyncKeyState(DIK_HOME);
-	if (panel && !g_panel_key_down && world_up() && mode().actor_is_player() && focused())
-		g_radio_panel_request = true;
-	g_panel_key_down = panel;
+	// The frames of the game skip the window a level is built in, so the world is watched, not the window: a level change, a
+	// load or a rejoin since the last frame is seen here whether or not a frame ran without a level.
+	if (g_world.changed(mgr().session().world_epoch(), join::world_generation()))
+	{
+		++g_world_changes;
+		clear_world();
+		relay_forget_world();
+		radio_forget_world();
+		::Msg("[coop] voice: a new world (epoch %u, generation %u): microphone, playback and the order of every stream start "
+			  "again",
+			  mgr().session().world_epoch(), join::world_generation());
+	}
 	if (g_enabled && mgr().active() && mode().actor_is_player() &&
 		(!g_devices_known || now < g_devices_checked || now - g_devices_checked >= 1000))
 	{
@@ -1263,21 +998,27 @@ void frame()
 		g_devices_checked = now;
 		g_devices_known = true;
 	}
-	if (g_previous_mode != g_mode || g_previous_input != g_input_index)
+	if (g_previous_mode != g_mode || g_previous_input != g_input_index || g_previous_denoise != g_denoise)
 	{
 		clear_capture_state();
 		g_input_retry_at = 0;
 		g_input_error = false;
+		g_denoise_refused = false; // a choice of the player or another microphone: the suppressor is tried again
 		g_previous_mode = g_mode;
 		g_previous_input = g_input_index;
+		g_previous_denoise = g_denoise;
 	}
-	if (g_previous_output != g_output_index || g_previous_volume != g_volume ||
-		g_previous_loopback != g_self_loopback || g_previous_reverb != g_reverb_enabled)
+	if (g_previous_reverb != g_reverb)
+	{
+		g_room_echo.clear();
+		g_room_gate.clear();
+		g_room_due = 0;
+		g_previous_reverb = g_reverb;
+	}
+	if (g_previous_output != g_output_index || g_previous_volume != g_volume || g_previous_loopback != g_self_loopback)
 	{
 		close_output();
 		g_mixer.clear_audio();
-		clear_reverb();
-		g_previous_reverb = g_reverb_enabled;
 		g_output_retry_at = 0;
 		g_output_error = false;
 		g_previous_output = g_output_index;
@@ -1286,34 +1027,24 @@ void frame()
 	}
 	if (!g_enabled || !net::live() || !world_up() || !mode().actor_is_player())
 	{
-		clear_capture_state();
-		close_output();
-		g_mixer.clear_audio();
-		clear_reverb();
+		clear_world();
 	}
 	else
 	{
-		update_local_radio(now);
 		capture_frame();
-		if (g_reverb.has_tail())
-		{
-			Fvector listener;
-			if (local_actor_position(listener))
-			{
-				listener.y += kVoiceHeight;
-				sample_listener(listener, now);
-			}
-		}
-		g_mixer.expire(mgr().now_ms());
+		g_mixer.expire(now);
 		playback_frame();
 	}
+	relay_frame(now);
+	radio_frame(now);
 	refresh_revision();
+	trace(now);
 }
 bool is_local_speaking()
 {
 	return g_last_tx != 0 && mgr().now_ms() - g_last_tx < 100 &&
 		   capture_allowed(g_enabled != 0, g_muted != 0, net::live() && world_up(), mode().actor_is_player(), focused(),
-						   g_mode == 1, bound_key_down() || g_radio_key_live);
+						   g_mode == 1, bound_key_down() || radio_key_down());
 }
 bool is_speaking(u16 local)
 {
@@ -1349,129 +1080,87 @@ std::vector<u16> speakers()
 	}
 	return out;
 }
-void mute(u16 local, bool on)
+bool mute(u16 local, bool on)
 {
-	g_mixer.mute(local, on);
-	close_output();
-	g_reverb.clear();
+	const PeerId peer = local == 0 ? kInvalidPeer : world::avatar_peer(local);
+	if (!g_choices.mute(peer, on))
+	{
+		return false;
+	}
+	if (on)
+	{
+		g_mixer.forget(local);
+	}
 	refresh_revision();
+	return true;
 }
 bool muted(u16 local)
 {
-	return g_mixer.muted(local);
+	return local != 0 && g_choices.muted(world::avatar_peer(local));
 }
-
-bool tune_radio(u16 item, u16 frequency)
+bool set_player_volume(PeerId peer, u32 percent)
 {
-	if (item != kNoId)
-	{
-		const auto* actor = world_up() ? smart_cast<CActor*>(Level().CurrentEntity()) : nullptr;
-		const auto* device = actor ? world::object_here(item) : nullptr;
-		const auto* equipped = actor && actor->g_Alive() ? actor->inventory().ItemFromSlot(DETECTOR_SLOT) : nullptr;
-		if (!g_enabled || !device || device->H_Parent() != actor || !equipped || equipped->object_id() != item)
-			return false;
-		const LPCSTR section = device->cNameSect().c_str();
-		if (!valid_frequency(section, device_kind(section), frequency))
-			return false;
-	}
-	else if (frequency != 0)
-		return false;
-	const u16 host_item = item == kNoId ? kNoId : join::to_host(item);
-	if (item != kNoId && host_item == kNoId)
-		return false;
-	if (host_item == g_radio_tuning.device && frequency == g_radio_tuning.frequency)
-		return true;
-	rf::bump_revision(g_tuning_sequence);
-	g_radio_tuning = {host_item, frequency, g_tuning_sequence};
-	g_local_radio_item = item;
-	g_radio_route = {};
-	g_tuning_reporter.invalidate();
-	clear_radio_playout();
-	return true;
+	return peer != mgr().self() && g_choices.set_volume(peer, percent);
 }
-
-bool set_radio_events(bool emission, bool psi_storm)
+u32 player_volume(PeerId peer)
 {
-	if (!world_up() || !mode().leads_level())
-		return false;
-	const auto event = rf::strongest_event(emission, psi_storm);
-	if (event == g_radio_event)
-		return true;
-	g_radio_event = event;
-	const u64 now = mgr().now_ms();
-	for (PeerId peer = 0; peer < kMaxPeerSlots; ++peer)
-	{
-		auto& state = g_radio_by_peer[peer];
-		if (state.tuning.device == kNoId || now - state.seen > rf::kStateLifeMs || mode().where(peer) != Where::Here)
-			continue;
-		const auto kind = owned_radio(state.owner, state.tuning);
-		if (kind != rf::Kind::None)
-		{
-			apply_radio_event(peer, state, kind, now);
-			publish_radio_state(peer, state);
-		}
-	}
-	return true;
+	return g_choices.volume(peer);
 }
-
-bool radio_wheel(int direction)
+void keep_choices_through_next_reset()
 {
-	if (!direction || !g_enabled || !net::live() || !world_up() || !mode().actor_is_player() || !focused())
-		return false;
-	const auto* device = held_detector();
-	if (!device || device_kind(device->cNameSect().c_str()) != rf::Kind::Walkie)
-		return false;
-	if (g_radio_steps_item != device->ID())
-	{
-		g_radio_steps = 0;
-		g_radio_steps_item = device->ID();
-	}
-	const bool shift = pInput->iGetAsyncKeyState(DIK_LSHIFT) || pInput->iGetAsyncKeyState(DIK_RSHIFT);
-	const int step = shift ? 10 : 1;
-	g_radio_steps = std::clamp(g_radio_steps + (direction > 0 ? step : -step), -999, 999);
-	return true;
+	g_keep_choices = true;
 }
-
-int take_radio_steps()
+void on_peer_left(PeerId peer)
 {
-	const int steps = std::exchange(g_radio_steps, 0);
-	if (!steps)
-		return 0;
-	const u16 item = std::exchange(g_radio_steps_item, kNoId);
-	const auto* device = held_detector();
-	return device && device->ID() == item ? steps : 0;
+	g_choices.forget(peer);
+	g_walls.erase(peer);
+	relay_peer_left(peer);
 }
-
-bool take_radio_panel_request() { return std::exchange(g_radio_panel_request, false); }
-bool radio_transmitting() { return g_radio_key_live && is_local_speaking(); }
-int radio_signal() { return mgr().now_ms() < g_radio_rx_until ? g_radio_rx_quality : -1; }
-u16 radio_tuned_frequency() { return g_radio_tuning.frequency; }
-u16 radio_effective_frequency() { return g_radio_route.effective_frequency; }
-int radio_event() { return int(g_radio_route.event); }
-int microphone_db() { return g_mic_db; }
+bool radio_input_enabled()
+{
+	return g_enabled && net::live() && world_up() && mode().actor_is_player() && focused();
+}
+void clear_radio_signal()
+{
+	g_radio_rx_until = 0;
+	g_radio_rx_quality = -1;
+}
+int radio_signal()
+{
+	return mgr().now_ms() < g_radio_rx_until ? g_radio_rx_quality : -1;
+}
+int speech_range()
+{
+	return int(std::lround(voice_radio::range(u8(std::lround(g_speech_envelope)), g_settings.reach)));
+}
 bool microphone_sample_live()
 {
 	return g_calibrating && g_mic_sample_at && mgr().now_ms() - g_mic_sample_at <= 300;
 }
-int speech_range() { return int(std::lround(rf::range(rf::quantize(g_speech_envelope)))); }
-
 void set_calibration_capture(bool active)
 {
-	g_calibrating = active;
-	g_mic_sample_at = 0;
-	g_speech_envelope = 0.f;
+	if (active != g_calibrating)
+	{
+		// Never send a queued calibration buffer on the first frame back in push-to-talk or VAD.
+		clear_capture_state();
+		g_calibrating = active;
+	}
 }
 
 bool apply_calibration(int floor_db, int whisper_db, int normal_db, int shout_db)
 {
-	if (!rf::calibration_valid(floor_db, whisper_db, normal_db, shout_db))
+	if (!voice_radio::calibration_valid(floor_db, whisper_db, normal_db, shout_db))
 		return false;
 	g_noise_floor_db = floor_db;
 	g_whisper_db = whisper_db;
 	g_normal_db = normal_db;
 	g_shout_db = shout_db;
-	g_threshold = rf::calibrated_voice_threshold(floor_db, whisper_db);
+	g_threshold = voice_radio::calibrated_voice_threshold(floor_db, whisper_db);
 	return true;
+}
+float microphone_db()
+{
+	return g_mic_db;
 }
 // public API: device enumeration keeps WinMM details out of the Lua binding.
 u32 input_device_count()
@@ -1511,17 +1200,31 @@ bool output_device_name(u32 index, char* out, size_t capacity)
 }
 void reset()
 {
-	clear_capture_state();
-	reset_radio_world();
-	close_output();
+	clear_world();
 	g_mixer.reset();
-	clear_reverb();
-	g_audio_world_generation = g_audio_world_epoch = 0;
-	g_reverb_blocks = 0;
-	g_tx_sequence = 0;
-	g_input_retry_at = g_output_retry_at = g_last_audio_at = 0;
+	// The choices of a listener are of the session's peers: a world replaced inside the session keeps them, any other reset is
+	// the session's end.
+	if (!g_keep_choices)
+	{
+		g_choices.clear();
+		g_tx_sequence = 0;
+		radio_reset();
+	}
+	else
+	{
+		// A listener that did not travel can still be ordering our stream by its last sequence.
+		radio_forget_world();
+	}
+	g_keep_choices = false;
+	g_world.clear();
+	g_input_retry_at = g_output_retry_at = 0;
 	g_input_error = g_output_error = false;
-	g_tx_frames = g_rx_frames = g_bad_frames = 0;
+	g_tx_frames = g_world_changes = g_trace_next = g_tx_traced = g_trimmed_traced = 0;
+	relay_reset();
+	g_mic_db = -100.f;
+	g_listen.clear();
+	g_relay_traced.clear();
+	g_listen_traced.clear();
 	g_status = "off";
 	g_active_speakers.fill(kNoId);
 	g_devices_known = false;
@@ -1529,12 +1232,19 @@ void reset()
 }
 void print_status()
 {
-	::Msg("[coop]   voice: %s, input %d, output %d, tx %llu rx %llu malformed %llu", status(), g_input_index,
-		  g_output_index, g_tx_frames, g_rx_frames, g_bad_frames);
-	::Msg("[coop]   voice reverb: %s map %s env %u wet %.3f decay %.3f predelay %.1f ms surface %.1f m blocks %llu",
-		g_reverb_enabled ? "on" : "off", g_pGameLevel ? Level().name().c_str() : "-",
-		g_listener_environment.id, g_reverb_parameters.wet, g_reverb_parameters.decay_seconds,
-		g_reverb_parameters.predelay_samples * (1000.f / kRate), g_outdoor_reflections.nearest, g_reverb_blocks);
+	::Msg("[coop]   voice reverb: %s map %s wet %.3f decay %.3f predelay %.1f ms surface %.1f m",
+		g_reverb ? "on" : "off", g_pGameLevel ? Level().name().c_str() : "-", g_room.wet, g_room.decay_seconds,
+		g_room.predelay_samples * (1000.f / kRate), g_outdoor_reflections.nearest);
+	char relay[320], listen[320], radios[512];
+	const Drops& relayed = relay_drops();
+	relayed.describe(relay, sizeof(relay));
+	g_listen.describe(listen, sizeof(listen));
+	relay_status(radios, sizeof(radios));
+	::Msg("[coop]   voice: %s, input %d, output %d, tx %llu; relayed %llu, refused%s; heard %llu, refused%s; trimmed %llu "
+		  "samples; %llu world changes; %u speakers with a mute or a volume of their own; noise suppression %s; %s",
+		  status(), g_input_index, g_output_index, g_tx_frames, relayed.passed(), relayed.refused() ? relay : " 0",
+		  g_listen.passed(), g_listen.refused() ? listen : " 0", g_mixer.trimmed(), g_world_changes, u32(g_choices.size()),
+		  g_denoising ? "on" : (g_denoise ? "refused" : "off"), radios);
 }
 } // namespace voice
 } // namespace coop

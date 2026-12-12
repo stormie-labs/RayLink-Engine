@@ -35,9 +35,8 @@ public:
 
 private:
 	Fvector4* Access(u16 offset);
-#ifdef RAYLINK_DX12
-	bool Matches(u32 offset, const void* value, u32 bytes) const;
-#endif
+	bool Matches(u32 offset, const void* value, u32 bytes) const; // coop: an equal write keeps the buffer clean
+	bool WriteMatrix(u32 offset, u16 cls, u32 element, const Fmatrix& A); // coop: a matrix constant of a clean buffer
 
 private:
 	shared_str m_strBufferName;
@@ -54,8 +53,8 @@ private:
 	u32 m_uiBufferSize; //	Cache buffer size for debug validation
 	void* m_pBufferData;
 	bool m_bChanged;
-#ifdef RAYLINK_DX12
 	bool m_directAccess = false; // coop: a writable pointer can survive Flush
+#ifdef RAYLINK_DX12
 	xr_vector<std::pair<u32, u32>> m_memberRanges; // reflected offset and size, in member order
 #endif
 

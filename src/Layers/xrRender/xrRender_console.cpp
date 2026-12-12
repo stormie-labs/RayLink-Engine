@@ -1249,15 +1249,11 @@ public:
 };
 
 //-----------------------------------------------------------------------
-#if RENDER == R_R4
-#include "../RayLinkFsr/Console.h"
-#endif
+#include "coop/render_console.h" // coop: RayLink render commands
 
 void xrRender_initconsole()
 {
-#if RENDER == R_R4
-    RegisterTemporalCommands();
-#endif
+	coop_render::register_console(); // coop: RayLink render commands
 	CMD3(CCC_Preset, "_preset", &ps_Preset, qpreset_token);
 
 	CMD4(CCC_Integer, "rs_skeleton_update", &psSkeletonUpdate, 2, 128);

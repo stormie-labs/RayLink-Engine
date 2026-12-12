@@ -4,7 +4,7 @@
 
 namespace coop
 {
-namespace voice_reverb
+namespace voice_acoustic
 {
 struct AcousticProfile
 {
@@ -67,5 +67,5 @@ inline constexpr const AcousticProfile& acoustic_profile(std::string_view level)
 			return entry.profile;
 	return kDefaultAcousticProfile;
 }
-} // namespace voice_reverb
+} // namespace voice_acoustic
 } // namespace coop

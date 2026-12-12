@@ -275,6 +275,9 @@ public:
 	// The same, and `type` goes there: true when it was sent; false: his map is this process's, or nobody leads it now (the caller
 	// does it here, or refuses).
 	virtual bool to_level_of(PeerId, Msg, const Writer&, Lane) { return false; }
+	// What this process's level says to the players of every other level of the world (a frame said into a walkie): true when it
+	// went to whoever passes it on there; false: this world has no other level, or this process leads none.
+	virtual bool to_other_levels(Msg, const Writer&, Lane) { return false; }
 	// H-JOIN (coop_join.cpp; A-S6J moves the server's bodies behind these):
 	// A JoinRequest / WorldLoaded (`type`) from `from`: true when `from` is no player but a map server of this world (the server's
 	// join serves it), the Core's player path stays out.

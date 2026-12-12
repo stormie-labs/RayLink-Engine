@@ -11,6 +11,11 @@ enum class Pass : UINT
     Opaque, Details, Sun, Lights, Combine, Lighting, Reflections, Atmosphere, Blur, Final,
     Ambient, Indirect, Water, Contact, LocalContact, Antialias, Post, Count
 };
+// The pass names the frame probe and the performance overlay write.
+inline constexpr const char* pass_names[] = {"opaque", "details", "sun", "lights", "combine",
+    "lighting", "reflections", "atmosphere", "blur", "final", "ambient", "indirect",
+    "water", "contact", "local_contact", "aa", "post"};
+static_assert(sizeof(pass_names) / sizeof(*pass_names) == UINT(Pass::Count));
 struct PassTimings
 {
     UINT64 submission{};
@@ -36,6 +41,22 @@ public:
     HRESULT WaitIdle();
     ID3D12GraphicsCommandList* List() const;
     HRESULT KeepAlive(IUnknown*);
+    // Records a barrier on the open list. While a Batch is open, barriers wait and reach the list in one call when
+    // the outermost Batch ends; a transition that undoes the previous one of the same subresource cancels it.
+    // Record nothing that reads or writes a resource while a Batch is open.
+    void Barrier(const D3D12_RESOURCE_BARRIER&);
+    class Batch
+    {
+        Frames& frames;
+    public:
+        explicit Batch(Frames& owner) : frames(owner) { frames.OpenBarriers(); }
+        ~Batch() { frames.CloseBarriers(); }
+        Batch(const Batch&) = delete;
+        Batch& operator=(const Batch&) = delete;
+    };
+    // ResourceBarrier calls and the barriers in them since Initialize.
+    struct BarrierCounts { UINT64 calls{}, barriers{}; };
+    BarrierCounts Barriers() const;
     // CPU time blocked on a fence in the last Begin or WaitIdle.
     double LastWaitMs() const;
     double TotalWaitMs() const;
@@ -56,6 +77,8 @@ public:
     HRESULT WaitFor(UINT64 value);
 private:
     friend class Texture;
+    void OpenBarriers();
+    void CloseBarriers();
     HRESULT Track(const std::shared_ptr<detail::TextureStates>&, ID3D12Resource*);
     struct State;
     std::unique_ptr<State> state;

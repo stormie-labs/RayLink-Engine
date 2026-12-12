@@ -63,7 +63,7 @@ HRESULT Context::State::Select(bool compute, Material** result)
         Material material;
         native::Layout direct;
         MATERIAL_TRY(material.layout.CreateReflected(rec.Device(), shaders, count, native::Layout::Packing::SeparateConstants,
-            directConstants && !compute ? &direct : nullptr));
+            directConstants && !compute ? &direct : nullptr, &rec.Pipelines()));
         if (direct.Root())
         {
             material.direct = std::make_unique<Material>();
@@ -108,6 +108,7 @@ HRESULT Context::State::PrepareTargets()
         D3D11_DEPTH_STENCIL_VIEW_DESC view{};
         c.depth->GetDesc(&view);
         depthFormat = view.Format;
+        prepared.writableDepth = view.Flags == 0;
         samples = static_cast<Image*>(c.depth->Target())->Surface().Description().SampleDesc;
         prepared.depthBacking = c.depth->Target()->Native();
         MATERIAL_TRY(c.depth->Handle(rec, &prepared.depth));
@@ -175,11 +176,17 @@ HRESULT Context::State::PreparePipeline(Material& material)
         if (const HRESULT hr = rec.Pipelines().Graphics(desc, &pso); FAILED(hr))
         {
             pipeline_time::ReportGraphicsFailure(hr, desc, unsigned(c.topology));
-            return Trace(hr, "rec.Pipelines().Graphics(desc, &pso)");
+            // Anything but a refused description (a lost device, no memory) still ends the frame.
+            if (hr != E_INVALIDARG) return Trace(hr, "rec.Pipelines().Graphics(desc, &pso)");
+            // A description the driver refuses stays refused: the key keeps no pipeline, so it is reported once and its
+            // draws are skipped while the rest of the frame is drawn.
+            pipeline_time::ReportFailure(false, "refused, its draws are skipped", hr);
+            cached = &*material.graphics.emplace(key, nullptr).first;
         }
-        cached = &*material.graphics.emplace(key, std::move(pso)).first;
+        else cached = &*material.graphics.emplace(key, std::move(pso)).first;
     }
     else if (pipeline_time::enabled) ++pipeline_time::stats.localHits;
+    if (!cached->second) return kSkipDraw;
     MATERIAL_TRY(rec.Frames().KeepAlive(cached->second.Get()));
     prepared.pipeline = cached->second.Get();
     prepared.material = &material.layout;
@@ -192,16 +199,25 @@ HRESULT Context::State::Graphics(Material& material, bool indexed)
     auto& c = current;
     auto& prepared = c.prepared;
     bool sameTargets = prepared.targetGeneration == rec.Generation();
-    // Copies, other contexts and external recording can change resource states
-    // even when every desired view and pipeline setting is unchanged.
+    // PrepareTargets pinned these image views on this recorder. Replacing a
+    // view clears targetGeneration. Its backing and tracked state can still
+    // change independently, so check both before skipping View::Transition.
+    const auto recorded = [&](Resource* target, ID3D12Resource* backing, D3D12_RESOURCE_STATES state)
+    {
+        const auto& surface = static_cast<Image*>(target)->Surface();
+        return surface.Get() == backing && surface.RecordedIn(rec.Frames(), state);
+    };
     for (UINT i = 0; i < c.targetCount; ++i)
     {
         auto& target = c.targets[i];
         if (!target) continue;
+        if (sameTargets && recorded(target->Target(), prepared.backing[i], D3D12_RESOURCE_STATE_RENDER_TARGET))
+            continue;
         MATERIAL_TRY(target->Transition(rec, D3D12_RESOURCE_STATE_RENDER_TARGET));
         sameTargets = sameTargets && target->Target()->Native() == prepared.backing[i];
     }
-    if (c.depth)
+    if (c.depth && !(sameTargets && prepared.writableDepth &&
+        recorded(c.depth->Target(), prepared.depthBacking, D3D12_RESOURCE_STATE_DEPTH_WRITE)))
     {
         // The view applies read-only flags per depth/stencil plane.
         MATERIAL_TRY(c.depth->Transition(rec, D3D12_RESOURCE_STATE_DEPTH_WRITE));
@@ -210,7 +226,14 @@ HRESULT Context::State::Graphics(Material& material, bool indexed)
     if (!sameTargets || !prepared.pipeline || prepared.material != &material.layout)
     {
         if (!sameTargets) MATERIAL_TRY(PrepareTargets());
-        MATERIAL_TRY(PreparePipeline(material));
+        const HRESULT chosen = PreparePipeline(material);
+        if (FAILED(chosen)) return Trace(chosen, "PreparePipeline(material)");
+        if (chosen == kSkipDraw)
+        {
+            // The next draw prepares its own pipeline again; a refused one skips here each time.
+            prepared.pipeline = nullptr;
+            return kSkipDraw;
+        }
     }
 
     auto* list = rec.List();
@@ -312,6 +335,9 @@ try
         material = material->direct.get();
     }
     MATERIAL_TRY(rec.Begin());
+    // The draw's transitions of targets, streams and views reach the list in one call before the draw. Preparation
+    // records only state and table commands, which touch no resource.
+    native::Frames::Batch barriers(rec.Frames());
     bool observeReuse = false;
     if (compute)
     {
@@ -323,7 +349,9 @@ try
     else
     {
         const bool changed = current.prepared.material != &material->layout;
-        MATERIAL_TRY(Graphics(*material, indexed));
+        const HRESULT graphics = Graphics(*material, indexed);
+        if (FAILED(graphics)) return Trace(graphics, "Graphics(*material, indexed)");
+        if (graphics == kSkipDraw) return kSkipDraw;
         if (shareTables && changed) observeReuse = ShareTablesFor(*material);
     }
     const HRESULT hr = Bind(*material, observeReuse);

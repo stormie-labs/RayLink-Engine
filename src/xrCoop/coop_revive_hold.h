@@ -85,6 +85,10 @@ inline float fraction(uint64_t elapsed_ms, uint32_t total_ms)
 	return f >= 1. ? 1.f : float(f);
 }
 
+// The uses a revive leaves of the reviver's item: one goes, as when he uses it himself (CEatableItem::UseBy), so a medkit of
+// two uses keeps one. 0: that was its last use, or the item counts none: the item goes.
+inline uint8_t uses_after_revive(uint8_t uses) { return uses > 1 ? uint8_t(uses - 1) : uint8_t(0); }
+
 // ---------------------------------------------------------------- messages (the op is written, the reader has read it)
 
 struct BeginMsg

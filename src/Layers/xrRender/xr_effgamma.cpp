@@ -5,13 +5,11 @@
 
 void CGammaControl::Update()
 {
-	if (HW.pDevice && HW.m_pSwapChain) // Anomaly Coop: a map server has none, and the gamma of the monitor is the player's
+	if (IDXGIOutput* pOutput = nullptr; HW.pDevice && HW.m_pSwapChain && SUCCEEDED(HW.m_pSwapChain->GetContainingOutput(&pOutput)) && pOutput) // coop: a map server has no swap chain, a window on no output (remote desktop, display change) has no ramp
 	{
 		DXGI_GAMMA_CONTROL_CAPABILITIES GC;
 		DXGI_GAMMA_CONTROL G;
-		IDXGIOutput* pOutput;
 
-		CHK_DX(HW.m_pSwapChain->GetContainingOutput(&pOutput));
 		HRESULT hr = pOutput->GetGammaControlCapabilities(&GC);
 		if (SUCCEEDED(hr))
 		{

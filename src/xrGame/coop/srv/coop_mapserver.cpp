@@ -894,7 +894,6 @@ const Args& key() { return me.args; }
 void install_server(Session& s)
 {
 	s.on(Msg::Tunnel, &trunk_host_on_tunnel);
-	s.on(Msg::VoiceRadioTrunk, &trunk_host_on_voice_radio);
 	s.on(Msg::MapServerState, &host_on_state);
 	srv::SessionSrv(s).on_bridge_joined(&host_on_bridge_joined);
 	srv::SessionSrv(s).on_bridge_left(&host_on_bridge_left);
@@ -1214,7 +1213,6 @@ void server_visitor_in_world(PeerId peer) { me.in_world.push_back(peer); }
 
 void reset()
 {
-	trunk_reset_voice_radio();
 	me.peers.clear();
 	me.came.clear();
 	me.in_world.clear();

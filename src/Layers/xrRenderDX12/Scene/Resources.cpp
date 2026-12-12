@@ -75,7 +75,7 @@ HRESULT Buffer::Transition(Recorder& rec, D3D12_RESOURCE_STATES target)
         D3D12_RESOURCE_BARRIER barrier{};
         barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
         barrier.Transition = {Native(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, target};
-        rec.List()->ResourceBarrier(1, &barrier);
+        rec.Frames().Barrier(barrier);
     }
     return S_OK;
 }

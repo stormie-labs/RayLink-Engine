@@ -43,6 +43,16 @@ xr_map<u16, std::pair<const CSE_ALifeDynamicObject*, u16>> g_mirror_spent;
 u64 g_token = 0; // Do not reuse tokens when a level or session is replaced.
 constexpr u64 kMaxWaitMs = 30000; // Fails closed if the engine did not deliver a local packet.
 
+// The squads whose switches rolled back in a row, by local ID (one incarnation: entity and spawn ID). At most kHeldSquadsMax.
+struct Held
+{
+	const CSE_ALifeDynamicObject* squad;
+	u16 spawn_id;
+	Hold hold;
+};
+xr_map<u16, Held> g_held;
+u32 g_held_full = 0; // squads not held because the book was full; the first is said
+
 Pending* pending(u16 id)
 {
 	const auto found = g_pending.find(id);
@@ -171,11 +181,42 @@ bool has_pending_member(const CSE_ALifeOnlineOfflineGroup& group)
 	return false;
 }
 
-// The cause of a Failed body_result: the attempt's own, else its body is not here (an untracked member whose object is gone).
+// The cause of a Failed body_result: the attempt's own, else its body is not here (an untracked member whose object is gone, or
+// one switched offline alone inside its online squad).
 Why cause(const CSE_ALifeDynamicObject* e)
 {
 	const Pending* p = pending(e);
-	return p && p->attempt.result == Result::Failed ? p->why : Why::Lost;
+	return p && p->attempt.result == Result::Failed ? p->why : missing_body(e->m_bOnline);
+}
+
+// The run of rollbacks of this squad's incarnation; `make`: a new run starts if there is none. Nullptr: none, or the book is full
+// (a run whose hold ended kHoldMaxMs ago or more makes room first).
+Hold* hold_of(const CSE_ALifeDynamicObject& squad, bool make)
+{
+	const auto found = g_held.find(squad.ID);
+	const bool same = found != g_held.end() && found->second.squad == &squad && found->second.spawn_id == squad.m_tSpawnID;
+	if (same || !make)
+	{
+		return same ? &found->second.hold : nullptr;
+	}
+	if (found == g_held.end() && g_held.size() >= kHeldSquadsMax)
+	{
+		const u64 now = mgr().now_ms();
+		for (auto it = g_held.begin(); it != g_held.end();)
+		{
+			it = now >= it->second.hold.until + kHoldMaxMs ? g_held.erase(it) : std::next(it);
+		}
+		if (g_held.size() >= kHeldSquadsMax)
+		{
+			if (++g_held_full == 1)
+			{
+				::Msg("! [coop] spawn commit: %u squads wait after their rollbacks already; squad %u [%s] does not (said once)",
+				    kHeldSquadsMax, u32(squad.ID), squad.s_name.c_str());
+			}
+			return nullptr;
+		}
+	}
+	return &g_held.insert_or_assign(squad.ID, Held{&squad, squad.m_tSpawnID, Hold{}}).first->second.hold;
 }
 
 u32 retries_of(const CSE_ALifeDynamicObject* e)
@@ -253,7 +294,11 @@ void finish_squad(CSE_ALifeOnlineOfflineGroup& group)
 	}
 	// No group switch in flight: it was online and published already when a member joined.
 	const Action action = decide(failed || !came ? Result::Failed : Result::Succeeded, !opening);
-	const bool rollback = action == Action::Rollback || action == Action::RollbackAndPublishOffline;
+	const Undo undo = undo_of(action, group.m_bOnline);
+	const bool rollback = undo != Undo::None;
+	// The first rollback of a run is said, the rest of the run are counted; the squad's next switch waits (held_back).
+	Hold* hold = rollback ? hold_of(group, true) : nullptr;
+	const bool say = rollback && (!hold || hold->rolled_back(mgr().now_ms()));
 	const u32 total = u32(group.squad_members().size());
 	for (const auto& member : group.squad_members())
 	{
@@ -261,7 +306,7 @@ void finish_squad(CSE_ALifeOnlineOfflineGroup& group)
 		{
 			continue;
 		}
-		if (rollback && body_result(member.second) == Result::Failed)
+		if (say && body_result(member.second) == Result::Failed)
 		{
 			::Msg("! [coop] spawn commit: %u [%s] has no committed body (%s); squad %u [%s] switches offline whole, %u of %u member(s) "
 			      "had a body",
@@ -274,17 +319,36 @@ void finish_squad(CSE_ALifeOnlineOfflineGroup& group)
 		}
 	}
 	forget(group.ID);
-	if (rollback)
+	if (say)
+	{
+		::Msg("%s[coop] spawn commit: squad %u [%s] rolls back (online %s, %s; %u of %u member(s) had a body, %u failed, %u past "
+		      "their retries)%s; its next switch waits %u ms, longer after each rollback in a row (counted, not said)",
+		    undo == Undo::AlreadyOffline ? "! " : "", u32(group.ID), group.s_name.c_str(), group.m_bOnline ? "yes" : "no",
+		    action == Action::RollbackAndPublishOffline ? "published online before" : "not published yet", came, total, failed,
+		    spent, undo == Undo::AlreadyOffline ? ": offline already, switched meanwhile; left as it is" : "",
+		    u32(hold ? hold_ms(hold->rollbacks) : 0));
+	}
+	if (undo == Undo::Offline || undo == Undo::OfflineAndPublish)
 	{
 		// The bound squad's stock offline path restores its registries and each member's children.
 		group.switch_offline();
-		if (action == Action::RollbackAndPublishOffline)
+		if (undo == Undo::OfflineAndPublish)
 		{
 			entities::host_on_switch(&group, false);
 		}
 	}
 	else if (action == Action::PublishOnline)
 	{
+		if (const Hold* run = hold_of(group, false))
+		{
+			::Msg("[coop] spawn commit: squad %u [%s] is online after %u rollback(s) in a row", u32(group.ID),
+			    group.s_name.c_str(), run->rollbacks);
+			g_held.erase(group.ID);
+		}
+		for (const auto& member : group.squad_members())
+		{
+			entities::children_follow_body(member.second);
+		}
 		entities::host_on_switch(&group, true);
 	}
 }
@@ -457,6 +521,15 @@ void after_stock_online(CSE_ALifeDynamicObject* e)
 
 void stock_offline(CSE_ALifeDynamicObject* e, bool publish)
 {
+	// The stock switches a member only with its squad. One switched offline by itself while its squad's switch waits for the
+	// bodies leaves that switch a member with no body: said at the first of a run, before its rollback (finish_squad).
+	const CSE_ALifeOnlineOfflineGroup* squad = g_pending.empty() ? nullptr : squad_of(e);
+	if (squad && squad->m_bOnline && pending(squad) && !hold_of(*squad, false))
+	{
+		::Msg("! [coop] spawn commit: %u [%s] of squad %u [%s] is switched offline by itself while its squad's switch waits for "
+		      "its bodies",
+		    u32(e->ID), e->s_name.c_str(), u32(squad->ID), squad->s_name.c_str());
+	}
 	forget(e->ID);
 	if (publish)
 	{
@@ -506,10 +579,22 @@ void forget(u16 id)
 	}
 }
 
+bool held_back(const CSE_ALifeOnlineOfflineGroup* squad)
+{
+	if (g_held.empty())
+	{
+		return false;
+	}
+	const Hold* run = hold_of(*squad, false);
+	return run && run->holds(mgr().now_ms());
+}
+
 void reset()
 {
 	g_pending.clear();
 	g_mirror_spent.clear();
+	g_held.clear();
+	g_held_full = 0;
 }
 
 void frame()
@@ -598,6 +683,7 @@ void frame()
 		forget(e->ID);
 		if (action == Action::PublishOnline)
 		{
+			entities::children_follow_body(e);
 			entities::host_on_switch(e, true);
 		}
 		else if (action == Action::Rollback)

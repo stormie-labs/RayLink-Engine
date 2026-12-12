@@ -2,6 +2,7 @@
 #include "Device.h"
 #include "../xrRender/QueueDraw.h"
 #include "../RayLinkFsr/Scene.h"
+#include "../../xrEngine/coop/coop_lens_view.h"
 #include <chrono>
 
 namespace sun
@@ -28,6 +29,13 @@ public:
 
     bool restore(CRender& render, u32 index, light& source, bool opaque, bool forward)
     {
+        // The far cascade kept across frames belongs to the main camera. The lens pass draws its own and leaves the
+        // cache, its cadence and its pending copy untouched.
+        if (coop::lens_view::drawing())
+        {
+            before = RCache.stat.polys;
+            return false;
+        }
         auto& cascades = render.m_sun_cascades;
         if (index != 2 || cascades.size() != 3)
             return false;
@@ -36,7 +44,8 @@ public:
         const auto& options = render.o;
         view.enabled = opaque && !forward && render.pOutdoorSector && !cascade.cull_planes.empty() &&
             options.HW_smap && !options.Tshadows && !options.sunfilter && !options.noshadows &&
-            !Device.m_SecondViewport.IsSVPActive() && !Device.m_SecondViewport.IsSVPFrame() &&
+            !coop::lens_view::frames_alternate(Device.m_SecondViewport.IsSVPActive()) &&
+            !Device.m_SecondViewport.IsSVPFrame() &&
             !(psDeviceFlags2.test(rsGrassShadow) && index <= ps_ssfx_grass_shadows.x);
         view.frame = Device.dwFrame;
         view.ms = std::chrono::duration_cast<std::chrono::milliseconds>(

@@ -1,6 +1,7 @@
 #pragma once
 #include "../../xrEngine/frame_trace_scope.h"
 #include "SunWork.h"
+#include "../xrRender/coop/lens_pass.h"
 #ifdef RAYLINK_DX12
 #include "Device.h"
 #include "QueueSort.h"

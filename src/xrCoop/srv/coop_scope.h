@@ -180,6 +180,7 @@ inline bool scope_row(Msg type, Scope& out)
 	case Msg::WeatherSync:
 	case Msg::IdLease:
 	case Msg::IdLeaseAck:
+	case Msg::IdLeaseKeep: // the decider of his level leases his ids and keeps them
 	case Msg::DeathMarker:
 	case Msg::MonsterEffect: // the authority of the monster's level decides
 	// a client asks for an entity it misses: the authority of its level answers with the spawn
@@ -190,7 +191,7 @@ inline bool scope_row(Msg type, Scope& out)
 	// the players of that level. Not every level's, not kept by the world server (reaches_every_level, kept_from_every_level)
 	case Msg::VoiceFrame:
 	case Msg::VoiceAudio:
-	case Msg::VoiceRadioState:
+	case Msg::VoiceRadioState: // the set in his hands is an object of his level
 	case Msg::VoiceRadioSync:
 	case Msg::VehicleReq:
 	case Msg::VehicleSeat:
@@ -212,8 +213,9 @@ inline bool scope_row(Msg type, Scope& out)
 	// The journal of a map server and the world server's answer to it
 	case Msg::LevelJournal:
 	case Msg::LevelJournalAck:
-	case Msg::VoiceRadioTrunk: out = Scope::Trunk; return true;
-	case Msg::VoiceRadioDelivery: out = Scope::World; return true;
+	// A walkie frame between the map servers, through the world server (coop_voice_radio_srv.cpp)
+	case Msg::VoiceRadioUp:
+	case Msg::VoiceRadioDown: out = Scope::Trunk; return true;
 	}
 	return false;
 }

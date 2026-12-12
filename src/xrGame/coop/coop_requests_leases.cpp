@@ -41,6 +41,7 @@ namespace requests
 namespace
 {
 u64 g_last_ack = 0;
+u64 g_last_keep = 0;
 
 // Rolled-back items: released from our ALife and server like any destroyed item
 // (on_unregister cleans the mods' data under the id), but their entity is freed only kQuarantineMs later, as a script
@@ -414,7 +415,7 @@ void client_pump_leases()
 		return;
 	const u64 now = mgr().now_ms();
 	clone_slots_frame(now);
-	lease::IdsMsg ack;
+	lease::IdsMsg ack, keep;
 	xr_vector<u16> unanswered; // creates the host never answered
 	xr_vector<u32> holds;
 	{
@@ -461,6 +462,13 @@ void client_pump_leases()
 			g_give_back.erase(g_give_back.begin(), g_give_back.begin() + n);
 			g_last_ack = now;
 		}
+		if (now - g_last_keep >= lease::kAckGapMs)
+		{
+			for (u16 id : g_zones.take_unsent(lease::kMaxIdsPerMsg))
+				keep.ids.push_back(join::to_host(id));
+			if (!keep.ids.empty())
+				g_last_keep = now;
+		}
 	}
 	for (u32 hold : holds)
 		money::client_release(hold);
@@ -470,6 +478,16 @@ void client_pump_leases()
 	{
 		g_lc.unanswered += unanswered.size();
 		hud_text::say("st_coop_lease_lost", "Co-op: the host did not answer, a new item was taken back");
+	}
+	if (!keep.ids.empty())
+	{
+		// The ids personal map zones took out of the lease: the host keeps them for us and tops the lease up again.
+		keep.epoch = mgr().session().world_epoch();
+		Writer w(8 + 2 * keep.ids.size());
+		keep.write(w);
+		net::client_send(Msg::IdLeaseKeep, w);
+		++g_lc.keeps;
+		g_lc.kept_ids += keep.ids.size();
 	}
 	if (ack.ids.empty())
 		return;
@@ -613,6 +631,35 @@ void host_on_lease_ack(PeerId from, Reader& r)
 	}
 	g_hl.ack_ids += back.size();
 	host_free_ids(back);
+}
+
+// Msg::IdLeaseKeep: ids of the player's lease that his personal map zones hold. Each one leaves his lease for his kept ids, and
+// host_pump_leases tops the lease up. Only an id of his own lease is taken: anything else is a client that lies about the host's
+// ids (the coop_trust guard of this message: always refused, counted, one line).
+void host_on_lease_keep(PeerId from, Reader& r)
+{
+	if (!mode().decides_here())
+		return;
+	lease::IdsMsg m;
+	if (!m.read(r))
+	{
+		++g_hl.bad_keeps;
+		return;
+	}
+	host_sync_leases();
+	if (m.epoch != mgr().session().world_epoch() || !host_world_ready())
+		return; // another world's: voided with it
+	++g_hl.keeps;
+	for (u16 id : m.ids)
+	{
+		const lease::HostLeases::Keep k = g_leases.keep(from, id);
+		if (k == lease::HostLeases::Keep::NotHis && g_log.allow())
+			::Msg("[coop-trust] ! lease_keep_owner: player #%u keeps id %u, which is not in his lease (refused, %llu in all)", u32(from),
+			    u32(id), g_leases.stats().keep_not_his);
+		else if (k == lease::HostLeases::Keep::Full && g_log.allow())
+			::Msg("! [coop] player #%u keeps %u ids for his map zones already: id %u stays in his lease (%llu in all)", u32(from),
+			    u32(lease::kMaxKeptIds), u32(id), g_leases.stats().keep_full);
+	}
 }
 
 // A request with a leased id: the id is the asker's (checked before anything touches the generator), it goes into his

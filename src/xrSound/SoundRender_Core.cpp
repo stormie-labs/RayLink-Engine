@@ -32,17 +32,6 @@ float snd_efx_environment_change_time = 1.66f;
 CSoundRender_Core* SoundRender = nullptr;
 CSound_manager_interface* Sound = nullptr;
 
-bool sample_sound_environment(const Fvector& position, SoundEnvironmentSample& sample)
-{
-	const auto* environment = SoundRender && SoundRender->is_ready() ? SoundRender->get_environment(position) : nullptr;
-	if (!environment)
-		return false;
-	sample = {*environment->name, environment->Environment, environment->Room, environment->Reverb,
-		environment->DecayTime, environment->RoomHF, environment->DecayHFRatio, environment->Density,
-		environment->EnvironmentDiffusion, environment->Reflections, environment->ReflectionsDelay, environment->ReverbDelay};
-	return true;
-}
-
 // Anomaly Coop: nothing is decoded without a device: the cache only gives the sources' tables their line size.
 static u32 cache_size_kb()
 {

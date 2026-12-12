@@ -11,7 +11,7 @@ void CRenderTarget::u_calc_tc_noise(Fvector2& p0, Fvector2& p1)
 	VERIFY2(tw && th, "Noise scale can't be zero in any way");
 
 	// calculate shift from FPSes
-	im_noise_time -= Device.fTimeDelta;
+	if (!coop::lens_view::drawing()) im_noise_time -= Device.fTimeDelta; // coop: the noise moves with the main view alone
 	if (im_noise_time < 0)
 	{
 		im_noise_shift_w = ::Random.randI(tw ? tw : 1);

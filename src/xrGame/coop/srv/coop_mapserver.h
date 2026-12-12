@@ -75,8 +75,6 @@ void host_world_replaced(u32 epoch);
 // here too (route_incoming). coop_trunk.cpp.
 bool host_incoming(PeerId from, Msg type, Lane lane, const u8* packet, size_t size);
 void trunk_host_on_tunnel(PeerId from, Reader& r);
-void trunk_host_on_voice_radio(PeerId from, Reader& r);
-void trunk_reset_voice_radio();
 
 // --- a map server
 // The world server's table came: the virtual peers follow it. coop_trunk.cpp.

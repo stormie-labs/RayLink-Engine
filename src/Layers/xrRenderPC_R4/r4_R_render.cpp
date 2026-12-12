@@ -1,6 +1,7 @@
 #include "stdafx.h"
 #include "../RayLinkFsr/Scene.h"
 #include "../xrRenderDX12/ScenePasses.h"
+#include "../xrRender/coop/menu_scene.h" // coop: a display-resolution menu scene has no temporal history
 #include "../../xrEngine/igame_persistent.h"
 #include "../xrRender/FBasicVisual.h"
 #include "../../xrEngine/customhud.h"
@@ -66,6 +67,7 @@ extern u32 g_r;
 
 void CRender::Render()
 {
+	coop_render::lens_pass::draw(*this); // coop: the lens view draws first, inside this frame
 #ifdef RAYLINK_DX12
 	Target->lighting.BeginFrame(Device.dwFrame);
 #endif
@@ -77,13 +79,7 @@ void CRender::Render()
 	bool _menu_pp = g_pGamePersistent ? g_pGamePersistent->OnRenderPPUI_query() : false;
 	if (_menu_pp)
 	{
-#ifdef RAYLINK_DX12
-		RayLinkFsr::BeginScene(false);
-#endif
-		render_menu();
-#ifdef RAYLINK_DX12
-		RayLinkFsr::EndScene(false);
-#endif
+		coop_render::render_menu_scene([this] { render_menu(); }); // coop: keep menu draws inside their non-temporal output scene
 		return;
 	};
 
@@ -147,7 +143,7 @@ void CRender::Render()
 
 	scene_pass::Capture(GMBase, RImplementation.pLastSector, ViewBase);
 
-    if (RImplementation.o.ssfx_motionvectors)
+    if (RImplementation.o.ssfx_motionvectors && !coop::lens_view::drawing()) // coop: the lens view runs no TAA, and the sky's last-frame matrix stays the main view's
     {
         Target->u_setrt(RayLinkFsr::SceneWidth(), RayLinkFsr::SceneHeight(), 0, 0, Target->rt_ssfx_motion_vectors->pRT, 0);
 
@@ -211,7 +207,7 @@ void CRender::Render()
 		RL_SCENE_PASS(Details);
 		// level
 		Target->phase_scene_begin();
-		GMBase.r_dsgraph_capture_hud();
+		if (!coop::lens_view::drawing()) GMBase.r_dsgraph_capture_hud(); // coop: the lens view shows the world, never the hands (lens_pass.h)
 		GMBase.r_dsgraph_render_hud();
 		GMBase.r_dsgraph_render_lods(true,true);
 		if (Details) Details->Render();
@@ -375,7 +371,7 @@ void CRender::Render()
 	if (Details)
 		Details->details_clear();
 
-	if (g_hud)
+	if (g_hud && !coop::lens_view::drawing()) // coop: the lens pass draws no item UI into the display it copies into viewport2
 	{
         PROF_EVENT("render_hud");
 		if (g_hud->RenderActiveItemUIQuery())

@@ -9,6 +9,9 @@
 //   Client: reserves each leased id in its own generator (a local object must not take it), gives back what it cannot
 //   reserve or what a refused create leaves (Msg::IdLeaseAck); ClientPool hands them out, SpecBook follows each create
 //   until the host answers: accepted - done; RateLimited - asked again; any other refusal - taken back.
+//   A personal map zone (coop_local_zones.h) takes an id of the lease for as long as the player keeps zones: the client
+//   says so (Msg::IdLeaseKeep), the host moves the id out of his lease into his kept ids (at most kMaxKeptIds) and tops
+//   the lease up again. Kept ids are freed with the lease (the player leaves, a new world).
 // Pure C++17, header-only, no engine dependencies: used by the engine and by the unit-test exe.
 #pragma once
 
@@ -35,14 +38,16 @@ namespace lease
 {
 using coop::kNoId;
 constexpr size_t kLeaseSize = 48; // ids a client holds: 16 clients x 48 = 768 of 65534
-constexpr size_t kMaxIdsPerMsg = 64; // IdLease / IdLeaseAck carry at most this many
+constexpr size_t kMaxIdsPerMsg = 64; // IdLease / IdLeaseAck / IdLeaseKeep carry at most this many
 constexpr uint32_t kMinFreeBlocks = 4; // the host leases nothing while its generator has fewer non-empty blocks
-constexpr size_t kMaxGivenBack = 4 * kLeaseSize; // per player and world: past this he gets no new ids (churn)
+// Ids a player keeps for personal map zones, outside his lease: 16 clients x (48 + 64) = 1792 of 65534. A map script that
+// wants more zones at once gets nil for the next one, as with no id to spare.
+constexpr size_t kMaxKeptIds = 64;
 constexpr uint32_t kRetryFirstMs = 100; // RateLimited: the same id asked again after this, ...
 constexpr uint32_t kRetryStepMs = 50; // ... a little later each time, ...
 constexpr uint32_t kRetryMaxMs = 250; // ... never later than this
 constexpr uint32_t kMaxRetries = 40; // about 10 s of RateLimited answers: then the create is taken back
-constexpr uint32_t kAckGapMs = 250; // a client sends at most one IdLeaseAck per this (the host's row: 8, 4 a second)
+constexpr uint32_t kAckGapMs = 250; // a client sends at most one IdLeaseAck and one IdLeaseKeep per this (rows: 8, 4 a second)
 // A request the host neither answered nor queued in kAnswerTimeoutMs is asked again with the same id
 // (coop_requests.cpp kResultTimeoutMs), kMaxResends times; then the create is taken back.
 constexpr uint64_t kAnswerTimeoutMs = 10000;
@@ -130,7 +135,8 @@ private:
 using SpawnPacer = Pacer<kSpawnPaceBurst, kSpawnPaceMs>;
 using DestroyPacer = Pacer<kDestroyPaceBurst, kDestroyPaceMs>;
 
-// Msg::IdLease (host -> client: ids added to his lease) and Msg::IdLeaseAck (client -> host: ids he gives back).
+// Msg::IdLease (host -> client: ids added to his lease), Msg::IdLeaseAck (client -> host: ids he gives back) and
+// Msg::IdLeaseKeep (client -> host: ids of his lease he keeps for personal map zones).
 // Wire: u32 epoch (the host world, join::host_world_epoch), varu n (<= kMaxIdsPerMsg), n x u16 id.
 struct IdsMsg
 {
@@ -175,6 +181,16 @@ public:
 	struct Stats
 	{
 		uint64_t granted = 0, spent = 0, given_back = 0, dropped = 0, voided = 0;
+		uint64_t kept = 0, keep_not_his = 0, keep_full = 0; // IdLeaseKeep: moved to the kept ids / refused
+	};
+
+	// What became of one id of an IdLeaseKeep.
+	enum class Keep : uint8_t
+	{
+		Kept, // out of the lease, into the player's kept ids: the lease is topped up again
+		Repeat, // kept already: nothing changes (the same message twice is one action)
+		NotHis, // not in his lease (another player's, spent, given back, never leased): refused
+		Full, // he keeps kMaxKeptIds already: it stays in his lease, counted against it as before
 	};
 
 	// The host world the leases belong to. Another one: every lease is void, nothing is freed. True if it changed.
@@ -190,14 +206,13 @@ public:
 	}
 	uint32_t epoch() const { return m_epoch; }
 
-	// How many ids `peer` may still get: up to a whole lease, none after kMaxGivenBack give-backs in this world.
+	// How many ids `peer` may still get: up to a whole lease. Kept ids are not in it. A give-back is topped up too: the
+	// session's row of IdLeaseAck bounds how fast a client can churn the generator, and each id given back is freed in it.
 	size_t want(PeerId peer) const
 	{
 		const auto it = m_peers.find(peer);
 		if (it == m_peers.end())
 			return kLeaseSize;
-		if (it->second.given_back >= kMaxGivenBack)
-			return 0;
 		return it->second.ids.size() < kLeaseSize ? kLeaseSize - it->second.ids.size() : 0;
 	}
 
@@ -227,13 +242,50 @@ public:
 		return out;
 	}
 
+	// The id is in `peer`'s lease (a kept one is not: no create may take it).
 	bool owns(PeerId peer, uint16_t id) const
 	{
 		const auto it = m_owner.find(id);
-		return it != m_owner.end() && it->second == peer;
+		if (it == m_owner.end() || it->second != peer)
+			return false;
+		const auto p = m_peers.find(peer);
+		return p != m_peers.end() && p->second.ids.count(id) != 0;
 	}
-	// Some player holds it.
+	// Some player holds it, in his lease or kept.
 	bool leased(uint16_t id) const { return m_owner.count(id) != 0; }
+
+	// The client keeps the id of his lease for a personal map zone: out of the lease, into his kept ids.
+	Keep keep(PeerId peer, uint16_t id)
+	{
+		const auto p = m_peers.find(peer);
+		if (p != m_peers.end() && p->second.kept.count(id))
+			return Keep::Repeat;
+		if (!owns(peer, id))
+		{
+			++m_stats.keep_not_his;
+			return Keep::NotHis;
+		}
+		Peer& his = p->second;
+		if (his.kept.size() >= kMaxKeptIds)
+		{
+			++m_stats.keep_full;
+			return Keep::Full;
+		}
+		his.ids.erase(id);
+		his.kept.insert(id);
+		++m_stats.kept;
+		return Keep::Kept;
+	}
+	size_t kept(PeerId peer) const
+	{
+		const auto it = m_peers.find(peer);
+		return it == m_peers.end() ? 0 : it->second.kept.size();
+	}
+	size_t given_back(PeerId peer) const
+	{
+		const auto it = m_peers.find(peer);
+		return it == m_peers.end() ? 0 : it->second.given_back;
+	}
 
 	// The host created an entity with it: it is the world's now, not leased. False if `peer` does not hold it.
 	bool spend(PeerId peer, uint16_t id)
@@ -255,7 +307,7 @@ public:
 		return true;
 	}
 
-	// The player left (or goes through the join again): what he holds, for the caller to free.
+	// The player left (or goes through the join again): what he holds, leased and kept, for the caller to free.
 	std::vector<uint16_t> drop(PeerId peer)
 	{
 		std::vector<uint16_t> out;
@@ -263,6 +315,7 @@ public:
 		if (it == m_peers.end())
 			return out;
 		out.assign(it->second.ids.begin(), it->second.ids.end());
+		out.insert(out.end(), it->second.kept.begin(), it->second.kept.end());
 		for (uint16_t id : out)
 			m_owner.erase(id);
 		m_stats.dropped += out.size();
@@ -316,11 +369,12 @@ private:
 
 	struct Peer
 	{
-		std::set<uint16_t> ids;
-		size_t given_back = 0;
+		std::set<uint16_t> ids; // the lease
+		std::set<uint16_t> kept; // out of the lease, kept for personal map zones (at most kMaxKeptIds)
+		size_t given_back = 0; // a counter for the status: a give-back is topped up again
 	};
 	std::map<PeerId, Peer> m_peers;
-	std::map<uint16_t, PeerId> m_owner; // an id is in one lease at most
+	std::map<uint16_t, PeerId> m_owner; // an id is in one lease (or one player's kept ids) at most
 	uint32_t m_epoch = 0;
 	Stats m_stats;
 };

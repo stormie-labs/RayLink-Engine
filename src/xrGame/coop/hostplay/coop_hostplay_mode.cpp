@@ -49,6 +49,7 @@ public:
 	bool reaches(PeerId, Msg) const override { return true; }
 	bool led_elsewhere(PeerId) const override { return false; }
 	bool to_level_of(PeerId, Msg, const Writer&, Lane) override { return false; }
+	bool to_other_levels(Msg, const Writer&, Lane) override { return false; } // one map: there is no other level
 	bool join_from_bridge(PeerId, Msg) override { return false; }
 	bool join_save(PeerId, CSE_ALifeHumanStalker&) override { return false; }
 	bool level_ready(u16) const override { return true; }

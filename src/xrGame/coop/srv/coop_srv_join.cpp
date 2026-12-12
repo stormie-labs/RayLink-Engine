@@ -274,7 +274,7 @@ void on_level_move(PeerId from, Reader& r)
 	// Return the player's held units first, then teleport the character so the rejoin snapshot shows the new level.
 	levels::host_player_moves(from, target);
 	alife_rw().teleport_object(proxy->ID, to_graph, to_node, to_pos);
-	proxy->o_Angle = to_dir;
+	join::face_arrival(proxy->ID, to_dir);
 	send_move_result(from, m.seq, Result::Go, Result::None, target);
 	::Msg("[coop] '%s' leaves for level '%s' (%s), the world stays", nick_of(from).c_str(), level_name_by_id(target).c_str(),
 	    trip ? "a trip" : "a level exit");

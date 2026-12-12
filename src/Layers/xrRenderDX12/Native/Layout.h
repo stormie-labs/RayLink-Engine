@@ -6,6 +6,8 @@
 
 namespace dx12::native
 {
+class Pipelines;
+
 // Register numbers belong to the shader stage. Tables pack only referenced
 // descriptors, so t7 and t31 do not reserve 32 heap entries for every draw.
 struct Register
@@ -57,8 +59,9 @@ public:
     // Raw bytecode callers and validated scene shaders share the same packing.
     HRESULT Create(ID3D12Device*, const D3D12_SHADER_BYTECODE*, UINT count, Packing = Packing::ByHeap,
         Layout* direct = nullptr);
+    // shared: root signatures come from its interning, so equal layouts share one with stored pipelines.
     HRESULT CreateReflected(ID3D12Device*, const ShaderBindings* const*, UINT count, Packing,
-        Layout* direct = nullptr);
+        Layout* direct = nullptr, Pipelines* shared = nullptr);
     ID3D12RootSignature* Root() const { return root.Get(); }
     bool IsCompute() const { return compute; }
     // Position in this array is the root parameter index.

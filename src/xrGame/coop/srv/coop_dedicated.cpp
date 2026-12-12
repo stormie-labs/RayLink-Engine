@@ -172,7 +172,7 @@ void stage_flag(lua_State* L, const char* field, world_stage::Flag f)
 // The parsed file as the table coop_srv_dedicated.stage_new_world takes (its comment): one parser (coop_world_stage.h), not a second one in Lua.
 void push_stage(lua_State* L, const world_stage::Stage& s)
 {
-	lua_createtable(L, 0, 3);
+	lua_createtable(L, 0, 4);
 	lua_createtable(L, 0, 8);
 	lua_api::set_str(L, "id", s.world.id);
 	lua_api::set_str(L, "name", s.world.name);
@@ -217,6 +217,17 @@ void push_stage(lua_State* L, const world_stage::Stage& s)
 		lua_pushboolean(L, s.creator.bare ? 1 : 0);
 		lua_setfield(L, -2, "bare");
 		lua_setfield(L, -2, "creator");
+	}
+	if (!s.balance.mode.empty())
+	{
+		lua_createtable(L, 0, int(s.balance.factors.size()) + 1);
+		lua_api::set_str(L, "mode", s.balance.mode);
+		for (const auto& f : s.balance.factors)
+		{
+			lua_pushnumber(L, lua_Number(f.second));
+			lua_setfield(L, -2, f.first.c_str());
+		}
+		lua_setfield(L, -2, "balance");
 	}
 }
 

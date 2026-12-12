@@ -145,8 +145,12 @@ HRESULT Resources::CopyResource(Resource* dst, Resource* src)
     if (!a.Init(dst, 0) || !b.Init(src, 0) || !Compatible(a.desc, b.desc) || a.w != b.w || a.h != b.h ||
         a.desc.DepthOrArraySize != b.desc.DepthOrArraySize || a.desc.MipLevels != b.desc.MipLevels) return E_INVALIDARG;
     constexpr UINT all = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-    COPY_TRY(Transition(recording, src, D3D12_RESOURCE_STATE_COPY_SOURCE, all));
-    COPY_TRY(Transition(recording, dst, D3D12_RESOURCE_STATE_COPY_DEST, all));
+    {
+        // Both transitions reach the list in one call before the copy.
+        native::Frames::Batch pair(recording.Frames());
+        COPY_TRY(Transition(recording, src, D3D12_RESOURCE_STATE_COPY_SOURCE, all));
+        COPY_TRY(Transition(recording, dst, D3D12_RESOURCE_STATE_COPY_DEST, all));
+    }
     dst->map.pending = 0;
     if (a.buffer) recording.List()->CopyBufferRegion(dst->Native(), 0, src->Native(), 0, a.w);
     else recording.List()->CopyResource(dst->Native(), src->Native());
@@ -177,8 +181,11 @@ HRESULT Resources::CopySubresourceRegion(Resource* dst, UINT dest, UINT x, UINT 
     {
         const UINT from = source + plane * b.desc.MipLevels * b.desc.DepthOrArraySize;
         const UINT to = dest + plane * a.desc.MipLevels * a.desc.DepthOrArraySize;
-        COPY_TRY(Transition(recording, src, D3D12_RESOURCE_STATE_COPY_SOURCE, from));
-        COPY_TRY(Transition(recording, dst, D3D12_RESOURCE_STATE_COPY_DEST, to));
+        {
+            native::Frames::Batch pair(recording.Frames());
+            COPY_TRY(Transition(recording, src, D3D12_RESOURCE_STATE_COPY_SOURCE, from));
+            COPY_TRY(Transition(recording, dst, D3D12_RESOURCE_STATE_COPY_DEST, to));
+        }
         if (a.buffer)
             recording.List()->CopyBufferRegion(dst->Native(), x, src->Native(), part.left, part.right - part.left);
         else
@@ -201,8 +208,11 @@ HRESULT Resources::ResolveSubresource(Resource* dst, UINT dest, Resource* src, U
     D3D12_FEATURE_DATA_FORMAT_SUPPORT info{format, {}, {}};
     COPY_TRY(recording.Device()->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &info, sizeof(info)));
     if (!(info.Support1 & D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RESOLVE)) return E_INVALIDARG;
-    COPY_TRY(Transition(recording, src, D3D12_RESOURCE_STATE_RESOLVE_SOURCE, source));
-    COPY_TRY(Transition(recording, dst, D3D12_RESOURCE_STATE_RESOLVE_DEST, dest));
+    {
+        native::Frames::Batch pair(recording.Frames());
+        COPY_TRY(Transition(recording, src, D3D12_RESOURCE_STATE_RESOLVE_SOURCE, source));
+        COPY_TRY(Transition(recording, dst, D3D12_RESOURCE_STATE_RESOLVE_DEST, dest));
+    }
     dst->map.pending = 0;
     recording.List()->ResolveSubresource(dst->Native(), dest, src->Native(), source, format);
     return S_OK;

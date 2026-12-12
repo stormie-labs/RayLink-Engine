@@ -23,6 +23,8 @@ HRESULT CreateColor(IDXGISwapChain1*, scene::Image**);
 struct OutputTimings
 {
     double waitUs{}, submitUs{}, presentUs{}, gpuBatchUs{};
+    // ResourceBarrier calls on the scene recorder since the previous output, and the barriers in them.
+    UINT64 barrierCalls{}, barriers{};
 };
 OutputTimings GetOutputTimings(); // Recording thread only, including standalone Submit.
 struct FrameReport

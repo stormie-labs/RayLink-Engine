@@ -169,6 +169,9 @@ constexpr RateRule kClientRateRules[] = {
 	// each create the host refused. The client sends at most one ack per kAckGapMs = 250 ms with everything gathered
 	// meanwhile (coop_requests.cpp client_pump_leases), so 4 a second; 8 in a row for a lag spike.
 	{Msg::IdLeaseAck, 8, 250},
+	// Ids of his lease a client keeps for personal map zones (coop_local_zones.h): one message per kAckGapMs = 250 ms at the most
+	// with every zone id taken meanwhile (client_pump_leases), as IdLeaseAck; 8 in a row for a lag spike.
+	{Msg::IdLeaseKeep, 8, 250},
 
 	// Split levels. A player asks to leave his level when he steps into an exit or takes a guide's trip; the world
 	// server answers each with LevelMoveResult, and a level change is a load of seconds: 4 in a row (a press and its
@@ -198,9 +201,13 @@ constexpr RateRule kClientRateRules[] = {
 	// client between the two is written by the trust check before the session drops anything; 24 in a row, twice the gate's burst
 	// (a lag spike of 0.8 s of the fastest stream arrives whole).
 	{Msg::VehicleInput, 24, 16},
-	// 50 audio frames/s: allow 300 ms of network stall, 60 ms jitter and a three-frame capture batch.
-	{Msg::VoiceFrame, 20, 20},
-	{Msg::VoiceRadioState, 12, 75},
+	// 50 audio frames/s: a second of frames held by a stall of the speaker's game or of the network arrives whole, then one
+	// frame every 20 ms.
+	{Msg::VoiceFrame, 64, 20},
+	// The set in his hands: at a change and every kStateRetryMs = 125 until the decider confirms it, then every
+	// kStateHeartbeatMs = 750 (coop_voice_radio_rules.h TuningReporter), so 8 a second at the most while he turns the dial. 12 in a
+	// row, then 10 a second.
+	{Msg::VoiceRadioState, 12, 100},
 };
 
 // The slot ids a client may hold, 1 .. kMaxClientSlots (= kMaxPlayers: a server's 16 clients). Every

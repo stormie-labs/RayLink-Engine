@@ -44,6 +44,48 @@ D3D11 type names. They carry data across the R4 boundary.
   Normal HDR screenshots retain R4's restriction. Asynchronous captures convert
   PQ Rec.2020 to sRGB with the configured white point.
 
+## Pipeline store and stage linkage
+
+`Native/Pipelines` keeps every pipeline it creates in memory and, in game
+builds, in `$app_data_root$\shaders_cache\dx12_pipelines.bin`. The file
+belongs to one machine and never leaves it. At device creation a worker
+below normal priority reads it and creates the stored pipelines again,
+offering each driver cached blob. The frame finds an existing pipeline
+without a lock. On a miss it checks the worker's inbox once and otherwise
+creates the pipeline itself. It never waits for the worker. New pipelines
+are queued and appended after warm-up. Root signatures from material layouts
+are shared by serialized form so stored pipelines match the frame's roots.
+A damaged record ends the readable prefix. A refused cached blob, a damaged
+or foreign file starts the store over with this run's pipelines. A second
+game on the machine that holds the file runs without writing. A warm-up cut
+short by a lost device leaves the file as it was. Set
+`RAYLINK_DX12_NO_PIPELINE_STORE=1` to compare a run without the store.
+
+The file stays below 256 MB. An append past the limit writes the file again
+from the pipelines this run created or claimed, so records nobody uses, such
+as shaders of an earlier mod version, leave it. The worker keeps only hashes
+of the stored blobs. A pipeline created ahead that no frame claims within
+five minutes of the last claim is released, and a frame that needs it later
+creates it as without the store. `warm_expired` and `store_compacted` in
+the `[DX12-pso]` line count both.
+
+D3D12 refuses a pixel shader whose input registers differ from the
+previous stage's outputs. D3D11 drew such pairs. `Native/Linkage.h` creates
+the pipeline with a signed copy of the pixel shader instead. A system value
+such as `SV_Position` moves to the producer's register. An undeclared input
+the producer lacks is removed. Another input takes the semantic of the single
+compatible output on its register. Other mismatches keep the original
+bytecode and the driver refuses it as before. The key keeps the original
+bytecode. Each pair is reported once as `[DX12-link]`.
+
+With `RAYLINK_DX12_SHADER_TIMINGS=1`, each `[DX12-pso]` line covers one
+frame with creation work. `gap_ms` is the interval since the previous
+Present. `graphics_max_ms`, `compute_max_ms` and `roots_max_ms` give the
+longest single call. `heaps` counts descriptor heap pairs created after
+exhaustion. `store_hits` counts first lookups served by the worker. The
+`warm_*` and `store_*` fields describe the worker for this device.
+Match spikes in a frame graph to lines with a large `gap_ms`.
+
 ## Sun shadows
 
 Each cascade tracks the fractional shadow grid at the camera as the sun
@@ -80,6 +122,23 @@ a reset for the render thread. Check saved, reused and failed copies through
 `r4_frame_times` and inspect both sides of the middle boundary during motion.
 
 ## Controls and diagnostics
+
+`r4_frame_latency` (default 2, 0 to 3) is the number of frames the CPU may
+queue ahead of the display. Every swap chain is created with the frame
+latency waitable object: the plain chain, the Streamline proxy and the FSR
+frame generation proxy, whose own object is duplicated. The engine waits on
+it at the start of each frame, before input and game logic, once per Present
+that entered the queue. A wait lasts at most 200 ms. Five timeouts in a row
+pause the waits for 600 Presents, and a failed wait stops them until the
+next swap chain. Zero creates the
+chain without the object, so DXGI limits the queue inside Present as before.
+The value applies when the game starts again (the swap chain is made once per run). `r4_frame_times` reports the waits,
+timeouts and wait times, and the barrier calls of the latest output.
+
+Each draw records the transitions of its targets, streams and views in one
+`ResourceBarrier` call. Copies and resolves group their pair, and a texture
+or view groups its subresources. A transition that undoes the previous one of
+the same subresource in a group cancels it.
 
 `r__framelimit` sets the normal cap. `r__background_framelimit` defaults to
 60 when the window loses focus, including with `g_always_active`. Zero disables

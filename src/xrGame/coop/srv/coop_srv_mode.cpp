@@ -32,6 +32,7 @@
 #include "coop/srv/coop_srv_join.h" // the server's part of the join, the feed lines
 #include "coop/srv/coop_srv_layer.h" // register_console, register_lua
 #include "coop/srv/coop_srv_settings.h"
+#include "coop/srv/coop_voice_radio_srv.h" // a walkie frame between the maps
 #include "../../../xrEngine/srv/coop_host_console.h" // the @rl lines of the dedicated autostart; H-SAY: the window
 #include "ai_space.h" // place_ghost: the game graph
 #include "alife_object_registry.h"
@@ -414,6 +415,7 @@ public:
 		sync::install_server(tables.session);
 		mapserver::install_server(tables.session);
 		levels::xfer_install_server(tables.session);
+		voice_srv::install_world(tables.session);
 	}
 	void frame() override
 	{
@@ -449,6 +451,7 @@ public:
 		net::to_peer(bridge, type, payload, lane); // queued for a bridge that loads its world
 		return true;
 	}
+	bool to_other_levels(Msg, const Writer&, Lane) override { return false; } // it leads no level: nothing of its own to say
 	bool join_from_bridge(PeerId from, Msg) override { return mapserver::is_bridge(from); }
 	// The map server of his character's level hears where it stands (its copy is as old as its world); not up yet: he waits for it.
 	bool join_save(PeerId from, CSE_ALifeHumanStalker& proxy) override
@@ -572,6 +575,12 @@ public:
 	void deliver_links(Msg, const Writer&, Lane) override {}
 	bool led_elsewhere(PeerId) const override { return false; }
 	bool to_level_of(PeerId, Msg, const Writer&, Lane) override { return false; }
+	// Up the bridge to the world server, which passes it to the map servers of the other levels (coop_voice_radio_srv.cpp).
+	bool to_other_levels(Msg type, const Writer& payload, Lane lane) override
+	{
+		mgr().session().send(kHostPeer, lane, type, payload);
+		return true;
+	}
 	bool join_from_bridge(PeerId, Msg) override { return false; }
 	bool join_save(PeerId, CSE_ALifeHumanStalker&) override { return false; }
 	bool level_ready(u16) const override { return true; }
@@ -641,6 +650,7 @@ public:
 	void deliver_links(Msg, const Writer&, Lane) override {}
 	bool led_elsewhere(PeerId) const override { return false; }
 	bool to_level_of(PeerId, Msg, const Writer&, Lane) override { return false; }
+	bool to_other_levels(Msg, const Writer&, Lane) override { return false; } // a player leads no level
 	bool join_from_bridge(PeerId, Msg) override { return false; }
 	bool join_save(PeerId, CSE_ALifeHumanStalker&) override { return false; }
 	bool level_ready(u16) const override { return true; }

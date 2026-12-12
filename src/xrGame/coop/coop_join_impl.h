@@ -44,6 +44,7 @@ struct JoinState
 	bool load_issued = false;
 	bool swap_done = false;
 	bool arrival_check = false; // the host put our character blind, the ground comes after the graph loads
+	std::string arrival_mark; // ... and the [coop] text of his character that holds the mark (arrival::anchor_of)
 	u64 last_progress_log = 0;
 	// host: the world we serve (world_generation() when it was seen); a load or a level change
 	// replaces it (epoch++ in on_world_created, the session's world epoch with it)
@@ -259,7 +260,7 @@ std::string nick_of_peer(PeerId id);
 CSE_ALifeHumanStalker* find_proxy_by_key(const std::string& digest);
 void set_player_name(CSE_ALifeTraderAbstract& who, const std::string& nick);
 CSE_ALifeHumanStalker* create_proxy(const PeerInfo& p, const std::string& key_digest, const StartPoint& at);
-void mark_arrival(u16 proxy);
+void mark_arrival(u16 proxy, const Fvector& arrival);
 bool host_fall_back_to_level(PeerId from, CSE_ALifeHumanStalker& proxy, LPCSTR nick);
 void take_offline(u16 proxy);
 void bring_online(u16 proxy);

@@ -4,6 +4,7 @@
 
 #include "xrSheduler.h"
 #include "xr_object_list.h"
+#include "frame_move_trace.h"
 #include "std_classes.h"
 
 #include "xr_object.h"
@@ -207,6 +208,7 @@ extern BOOL mt_Scheduler;
 void CObjectList::Update(bool bForce)
 {
 	PROF_EVENT("CObjectList::Update");
+	dx12::trace::MoveWork work(dx12::trace::MovePart::Objects);
 	if (!Device.Paused() || bForce)
 	{
 		// Clients
@@ -228,9 +230,7 @@ void CObjectList::Update(bool bForce)
 
 				Device.Statistic->UpdateClient_crows = crows.size();
 				Objects* required_workload;
-				// Anomaly Coop: a crow is an object the renderer saw. A map server sees nothing and serves the players' clients:
-				// every object updates each frame, or they would all move at the rate of the scheduler
-				if (!psDeviceFlags.test(rsDisableObjectsAsCrows) && !g_dedicated_server)
+				if (!psDeviceFlags.test(rsDisableObjectsAsCrows) && !g_dedicated_server) // A headless server sees no crows and must update all active objects each frame.
 					required_workload = &crows;
 				else
 				{

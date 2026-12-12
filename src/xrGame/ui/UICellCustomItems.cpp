@@ -78,9 +78,6 @@ CUIInventoryCellItem::CUIInventoryCellItem(CInventoryItem* itm)
 	LPCSTR condbar = READ_IF_EXISTS(pSettings, r_string, itm->m_section_id, "condition_bar", NULL);
 	if (condbar)
 	{
-		// coop: parsed once, as CUICellItem::init already does with the same file. A load per cell would read the file
-		// and run it through the script XML hook (a mod may re-parse it in Lua) for every item of every list fill (a mod
-		// may give nearly every item a condition_bar): a hitch on each trade window rebuild.
 		static CUIXml uiXml;
 		static bool isXmlReady = false;
 		if (!isXmlReady)
@@ -143,7 +140,7 @@ bool CUIInventoryCellItem::EqualTo(CUICellItem* itm)
 
 bool CUIInventoryCellItem::IsHelperOrHasHelperChild()
 {
-	return std::count_if(m_childs.begin(), m_childs.end(), detail::is_helper_pred()) > 0 || IsHelper();
+	return IsHelper() || std::any_of(m_childs.begin(), m_childs.end(), detail::is_helper_pred());
 }
 
 CUIDragItem* CUIInventoryCellItem::CreateDragItem()
@@ -301,7 +298,6 @@ CUIStatic* CUIInventoryCellItem::InitLayer(CUIStatic* s, LPCSTR section, Fvector
 //-Alundaio
 void CUIInventoryCellItem::Update()
 {
-	bool b = Heading();
 	inherited::Update();
 
 	inherited::UpdateConditionProgressBar(); //Alundaio
@@ -322,16 +318,12 @@ void CUIInventoryCellItem::Update()
 	for (xr_vector<SIconLayer*>::iterator it = m_layers.begin(); m_layers.end() != it; ++it)
 	{
 		(*it)->m_icon = InitLayer((*it)->m_icon, (*it)->m_name, (*it)->offset, Heading(), (*it)->m_scale);
-		(*it)->m_icon->SetTextureColor(color);
 	}
 }
 
 void CUIInventoryCellItem::UpdateItemText()
 {
-	const u32 helper_count = (u32)std::count_if(m_childs.begin(), m_childs.end(), detail::is_helper_pred())
-	                         + IsHelper()
-		                         ? 1
-		                         : 0;
+	const u32 helper_count = IsHelperOrHasHelperChild() ? 1 : 0;
 
 	const u32 count = ChildsCount() + 1 - helper_count;
 
@@ -345,8 +337,7 @@ void CUIInventoryCellItem::UpdateItemText()
 	}
 	else
 	{
-		xr_sprintf(str, "");
-		m_text->TextItemControl()->SetText(str);
+		m_text->TextItemControl()->SetText("");
 		m_text->Show(false);
 	}
 }

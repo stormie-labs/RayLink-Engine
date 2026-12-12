@@ -89,7 +89,7 @@ namespace crash_saving
 #include "../3rd party/stackwalker/include/StackWalker.h"
 #include <psapi.h> // Anomaly Coop: GetProcessMemoryInfo (K32GetProcessMemoryInfo in kernel32, _WIN32_WINNT is Windows 7)
 #include <chrono>
-#include <mutex>
+#include "dbghelp_walk_lock.h" // Anomaly Coop: the one lock of DbgHelp, shared with the stack reports
 #include "WorkerFailureReport.h"
 
 // Anomaly Coop: "<module file name>+0x<offset>" of an address, "0x<address>" outside any module.
@@ -158,7 +158,7 @@ protected:
 static bool no_dialog(); // Anomaly Coop: below, by silent_fatal_begin
 
 extern void printLuaStack();
-// Anomaly Coop: DbgHelp is single-threaded, so one walk runs at a time, under the one lock of this function. It is recursive and
+// Anomaly Coop: DbgHelp is single-threaded, so one walk runs at a time, under its one lock (dbghelp_walk_lock.h). It is recursive and
 // bounded because the crash handler calls this too: on the thread whose walk failed inside DbgHelp (re-entry), or while the
 // thread that holds it waits for something the crashing thread holds (the log). After the bound the walk goes on without it.
 static void LogStackTraceImpl(LPCSTR header, bool printStack, bool includeLua)
@@ -166,7 +166,7 @@ static void LogStackTraceImpl(LPCSTR header, bool printStack, bool includeLua)
 	if (!shared_str_initialized)
 		return;
 
-	static std::recursive_timed_mutex* const walk_lock = new std::recursive_timed_mutex(); // never freed: a crash at exit uses it
+	std::recursive_timed_mutex* const walk_lock = &dbghelp_walk_lock(); // the coop stack reports take the same one
 	std::unique_lock<std::recursive_timed_mutex> one_walk(*walk_lock, std::defer_lock);
 	one_walk.try_lock_for(std::chrono::seconds(2));
 

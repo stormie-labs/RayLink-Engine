@@ -349,7 +349,7 @@ extern float ps_r2_lt_smooth;
 // hemi & sun: update and smooth
 void CROS_impl::update_smooth(IRenderable* O)
 {
-	if (dwFrameSmooth == Device.dwFrame)
+	if (dwFrameSmooth == Device.dwFrame || coop::lens_view::drawing()) // coop: the smoothing steps with the main view alone
 		return;
 
 	dwFrameSmooth = Device.dwFrame;

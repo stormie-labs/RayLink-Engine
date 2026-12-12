@@ -15,6 +15,8 @@
 #include "xrCoop/coop_death_items.h"
 #include "xrCoop/coop_ledger.h"
 #include "xrCoop/coop_ids.h"
+#include "xrCoop/coop_revive_hold.h" // revive::uses_after_revive
+#include "coop_items.h" // items::decider_wrote
 #include "xrCoop/coop_lua_errors.h" // lua_errors::LogBudget
 
 #include "../../xrEngine/XR_IOConsole.h"
@@ -24,6 +26,7 @@
 #include "InventoryOwner.h"
 #include "Inventory.h"
 #include "inventory_item.h"
+#include "eatable_item.h"
 #include "InventoryBox.h"
 #include "WeaponAmmo.h"
 #include "CustomOutfit.h"
@@ -1133,6 +1136,20 @@ void print_status()
 	}
 	if (mgr().active()) // the host player receives markers over the internal channel too
 		::Msg("[coop]   death: %llu markers from the host, %llu refused", g_st.markers_in, g_st.markers_refused);
+}
+
+void host_spend_revive_item(CGameObject* item)
+{
+	CInventoryItem* ii = smart_cast<CInventoryItem*>(item);
+	CEatableItem* eat = ii ? ii->cast_eatable_item() : nullptr;
+	const u8 left = revive::uses_after_revive(eat ? eat->GetRemainingUses() : u8(0));
+	if (!left)
+	{
+		item->DestroyObject();
+		return;
+	}
+	eat->SetRemainingUses(left);
+	items::decider_wrote(ii, owner::Setter::Uses);
 }
 
 void register_console()

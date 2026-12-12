@@ -134,13 +134,15 @@ HRESULT Texture::Transition(Frames& frames, D3D12_RESOURCE_STATES target, UINT i
     if (FAILED(hr)) return hr;
     if (index != all && states[index] == target) return S_OK;
     if (index == all && tracked->uniform && states.front() == target) return S_OK;
+    // Per-subresource transitions reach the list in one call.
+    Frames::Batch batch(frames);
     auto emit = [&](UINT sub, D3D12_RESOURCE_STATES before)
     {
         if (before == target) return;
         D3D12_RESOURCE_BARRIER barrier{};
         barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
         barrier.Transition = {resource.Get(), sub, before, target};
-        list->ResourceBarrier(1, &barrier);
+        frames.Barrier(barrier);
     };
     if (index == all && (tracked->uniform ||
         std::all_of(states.begin(), states.end(), [&](auto s){ return s == states.front(); })))

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../../../xrCore/gpu_device_lost.h"
+#include <cstdint>
 #include <dxgi1_4.h>
 #include <wrl/client.h>
 #include <memory>
@@ -41,6 +42,23 @@ class DeviceNoteSnapshot
         }
     }
 
+    static bool query_memory(const Pair& pair, uint64_t& used, uint64_t& budget)
+    {
+        __try
+        {
+            DXGI_QUERY_VIDEO_MEMORY_INFO memory = {};
+            if (FAILED(pair.adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &memory)))
+                return false;
+            used = memory.CurrentUsage;
+            budget = memory.Budget;
+            return true;
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            return false;
+        }
+    }
+
 public:
     DeviceNoteSnapshot() = default;
     DeviceNoteSnapshot(const DeviceNoteSnapshot&) = delete;
@@ -64,6 +82,16 @@ public:
         const auto snapshot = current;
         ReleaseSRWLockShared(&lock);
         return snapshot && query(*snapshot, out, size);
+    }
+
+    // The adapter's local video memory in use and the budget the system gives the process, bytes; false: not known.
+    bool memory(uint64_t& used, uint64_t& budget)
+    {
+        if (!TryAcquireSRWLockShared(&lock))
+            return false;
+        const auto snapshot = current;
+        ReleaseSRWLockShared(&lock);
+        return snapshot && snapshot->adapter && query_memory(*snapshot, used, budget);
     }
 };
 }

@@ -28,6 +28,8 @@ struct Attempt
 	u64 seq = 0, prepared_qpc = 0;
 	u32 epoch = 0, goal = 0;
 	bool group = false, host = false;
+	bool watch_motion = false, observed_idle = false;
+	u32 motion_world = 0, idle_actor = 0;
 	bool active = false, accepted = false, going = false, waiting = false, up = false;
 	bool held = false, finished = false, host_started = false, pending_move = false;
 
@@ -63,6 +65,7 @@ inline void stop(const char* reason, bool refused = false)
 
 inline void end_session()
 {
+	current.watch_motion = false;
 	stop("session");
 	current.active = false;
 }
@@ -185,6 +188,7 @@ inline void prepared(u32 epoch, bool groupMove)
 
 inline void reset_world(u32 epoch)
 {
+	current.watch_motion = false;
 	if (!current.accepted && !current.going) stop("world_reset");
 	else wait(epoch, "session_reset");
 }
@@ -221,6 +225,8 @@ inline void finish(const char* event, const char* reason)
 {
 	if (!current.active || current.finished) return;
 	current.emit(event, reason);
+	current.watch_motion = true;
+	current.motion_world = g_world_generation;
 	current.finished = true;
 	current.active = current.held || g_bDisableAllInput;
 }
@@ -242,6 +248,7 @@ inline void host_arrived(u32 epoch)
 // the loading screen releases its own hold. Neither edge proves actual input.
 inline void input(bool before, bool after, const char* source, bool held, bool released)
 {
+	if (after || held) current.observed_idle = false;
 	if (!current.active) return;
 	current.held = held;
 	if (released) current.emit("hold_released", after ? "script_locked" : "screen");

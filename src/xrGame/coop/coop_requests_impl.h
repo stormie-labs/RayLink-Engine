@@ -96,6 +96,7 @@ struct LeaseCounters
 	u64 held = 0, held_dropped = 0, clones_refused = 0, temps_left = 0, quarantine_left = 0;
 	u64 queued = 0, resent = 0, unanswered = 0, paced = 0, not_variant = 0;
 	u64 zones_left = 0; // personal map zones a script let go of while their world was going (local_zone_release)
+	u64 keeps = 0, kept_ids = 0; // IdLeaseKeep messages sent, ids in them
 };
 
 struct CarryCounters
@@ -148,6 +149,7 @@ struct HostLeaseCounters
 {
 	u64 messages = 0, spawns = 0, clones = 0, not_his = 0, acks = 0, ack_ids = 0, ack_not_his = 0, bad_acks = 0;
 	u64 short_of_ids = 0;
+	u64 keeps = 0, bad_keeps = 0; // IdLeaseKeep: messages taken, malformed
 };
 
 struct AdmissionCounters
@@ -248,6 +250,7 @@ void host_sync_leases();
 void host_free_ids(const std::vector<u16>& ids);
 void host_pump_leases();
 void host_on_lease_ack(PeerId from, Reader& r);
+void host_on_lease_keep(PeerId from, Reader& r);
 Reason host_lease_checks(const Req& q, u16 parent, u16 id, u16 source, const char* section, u32& source_cost);
 void host_leased_made(const Req& q, u16 id, u16 created, u16 source);
 

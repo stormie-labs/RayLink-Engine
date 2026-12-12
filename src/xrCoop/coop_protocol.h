@@ -16,7 +16,7 @@ namespace coop
 {
 // Bump on any incompatible change of any message layout. Hello takes only this number, so an older peer never reaches a reader
 // (no branch for one); what each version changed: docs/PROTOCOL_HISTORY.md.
-constexpr uint32_t kProtocolVersion = 44; // Adds proximity levels and radio tuning and delivery to the Dev 78 protocol.
+constexpr uint32_t kProtocolVersion = 40; // Leased ids kept for map zones (IdLeaseKeep), the radios of the voice (VoiceRadio*).
 // The most seats that play the wire carries: a server's 16 clients (its own seat plays no character, SessionConfig::host_plays;
 // limits::client_capacity). How many a session has is its mode's: the start says
 // SessionConfig::max_players (no default: co-op 8, the host + 7 with the Steam lobby unchanged; the server 16) and the Welcome
@@ -142,6 +142,12 @@ enum class Msg : uint16_t
 	// Leased object ids (xrCoop/coop_id_lease.h IdsMsg: u32 epoch, varu n, n x u16 id)
 	IdLease = 0x0178, // host -> client: ids added to his lease (he creates his own items under them at once)
 	IdLeaseAck = 0x0179, // client -> host: ids he gives back (busy on his machine, or his create was refused)
+	IdLeaseKeep = 0x017A, // client -> host: ids of his lease he keeps for personal map zones (the host tops the lease up)
+	// The radios of the voice (xrCoop/coop_voice_radio_rules.h, coop_voice_rules.h Walkie)
+	VoiceRadioState = 0x017B, // player -> level decider: the set in his hands (host numbering) and his frequency (Tuning)
+	VoiceRadioSync = 0x017C, // level decider -> player: the set it took and the frequency it is on now (TuningSync)
+	VoiceRadioUp = 0x017D, // map server -> world server: a frame said into a walkie on its level (Walkie)
+	VoiceRadioDown = 0x017E, // world server -> the other map servers: that frame, for their walkies (Walkie)
 
 	// dialogs and trade
 	DialogLock = 0x0180, // client -> host: request talk lock on npc
@@ -227,12 +233,8 @@ enum class Msg : uint16_t
 	// (coop_scope.h): the decider of the sender's level handles them, the co-op host or the map server of that level (the world
 	// server tunnels them). Car and character ids in host numbering.
 	// Proximity voice, unreliable. Layouts and bounds: coop_voice_rules.h.
-	VoiceFrame = 0x0200, // player -> level decider: map stamp, sequence, 20 ms G.711 mu-law
-	VoiceAudio = 0x0201, // level decider -> nearby players: assigned speaker, map stamp, sequence, position, audio
-	VoiceRadioState = 0x0202, // player -> level decider: owned device and tuning
-	VoiceRadioSync = 0x0203, // level decider -> player: effective tuning
-	VoiceRadioTrunk = 0x0204, // map server -> world server: validated walkie tuning and transmission
-	VoiceRadioDelivery = 0x0205, // world server -> player on another map: matched radio audio
+	VoiceFrame = 0x0200, // player -> level decider: map stamp, sequence, radio key, 20 ms G.711 mu-law
+	VoiceAudio = 0x0201, // level decider -> listeners: speaker, position, paths, reach, radio, map stamp, sequence, audio
 
 	VehicleReq = 0x01F0, // player -> decider: u8 op (enter / exit / switch seat), u16 car, u8 seat (Reliable)
 	VehicleSeat = 0x01F1, // decider -> the players of the level (refused: to the asker only): u16 car, u8 seat, u16 character,

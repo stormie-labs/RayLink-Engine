@@ -53,27 +53,36 @@ void UploadVideo(ID3DTexture2D* surface, CAviPlayerCustom& video)
 }
 
 // All DDS paths, including fallback bump maps, transfer reader ownership here.
-// Assign captures the bytes before closing the file. Only a deferred material
-// retains the CPU image, and its first bind performs the actual upload.
+// Immediate uploads borrow the reader until the upload copy finishes. Deferred
+// materials own their bytes until first bind.
 ID3DBaseTexture* ReadMaterialDds(char* path, IReader* reader, u32 length, u32& size,
     std::unique_ptr<scene::StagedImage>* staged)
 {
-    auto source = std::make_unique<scene::StagedImage>();
+    const auto close = [](IReader* file) { FS.r_close(file); };
+    const std::unique_ptr<IReader, decltype(close)> input(reader, close);
     xr_strlwr(path);
-    HRESULT hr = source->Assign(reader->pointer(), length, get_texture_load_lod(path));
-    FS.r_close(reader);
-
+    const auto lod = get_texture_load_lod(path);
     scene::Image* image = nullptr;
-    const bool defer = staged && !RImplementation.o.no_ram_textures;
-    if (SUCCEEDED(hr) && !defer)
-        hr = HW.pDevice->images.Load(*HW.pDevice, *source, &image);
+    UINT64 bytes{};
+    HRESULT hr;
+    if (staged && !RImplementation.o.no_ram_textures)
+    {
+        auto source = std::make_unique<scene::StagedImage>();
+        hr = source->Assign(input->pointer(), length, lod);
+        if (SUCCEEDED(hr))
+        {
+            bytes = source->bytes;
+            *staged = std::move(source);
+        }
+    }
+    else
+        hr = HW.pDevice->images.LoadImmediate(*HW.pDevice, input->pointer(), length, lod, bytes, &image);
     if (FAILED(hr))
     {
         Msg("! Cannot load DDS %s (0x%08X)", path, unsigned(hr));
         return nullptr;
     }
-    size = static_cast<u32>((std::min)(source->bytes, UINT64(UINT_MAX)));
-    if (defer) *staged = std::move(source);
+    size = static_cast<u32>((std::min)(bytes, UINT64(UINT_MAX)));
     return image;
 }
 

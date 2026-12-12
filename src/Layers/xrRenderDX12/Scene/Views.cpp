@@ -172,6 +172,8 @@ HRESULT View::Transition(Recorder& rec, D3D12_RESOURCE_STATES state, const Depth
     if (range.whole && !shared) return surface.Transition(rec.Frames(), state);
     const auto& desc = surface.Description();
     const UINT layers = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : desc.DepthOrArraySize;
+    // The subresources of the view reach the list in one call.
+    native::Frames::Batch batch(rec.Frames());
     for (UINT p = range.plane; p < range.plane + range.planes; ++p)
     {
         auto target = state;

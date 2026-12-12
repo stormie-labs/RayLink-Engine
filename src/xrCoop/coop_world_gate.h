@@ -135,10 +135,10 @@ inline Need need_of(Msg type)
 	case Msg::LevelHash: // every 10 s
 	case Msg::VoiceFrame:
 	case Msg::VoiceAudio: // a frame of an unloaded level is stale
-	case Msg::VoiceRadioState:
-	case Msg::VoiceRadioSync:
-	case Msg::VoiceRadioTrunk: // tuning is refreshed and in-flight audio expires with its world
-	case Msg::VoiceRadioDelivery:
+	case Msg::VoiceRadioUp:
+	case Msg::VoiceRadioDown:
+	case Msg::VoiceRadioState: // the player says it again every kStateHeartbeatMs, and at once after a change until it is confirmed
+	case Msg::VoiceRadioSync: // answers a VoiceRadioState, the next one brings it again
 	case Msg::VehicleInput: // the driver sends his keys again at a change and every 200 ms
 	case Msg::VehicleState: // the decider sends a car's state again; a car of a world that is gone is nobody's
 	case Msg::LevelResync: return Need::Drop;
@@ -172,6 +172,7 @@ inline Need need_of(Msg type)
 	case Msg::ReqLaunch:
 	case Msg::IdLease: // carry their world epoch and are checked against it again
 	case Msg::IdLeaseAck:
+	case Msg::IdLeaseKeep:
 	case Msg::DialogLock:
 	case Msg::DialogLockResult:
 	case Msg::DialogUnlock:

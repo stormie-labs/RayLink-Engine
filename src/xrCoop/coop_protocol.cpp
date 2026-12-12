@@ -119,6 +119,7 @@ const char* msg_name(Msg type)
 	case Msg::StoryResync: return "StoryResync";
 	case Msg::IdLease: return "IdLease";
 	case Msg::IdLeaseAck: return "IdLeaseAck";
+	case Msg::IdLeaseKeep: return "IdLeaseKeep";
 	case Msg::ItemState: return "ItemState";
 	case Msg::EntitySound: return "EntitySound";
 	case Msg::EntityVisual: return "EntityVisual";
@@ -190,8 +191,8 @@ const char* msg_name(Msg type)
 	case Msg::VoiceAudio: return "VoiceAudio";
 	case Msg::VoiceRadioState: return "VoiceRadioState";
 	case Msg::VoiceRadioSync: return "VoiceRadioSync";
-	case Msg::VoiceRadioTrunk: return "VoiceRadioTrunk";
-	case Msg::VoiceRadioDelivery: return "VoiceRadioDelivery";
+	case Msg::VoiceRadioUp: return "VoiceRadioUp";
+	case Msg::VoiceRadioDown: return "VoiceRadioDown";
 	case Msg::VehicleReq: return "VehicleReq";
 	case Msg::VehicleSeat: return "VehicleSeat";
 	case Msg::VehicleInput: return "VehicleInput";
@@ -302,6 +303,7 @@ MsgSender msg_sender(Msg type)
 	case Msg::TimeRequest:
 	case Msg::StoryResync:
 	case Msg::IdLeaseAck: // a client gives ids back
+	case Msg::IdLeaseKeep: // a client keeps ids of his lease for his map zones
 	case Msg::DialogLock:
 	case Msg::DialogSelect:
 	case Msg::CheckpointClaim: // a player reports his tent, the host checks it
@@ -313,7 +315,7 @@ MsgSender msg_sender(Msg type)
 	case Msg::VehicleReq: // a player asks for a seat or out
 	case Msg::VehicleInput: // the driver's keys, the decider applies them
 	case Msg::VoiceFrame:
-	case Msg::VoiceRadioState:
+	case Msg::VoiceRadioState: // the set in his hands, the decider checks it is his
 	case Msg::StateDumpRequest: return MsgSender::ClientOnly;
 
 	// both: an owner's change the host relays, a client's request the host answers in kind; handlers check the sender
@@ -343,12 +345,12 @@ MsgSender msg_sender(Msg type)
 	case Msg::LevelXferUp:
 	case Msg::LevelHash:
 	case Msg::LevelJournal: // the map server's facts, in order
-	case Msg::VoiceRadioTrunk:
+	case Msg::VoiceRadioUp: // a walkie frame of its level, for the other maps
 	case Msg::MapServerState: return MsgSender::TrunkOnly;
 
 	case Msg::VoiceAudio:
 	case Msg::VoiceRadioSync:
-	case Msg::VoiceRadioDelivery:
+	case Msg::VoiceRadioDown: // the world server to a map server, a client of it
 	case Msg::ContentRules: return MsgSender::HostOnly;
 	case Msg::ContentFp: return MsgSender::ClientOnly;
 	// core messages: the Session's own dispatch checks them

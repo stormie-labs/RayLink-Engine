@@ -494,7 +494,7 @@ void CHW::CreateDevice(HWND hwnd, bool move_window)
 
 #if defined(USE_DX11)
     sd.AlphaMode   = DXGI_ALPHA_MODE_IGNORE;
-    sd.Format      = ps_r4_hdr10_on ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
+    sd.Format = coop_render::requested_format(m_pOutput);
 #elif defined(USE_DX10)
     sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
 #endif
@@ -634,37 +634,7 @@ void CHW::CreateDevice(HWND hwnd, bool move_window)
 
     coop_render::install_device_lost_note(pDevice); // coop: capture the device adapter
 
-    // create swapchain
-#ifdef RAYLINK_DX12
-    dx12::RequireStartup(dx12::CreateSwapChain(m_pFactory, m_hWnd, sd, sd_fullscreen, &m_pSwapChain), "swap chain");
-#else
-    R_CHK(m_pFactory->CreateSwapChainForHwnd(pDevice, m_hWnd, &sd, &sd_fullscreen, NULL, &m_pSwapChain));
-#endif
-
-    // setup colorspace
-    // HDR10 (U10 output) -> DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
-    // SDR   (U8 output)  -> DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
-    // TODO: SDR 10-bit?
-    IDXGISwapChain3* swapchain3;
-    R_CHK(m_pSwapChain->QueryInterface(&swapchain3));
-
-    if (ps_r4_hdr10_on) {
-        UINT color_space_supported = 0;
-        R_CHK(swapchain3->CheckColorSpaceSupport(
-            DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
-            &color_space_supported));
-
-        if (color_space_supported & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT) {
-            R_CHK(swapchain3->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020));
-        } else {
-            Log("HDR10 color space unsupported, failed to enable HDR10 output");
-            R_CHK(swapchain3->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709));
-        }
-    } else {
-        R_CHK(swapchain3->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709));
-    }
-
-    _RELEASE(swapchain3);
+    coop_render::create_chain(*this);
 
 #ifdef RAYLINK_DX12
     renderdoc_set_active_window(dx12::Device(), m_hWnd);
@@ -749,6 +719,9 @@ void CHW::CreateDevice(HWND hwnd, bool move_window)
     // u32	memory									= pDevice->GetAvailableTextureMem	();
     if (Core.ParamsData.test(ECoreParams::dxgi_old)) {
         Msg("* %s enabled", "dxgi-old");
+#ifdef USE_DX11
+        coop_render::configure_output(*this);
+#endif
         UpdateViews();
         size_t memory = Desc.DedicatedVideoMemory;
         Msg("*     Texture memory: %d M", memory / (1024 * 1024));
@@ -976,14 +949,7 @@ void CHW::Reset(HWND hwnd)
     }
 
 #if defined(USE_DX11)
-    DXGI_MODE_DESC mode;
-    ZeroMemory(&mode, sizeof(mode));
-
-    mode.Width       = cd.Width;
-    mode.Height      = cd.Height;
-    mode.Format      = cd.Format;
-    mode.RefreshRate = cd_fs.RefreshRate;
-    CHK_DX(m_pSwapChain->ResizeTarget(&mode));
+    coop_render::resize_target(*this);
 #elif defined(USE_DX10)
     CHK_DX(m_pSwapChain->ResizeTarget(&desc));
 #endif
@@ -999,21 +965,7 @@ void CHW::Reset(HWND hwnd)
     _RELEASE(pBaseRT);
 
 #if defined(USE_DX11)
-    UINT flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH;
-    if (m_SupportsVRR) {
-        flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
-    }
-
-#ifdef RAYLINK_DX12
-    R_CHK(m_pSwapChain->ResizeBuffers(cd.BufferCount, cd.Width, cd.Height, cd.Format, flags));
-#else
-    CHK_DX(m_pSwapChain->ResizeBuffers(
-        cd.BufferCount,
-        cd.Width,
-        cd.Height,
-        cd.Format,
-        flags));
-#endif
+    coop_render::resize_output(*this);
 #elif defined(USE_DX10)
 	CHK_DX(m_pSwapChain->ResizeBuffers(
 		cd.BufferCount,
@@ -1173,25 +1125,8 @@ DXGI_RATIONAL CHW::selectRefresh(u32 dwWidth, u32 dwHeight, DXGI_FORMAT fmt)
         return res;
     }
 
-    xr_vector<DXGI_MODE_DESC> modes;
-
-    VERIFY(m_pOutput);
-
-	UINT num = 0;
-    DXGI_FORMAT format = fmt;
-	UINT flags = 0;
-
-    // Get the number of display modes available
-    m_pOutput->GetDisplayModeList(format, flags, &num, 0);
-
-    // Get the list of display modes
-    modes.resize(num);
-    m_pOutput->GetDisplayModeList(format, flags, &num, &modes.front());
-
-	for (u32 i = 0; i < num; ++i)
-	{
-        DXGI_MODE_DESC& desc = modes[i];
-
+    for (const auto& desc : coop_render::display_modes(m_pOutput, fmt))
+    {
 		if ((desc.Width == dwWidth)
 			&& (desc.Height == dwHeight)
 			)

@@ -2,6 +2,7 @@
 #include "pch_script.h"
 #include "coop_join_impl.h"
 #include "coop_debug.h"
+#include "coop_voice.h"
 #include "coop_manager.h"
 #include "coop_sync.h"
 #include "coop_hud_text.h"
@@ -19,6 +20,9 @@
 #include "ai_space.h"
 #include "Level.h"
 #include "Actor.h"
+#include "UIGameCustom.h"
+#include "MainMenu.h"
+#include "../../xrEngine/XR_IOConsole.h"
 #include "ActorEffector.h"
 #include "PostprocessAnimator.h"
 #include "alife_simulator.h"
@@ -59,6 +63,7 @@ struct Arrival
 	GameGraph::_GRAPH_ID graph = GameGraph::_GRAPH_ID(-1);
 	u32 node = u32(-1);
 	Fvector position = {0.f, 0.f, 0.f};
+	Fvector angles = {0.f, 0.f, 0.f}; // the way the actor faces there
 };
 
 // A client who goes with the group, and where his character stood (put back if the level change wrote nothing).
@@ -121,7 +126,8 @@ void host_place_movers(const xr_vector<Mover>& movers, const Arrival& at)
 		pos.z += kAround[i % kPlaces][1];
 		++i;
 		alife_rw().teleport_object(m.proxy, at.graph, at.node, pos);
-		mark_arrival(m.proxy); // the point's height, not the ground's: his machine puts him on the ground
+		face_arrival(m.proxy, at.angles);
+		mark_arrival(m.proxy, at.position); // the point's height, not the ground's: his machine puts him on the ground around it
 		players::arrival_host_leaves(m.peer, m.proxy, nick_of_peer(m.peer).c_str(), level_name_by_id(level).c_str(),
 		    at.position.x, at.position.y, at.position.z);
 	}
@@ -583,11 +589,47 @@ void client_go_live()
 	sync::on_client_live();
 }
 
+// Observe a fresh directional state change on consecutive eligible samples.
+// The actor can already be moving when control returns. Neither displacement,
+// the source of the command nor presentation is known at this point.
+static void observe_travel_motion()
+{
+	auto& attempt = travel::current;
+	if (!attempt.watch_motion) return;
+	if (!mgr().active() || attempt.motion_world != g_world_generation ||
+	    attempt.epoch != mgr().session().world_epoch())
+	{
+		attempt.watch_motion = false;
+		return;
+	}
+	const bool idle = attempt.observed_idle;
+	attempt.observed_idle = false;
+	if (g_load.screen.stage != transition::Load::None || g_load.screen_input.held() ||
+	    g_bDisableAllInput || Device.dwPrecacheFrame || Device.Paused() || !g_pGameLevel ||
+	    !g_actor || Level().CurrentEntity() != g_actor || !g_actor->g_Alive() || g_actor->Holder() ||
+	    vehicles::local_seat_attached() || g_actor->IsTalking() || (Console && Console->bVisible) ||
+	    (MainMenu() && MainMenu()->IsActive()))
+		return;
+	auto* ui = CurrentGameUI();
+	if (!ui || ui->TopInputReceiver()) return;
+	if (!g_actor->AnyMove())
+	{
+		attempt.observed_idle = true;
+		attempt.idle_actor = g_actor->ID();
+	}
+	else if (idle && attempt.idle_actor == g_actor->ID())
+	{
+		attempt.emit("movement_edge", "actor_state");
+		attempt.watch_motion = false;
+	}
+}
+
 // A player, every frame: LoadReady when his world of the transition is up (and again while the screen is held), leave
 // the screen at Enter (a client goes live), let go alone if no Enter comes, ask for the world the usual way if the save
 // got lost, and the line on the screen.
 void player_load_step(u64 now)
 {
+	observe_travel_motion();
 	if (g_load.screen.stage == transition::Load::None)
 	{
 		load_screen_line(false);
@@ -709,6 +751,7 @@ void client_prepared(const levels::wire::LoadWaitMsg& m, u64 now)
 	transition_world_replaced(); // the host's board of the old world
 	g_char.char_step = CharState::CharStep::None;
 	debug::keep_own_flags_through_next_reset(); // the group's load: the session and its debug go on
+	voice::keep_choices_through_next_reset(); // and this player's mutes and volumes of the others
 	sync::reset();
 	g_join.receive_started = now; // the join time limit starts again
 	mgr().set_phase(Phase::ReceivingWorld);
@@ -738,6 +781,7 @@ bool host_release(u32 goal)
 		at.graph = g_board.guide.graph;
 		at.node = g_board.guide.node;
 		at.position = g_board.guide.position;
+		at.angles = g_board.guide.angles;
 		::Msg("[coop] moving the group to '%s' (guide trip)", g_board.guide.level.c_str());
 	}
 	else
@@ -755,6 +799,7 @@ bool host_release(u32 goal)
 		at.graph = lc->m_tNextGraphID;
 		at.node = lc->m_dwNextNodeID;
 		at.position = lc->m_tNextPosition;
+		at.angles = lc->m_tAngles;
 		::Msg("[coop] moving the group to '%s' (level exit %u)", level_name_of(lc->m_tNextGraphID).c_str(), goal);
 	}
 	// The clients in the world load the transition's save with the host (host_prepare); the others rejoin after.

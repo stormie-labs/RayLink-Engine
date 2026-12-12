@@ -43,6 +43,7 @@
 #include "xrCoop/coop_debug_rules.h"
 
 struct lua_State;
+class CSE_Abstract;
 
 namespace coop
 {
@@ -87,6 +88,10 @@ bool refuse_local_cheat(const char* command);
 
 // What the process's memory is made of, as the system sees it (coop_memory_map; a server's first stats line).
 void log_address_space();
+// xrServer::Process_update, before the stock "Beer from the creator" FATAL (any process that is no mirror): one line with the id,
+// the level's object under it that wrote the chunk (`size` bytes) and the server's entity that read `read` bytes of it. The stock
+// line names only the entity's class.
+void log_update_misfit(CSE_Abstract* e, u32 read, u32 size);
 // coop_debug, coop_dbg, coop_ini_stats, coop_memory_map; from coop::register_console_commands.
 void register_console();
 // coop.debug.*; from the coop script registrator (coop_script.cpp register_raw).

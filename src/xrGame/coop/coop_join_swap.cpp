@@ -131,12 +131,15 @@ void on_alife_registered()
 	};
 	const Fvector was = actor->o_Position;
 	arrival::Point own{was.x, was.y, was.z};
-	arrival::Point anchor = own;
-	if (lg->valid_vertex_id(actor->m_tNodeID))
+	arrival::Point vertex_at;
+	const bool vertex_here = lg->valid_vertex_id(actor->m_tNodeID);
+	if (vertex_here)
 	{
-		const Fvector v = lg->vertex_position(actor->m_tNodeID); // the vertex the host gave: the level changer's point
-		anchor = arrival::Point{v.x, v.y, v.z};
+		const Fvector v = lg->vertex_position(actor->m_tNodeID); // the vertex the host gave (an exit's: its point)
+		vertex_at = arrival::Point{v.x, v.y, v.z};
 	}
+	const arrival::Point anchor = arrival::anchor_of(g_join.arrival_mark, own, vertex_here ? &vertex_at : nullptr);
+	g_join.arrival_mark.clear();
 	const arrival::Placed p = arrival::place(own, anchor, ground);
 	if (p.how != arrival::How::NoGround)
 	{
@@ -145,9 +148,9 @@ void on_alife_registered()
 			actor->m_tNodeID = p.vertex;
 	}
 	string256 text;
-	xr_sprintf(text, "%s: [%.2f %.2f %.2f] -> [%.2f %.2f %.2f], ground %s%.2f (his point %+.2f over it), exit vertex %u",
+	xr_sprintf(text, "%s: [%.2f %.2f %.2f] -> [%.2f %.2f %.2f], ground %s%.2f (his point %+.2f over it), around [%.2f %.2f %.2f], vertex %u",
 	    arrival::how_name(p.how), was.x, was.y, was.z, p.at.x, p.at.y, p.at.z, p.had_ground ? "" : "none ",
-	    p.had_ground ? p.at.y - arrival::kLift : 0.f, p.drop, actor->m_tNodeID);
+	    p.had_ground ? p.at.y - arrival::kLift : 0.f, p.drop, anchor.x, anchor.y, anchor.z, actor->m_tNodeID);
 	g_arrival.place(text);
 	::Msg("[coop] arrival: the host put my character blind, %s", text);
 }
@@ -211,6 +214,7 @@ void on_alife_objects_loaded(CALifeObjectRegistry& objects)
 		proxy->set_health(h);
 		// The host put the character here blind (mark_arrival): the ground comes once the new level's graph is loaded.
 		g_join.arrival_check = proxy->m_ini_string.size() && arrival::placed_by_host(proxy->m_ini_string.c_str());
+		g_join.arrival_mark = g_join.arrival_check ? proxy->m_ini_string.c_str() : "";
 	}
 	// The host may sit in a vehicle; our character does not (net_Spawn would seat us in it).
 	actor->m_holderID = u16(-1);

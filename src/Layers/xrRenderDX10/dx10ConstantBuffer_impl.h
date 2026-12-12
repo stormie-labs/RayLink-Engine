@@ -2,15 +2,7 @@
 #define	dx10ConstantBuffer_impl_included
 #pragma once
 
-#ifdef RAYLINK_DX12
-// coop: Compare the CPU shadow bitwise (including signed zero and NaN payloads).
-// Page retirement and binding restoration remain independent of the dirty flag.
-IC bool dx10ConstantBuffer::Matches(u32 offset, const void* value, u32 bytes) const
-{
-	return !m_bChanged && !m_directAccess && offset <= m_uiBufferSize && bytes <= m_uiBufferSize - offset &&
-		std::memcmp(static_cast<const BYTE*>(m_pBufferData) + offset, value, bytes) == 0;
-}
-#endif
+#include "../xrRender/coop/constant_reuse.inl" // coop: Matches
 
 IC Fvector4* dx10ConstantBuffer::Access(u16 offset)
 {
@@ -30,6 +22,7 @@ IC void dx10ConstantBuffer::set(R_constant* C, R_constant_load& L, const Fmatrix
 	//return;
 
 	//Fvector4*	it	= c_f.access	(L.index);
+	if (WriteMatrix(L.index, L.cls, 0, A)) return; // coop: an equal matrix keeps the buffer clean
 	Fvector4* it = Access(L.index);
 	switch (L.cls)
 	{
@@ -87,9 +80,7 @@ IC void dx10ConstantBuffer::set(R_constant* C, R_constant_load& L, const Fvector
 		break;
 	}
 
-#ifdef RAYLINK_DX12
-	if (Matches(L.index, &A[0], u32(count * sizeof(float)))) return;
-#endif
+	if (Matches(L.index, &A[0], u32(count * sizeof(float)))) return; // coop: an equal value keeps the buffer clean
 	CopyMemory(Access(L.index), &A[0], count*sizeof(float));
 
 	//c_f.access	(L.index)->set	(A);
@@ -100,9 +91,7 @@ IC void dx10ConstantBuffer::set(R_constant* C, R_constant_load& L, float A)
 {
 	VERIFY(RC_float == C->type);
 	VERIFY(RC_1x1 == L.cls);
-#ifdef RAYLINK_DX12
-	if (Matches(L.index, &A, sizeof(A))) return;
-#endif
+	if (Matches(L.index, &A, sizeof(A))) return; // coop: an equal value keeps the buffer clean
 	float* it = (float*)Access(L.index);
 	VERIFY(u32((u32)L.index+sizeof(float)) <= m_uiBufferSize);
 	*it = A;
@@ -115,9 +104,7 @@ IC void dx10ConstantBuffer::set(R_constant* C, R_constant_load& L, int A)
 {
 	VERIFY(RC_int == C->type);
 	VERIFY(RC_1x1 == L.cls);
-#ifdef RAYLINK_DX12
-	if (Matches(L.index, &A, sizeof(A))) return;
-#endif
+	if (Matches(L.index, &A, sizeof(A))) return; // coop: an equal value keeps the buffer clean
 	int* it = (int*)Access(L.index);
 	VERIFY(u32((u32)L.index+sizeof(int)) <= m_uiBufferSize);
 	*it = A;
@@ -133,6 +120,7 @@ IC void dx10ConstantBuffer::seta(R_constant* C, R_constant_load& L, u32 e, const
 	VERIFY(RC_float == C->type);
 	u32 base;
 	Fvector4* it;
+	if (WriteMatrix(L.index, L.cls, e, A)) return; // coop: an equal matrix keeps the buffer clean
 	switch (L.cls)
 	{
 	case RC_2x4:
@@ -186,9 +174,7 @@ IC void dx10ConstantBuffer::seta(R_constant* C, R_constant_load& L, u32 e, const
 
 	static const u16 lineSize = 4 * sizeof(float);
 	u32 base = (u32)L.index + lineSize * e;
-#ifdef RAYLINK_DX12
-	if (Matches(base, &A[0], lineSize)) return;
-#endif
+	if (Matches(base, &A[0], lineSize)) return; // coop: an equal value keeps the buffer clean
 	Fvector4* it = Access((u16)base);
 	VERIFY((base+lineSize) <= m_uiBufferSize);
 	it->set(A);
@@ -247,6 +233,7 @@ IC void* dx10ConstantBuffer::AccessDirect(R_constant_load& L, u32 DataSize)
 
 	if ((u32)L.index + DataSize <= m_uiBufferSize)
 	{
+		m_directAccess = true; // coop: the pointer can write past Flush, so this buffer never skips a write
 		m_bChanged = true;
 		return res;
 	}

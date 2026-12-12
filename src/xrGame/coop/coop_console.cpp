@@ -13,6 +13,7 @@
 #include "coop_death.h"
 #include "coop_rest.h"
 #include "coop_autosave.h"
+#include "coop_pip.h"
 #include "coop_ai.h" // scheduler viewers
 #include "coop_levels.h"
 #include "coop_debug.h"
@@ -20,11 +21,16 @@
 #include "coop_health_ledger.h"
 #include "coop_items.h"
 #include "coop_lua_errors.h"
+#include "coop_lua_profile.h"
 #include "coop_money.h"
 #include "coop_story.h"
 #include "coop_vehicles.h"
 #include "xrCoop/coop_limits.h"
 #include "xrCoop/coop_mode.h" // the layers' own commands
+#include "../../xrEngine/coop/coop_console_port.h"
+#include "../../xrEngine/coop/coop_frame_pacing.h"
+#include "../../xrEngine/coop/coop_hang_watchdog.h"
+#include "../../xrEngine/coop/coop_perf_overlay.h"
 
 #include <cstdlib>
 
@@ -254,10 +260,16 @@ void register_console_commands()
 	register_layers_console(); // the layers' own commands and settings, in every process
 	debug::register_console(); // coop_debug, coop_dbg, coop_ini_stats, coop_memory_map
 	lua_errors::register_console(); // coop_lua_errors (Lua errors survived in a session)
+	lua_profile::register_console(); // coop_lua_profile (LuaJIT's sampler: the heaviest functions and script files)
+	coop_perf_overlay::register_console(); // perf_overlay, perf_overlay_pos (the performance overlay of xrEngine)
+	coop_console_port::install(); // -console_port: console lines from a tool on this PC over 127.0.0.1 (xrEngine)
+	coop_frame_pacing::register_console(); // frame_pacing_smooth (off by default: early frames wait for a steady interval)
+	coop_hang_watchdog::install(); // hang_watchdog_sec: a main thread without frames that long closes the process with a dump
 	health_ledger::register_console(); // coop_health_ledger (the own actor's health ledger, a diagnostic)
 	vehicles::register_console(); // coop_vehicle_enter, coop_vehicle_drive, coop_vehicle_exit, coop_vehicle_status
 	router::register_console(); // coop_writer_gate (log until it is switched: the census only)
 	money::register_commands(); // coop_money_*
 	story::register_console(); // coop_tasks_resync, coop_share_rewards
+	pip::register_console(); // pip_zoom_rate, pip_look_scale
 }
 } // namespace coop

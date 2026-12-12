@@ -1,6 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup>
+    <Filter Include="3rd party">
+      <UniqueIdentifier>{0b7e4a91-3c2d-4f6e-a5b8-1d9c7e2f4a63}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="3rd party\rnnoise">
+      <UniqueIdentifier>{6f1c2d5e-9a3b-4c7d-8e21-5b0a7f4c3d19}</UniqueIdentifier>
+    </Filter>
     <Filter Include="coop">
       <UniqueIdentifier>{31b15f0a-b418-47f4-ad13-ef3330c0fab5}</UniqueIdentifier>
     </Filter>
@@ -2508,6 +2514,12 @@
     <ClInclude Include="coop/coop_hud_motion.h">
       <Filter>Coop</Filter>
     </ClInclude>
+    <ClInclude Include="coop/coop_pip.h">
+      <Filter>Coop</Filter>
+    </ClInclude>
+    <ClInclude Include="..\xrCoop\coop_pip_rules.h">
+      <Filter>Coop</Filter>
+    </ClInclude>
     <ClInclude Include="coop\srv\coop_srv_layer.h">
       <Filter>Coop</Filter>
     </ClInclude>
@@ -2527,6 +2539,9 @@
       <Filter>Coop</Filter>
     </ClInclude>
     <ClInclude Include="coop\coop_squad_members.h">
+      <Filter>Coop</Filter>
+    </ClInclude>
+    <ClInclude Include="coop\coop_level_prefetch_types.h">
       <Filter>Coop</Filter>
     </ClInclude>
     <ClInclude Include="coop\coop_spawn_commit.h">
@@ -2569,6 +2584,9 @@
       <Filter>Coop</Filter>
     </ClInclude>
     <ClInclude Include="coop\coop_lua_errors.h">
+      <Filter>Coop</Filter>
+    </ClInclude>
+    <ClInclude Include="coop\coop_lua_profile.h">
       <Filter>Coop</Filter>
     </ClInclude>
     <ClInclude Include="coop\coop_debug.h">
@@ -7607,6 +7625,9 @@
     <ClCompile Include="coop/coop_hud_motion.cpp">
       <Filter>Coop</Filter>
     </ClCompile>
+    <ClCompile Include="coop/coop_pip.cpp">
+      <Filter>Coop</Filter>
+    </ClCompile>
     <ClCompile Include="coop\srv\coop_squad_journal.cpp">
       <Filter>Coop</Filter>
     </ClCompile>
@@ -7730,6 +7751,9 @@
     <ClCompile Include="coop\coop_lua_errors.cpp">
       <Filter>Coop</Filter>
     </ClCompile>
+    <ClCompile Include="coop\coop_lua_profile.cpp">
+      <Filter>Coop</Filter>
+    </ClCompile>
     <ClCompile Include="coop\coop_debug.cpp">
       <Filter>Coop</Filter>
     </ClCompile>
@@ -7851,6 +7875,9 @@
       <Filter>Coop</Filter>
     </ClCompile>
     <ClCompile Include="coop\coop_script.cpp">
+      <Filter>Coop</Filter>
+    </ClCompile>
+    <ClCompile Include="coop\coop_lua_tables.cpp">
       <Filter>Coop</Filter>
     </ClCompile>
     <ClCompile Include="coop\coop_remote.cpp">
@@ -11636,5 +11663,42 @@
     <ClCompile Include="coop\coop_voice.cpp" />
     <ClCompile Include="coop\coop_voice_lua.cpp" />
     <ClInclude Include="coop\coop_voice.h" />
+    <ClCompile Include="coop\coop_voice_denoise.cpp" />
+    <ClInclude Include="coop\coop_voice_denoise.h" />
+    <ClCompile Include="coop\coop_voice_relay.cpp" />
+    <ClCompile Include="coop\coop_voice_radio.cpp" />
+    <ClInclude Include="coop\coop_voice_parts.h" />
+    <ClCompile Include="coop\srv\coop_voice_radio_srv.cpp" />
+    <ClInclude Include="coop\srv\coop_voice_radio_srv.h" />
+    <ClCompile Include="$(SolutionDir)3rd party\rnnoise\src\celt_lpc.c">
+      <Filter>3rd party\rnnoise</Filter>
+    </ClCompile>
+    <ClCompile Include="$(SolutionDir)3rd party\rnnoise\src\denoise.c">
+      <Filter>3rd party\rnnoise</Filter>
+    </ClCompile>
+    <ClCompile Include="$(SolutionDir)3rd party\rnnoise\src\kiss_fft.c">
+      <Filter>3rd party\rnnoise</Filter>
+    </ClCompile>
+    <ClCompile Include="$(SolutionDir)3rd party\rnnoise\src\nnet.c">
+      <Filter>3rd party\rnnoise</Filter>
+    </ClCompile>
+    <ClCompile Include="$(SolutionDir)3rd party\rnnoise\src\nnet_default.c">
+      <Filter>3rd party\rnnoise</Filter>
+    </ClCompile>
+    <ClCompile Include="$(SolutionDir)3rd party\rnnoise\src\parse_lpcnet_weights.c">
+      <Filter>3rd party\rnnoise</Filter>
+    </ClCompile>
+    <ClCompile Include="$(SolutionDir)3rd party\rnnoise\src\pitch.c">
+      <Filter>3rd party\rnnoise</Filter>
+    </ClCompile>
+    <ClCompile Include="$(SolutionDir)3rd party\rnnoise\src\rnn.c">
+      <Filter>3rd party\rnnoise</Filter>
+    </ClCompile>
+    <ClCompile Include="$(SolutionDir)3rd party\rnnoise\src\rnnoise_data.c">
+      <Filter>3rd party\rnnoise</Filter>
+    </ClCompile>
+    <ClCompile Include="$(SolutionDir)3rd party\rnnoise\src\rnnoise_tables.c">
+      <Filter>3rd party\rnnoise</Filter>
+    </ClCompile>
   </ItemGroup>
 </Project>

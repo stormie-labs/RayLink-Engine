@@ -58,6 +58,7 @@ struct StateBindings
         D3D12_CPU_DESCRIPTOR_HANDLE targets[8]{}, depth{};
         ID3D12Resource* backing[8]{};
         ID3D12Resource* depthBacking{};
+        bool writableDepth{};
     } prepared;
     Stage stages[6]; // D3D12 visibility index, zero for compute
     std::array<ComPtr<UnorderedAccessView>, 64> writes;
@@ -158,6 +159,8 @@ struct Context::State
     // for the context lifetime. Destroy this index before the material map.
     std::set<const native::StageTable*, TableLess> tableKeys;
     void Fail(HRESULT hr) { if (SUCCEEDED(fault) && FAILED(hr)) fault = hr; }
+    // A draw whose graphics pipeline the driver refused: it is skipped and nothing faults (PreparePipeline).
+    static constexpr HRESULT kSkipDraw = S_FALSE;
     void Unbind(View*);
     void SetImages(Stage&, UINT, UINT, ShaderResourceView* const*);
     HRESULT Select(bool compute, Material** result);

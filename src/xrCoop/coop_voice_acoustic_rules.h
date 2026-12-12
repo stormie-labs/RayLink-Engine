@@ -11,23 +11,23 @@
 
 namespace coop
 {
-namespace voice_reverb
+namespace voice_acoustic
 {
-constexpr std::size_t kSampleRate = 16000;
-constexpr std::size_t kFrameSamples = 320;
-constexpr std::size_t kMaxTailSamples = kSampleRate * 2;
-constexpr std::uint32_t kEaxEnvironmentGeneric = 0;
-constexpr std::uint32_t kEaxEnvironmentRoom = 2;
-constexpr std::uint32_t kEaxEnvironmentStoneCorridor = 13;
-constexpr std::uint32_t kEaxEnvironmentAlley = 14;
-constexpr std::uint32_t kEaxEnvironmentForest = 15;
-constexpr std::uint32_t kEaxEnvironmentCity = 16;
-constexpr std::uint32_t kEaxEnvironmentParkingLot = 20;
-constexpr std::uint32_t kEaxEnvironmentSewerPipe = 21;
-constexpr std::size_t kShortestCombDelaySamples = 149;
-constexpr std::size_t kLargestCombDelaySamples = 307;
-constexpr std::size_t kMaxDiffuseOnsetSamples = kSampleRate / 20;
-constexpr std::size_t kPredelayBufferFrames = 1024;
+constexpr size_t kSampleRate = 16000;
+constexpr size_t kFrameSamples = 320;
+constexpr size_t kMaxTailSamples = kSampleRate * 2;
+constexpr uint32_t kEaxEnvironmentGeneric = 0;
+constexpr uint32_t kEaxEnvironmentRoom = 2;
+constexpr uint32_t kEaxEnvironmentStoneCorridor = 13;
+constexpr uint32_t kEaxEnvironmentAlley = 14;
+constexpr uint32_t kEaxEnvironmentForest = 15;
+constexpr uint32_t kEaxEnvironmentCity = 16;
+constexpr uint32_t kEaxEnvironmentParkingLot = 20;
+constexpr uint32_t kEaxEnvironmentSewerPipe = 21;
+constexpr size_t kShortestCombDelaySamples = 149;
+constexpr size_t kLargestCombDelaySamples = 307;
+constexpr size_t kMaxDiffuseOnsetSamples = kSampleRate / 20;
+constexpr size_t kPredelayBufferFrames = 1024;
 constexpr float kMaxWetGain = 0.36f;
 constexpr float kMaxDecaySeconds = 1.6f;
 constexpr float kOutdoorReflectionRange = 8.f;
@@ -35,14 +35,14 @@ constexpr float kMaxOutdoorTransmission = 0.9f;
 static_assert(kMaxDiffuseOnsetSamples - kShortestCombDelaySamples < kPredelayBufferFrames);
 static_assert((kPredelayBufferFrames & (kPredelayBufferFrames - 1)) == 0);
 
-inline std::uint32_t environment_id(std::uint32_t id, const char* name) noexcept
+inline uint32_t environment_id(uint32_t id, const char* name) noexcept
 {
 	// The shipped room preset uses the generic ID, which is also used outdoors.
 	return id == kEaxEnvironmentGeneric && name && std::string_view{name} == "room" ?
 		kEaxEnvironmentRoom : id;
 }
 
-inline bool is_indoor_environment(std::uint32_t environment) noexcept
+inline bool is_indoor_environment(uint32_t environment) noexcept
 {
 	return (environment >= 1 && environment <= kEaxEnvironmentStoneCorridor) ||
 		environment == kEaxEnvironmentSewerPipe;
@@ -61,17 +61,6 @@ struct Parameters
 	float crossfeed = kDefaultAcousticProfile.crossfeed;
 };
 
-struct PlaybackWork
-{
-	bool sample_environment = true;
-	bool process_audio = false;
-};
-
-inline PlaybackWork playback_work(std::size_t queued_samples, bool has_tail) noexcept
-{
-	return {true, queued_samples != 0 || has_tail};
-}
-
 inline float feedback_for(float decay_seconds) noexcept
 {
 	const float longest_delay = float(kLargestCombDelaySamples) / float(kSampleRate);
@@ -85,7 +74,7 @@ inline float predelay_for(float onset_seconds) noexcept
 		float(kShortestCombDelaySamples);
 }
 
-inline Parameters parameters(std::uint32_t environment, float room_gain, float reverb_gain,
+inline Parameters parameters(uint32_t environment, float room_gain, float reverb_gain,
 	float decay_seconds, float room_hf_gain = 1.f, float decay_hf_ratio = 1.f, float density = 1.f,
 	float diffusion = 1.f, float reflections_gain = 0.f, float reflections_delay = 0.f,
 	float late_reverb_delay = 0.f, const AcousticProfile& profile = kDefaultAcousticProfile) noexcept
@@ -108,7 +97,7 @@ inline Parameters parameters(std::uint32_t environment, float room_gain, float r
 	late_reverb_delay = std::clamp(late_reverb_delay, 0.f, 0.1f);
 	const float early = room_gain * reflections_gain * 0.04f;
 	const float late = room_gain * reverb_gain * 1.05f;
-	const float wet = std::min((early + late) * profile.gain, kMaxWetGain);
+	const float wet = std::min(std::min(early + late, 0.22f) * profile.gain, kMaxWetGain);
 	if (wet <= 0.002f)
 		return {};
 
@@ -155,15 +144,17 @@ inline Parameters blend(const Parameters& from, const Parameters& to, float amou
 class EnvironmentGate
 {
 public:
-	float update(bool indoor, bool valid, std::uint64_t now_ms) noexcept
+	EnvironmentGate(bool immediate = false) noexcept : m_immediate(immediate) {}
+
+	float update(bool indoor, bool valid, uint64_t now_ms) noexcept
 	{
-		const std::uint64_t elapsed = m_has_update && now_ms >= m_last_update ? now_ms - m_last_update : 0;
+		const uint64_t elapsed = m_has_update && now_ms >= m_last_update ? now_ms - m_last_update : 0;
 		m_last_update = now_ms;
 		m_has_update = true;
 		if (valid)
 		{
 			// Start fresh speech with the current room. Use hysteresis while updates are continuous.
-			if (!m_has_valid_sample || elapsed >= kEnvironmentFadeMs)
+			if (m_immediate && (!m_has_valid_sample || elapsed >= kEnvironmentFadeMs))
 			{
 				m_indoor = indoor;
 				m_send = indoor ? 1.f : 0.f;
@@ -187,14 +178,14 @@ public:
 		return m_send;
 	}
 
-	void clear() noexcept { *this = {}; }
+	void clear() noexcept { *this = EnvironmentGate(m_immediate); }
 
 private:
-	static constexpr std::uint64_t kEnvironmentConfirmMs = 350;
-	static constexpr std::uint64_t kEnvironmentFadeMs = 600;
-	static constexpr std::uint64_t kInvalidHoldMs = 500;
+	static constexpr uint64_t kEnvironmentConfirmMs = 350;
+	static constexpr uint64_t kEnvironmentFadeMs = 600;
+	static constexpr uint64_t kInvalidHoldMs = 500;
 
-	void set_candidate(bool indoor, std::uint64_t now_ms) noexcept
+	void set_candidate(bool indoor, uint64_t now_ms) noexcept
 	{
 		if (indoor == m_candidate)
 			return;
@@ -202,17 +193,18 @@ private:
 		m_candidate_since = now_ms;
 	}
 
+	bool m_immediate;
 	bool m_has_valid_sample = false;
 	bool m_has_update = false;
 	bool m_candidate = false;
 	bool m_indoor = false;
-	std::uint64_t m_candidate_since = 0;
-	std::uint64_t m_last_valid_sample = 0;
-	std::uint64_t m_last_update = 0;
+	uint64_t m_candidate_since = 0;
+	uint64_t m_last_valid_sample = 0;
+	uint64_t m_last_update = 0;
 	float m_send = 0.f;
 };
 
-template <std::size_t Delay>
+template <size_t Delay>
 class Comb
 {
 public:
@@ -233,10 +225,10 @@ public:
 
 private:
 	std::array<float, Delay> m_buffer{};
-	std::size_t m_cursor = 0;
+	size_t m_cursor = 0;
 };
 
-template <std::size_t Delay>
+template <size_t Delay>
 class Allpass
 {
 public:
@@ -258,11 +250,11 @@ public:
 
 private:
 	std::array<float, Delay> m_buffer{};
-	std::size_t m_cursor = 0;
+	size_t m_cursor = 0;
 };
 
-template <std::size_t D0, std::size_t D1, std::size_t D2, std::size_t D3, std::size_t A0,
-	std::size_t A1>
+template <size_t D0, size_t D1, size_t D2, size_t D3, size_t A0,
+	size_t A1>
 class Channel
 {
 public:
@@ -272,7 +264,7 @@ public:
 		const float sum = delayed[0] + delayed[1] + delayed[2] + delayed[3];
 		const float mixed[4] = {sum * 0.5f - delayed[0], sum * 0.5f - delayed[1],
 			sum * 0.5f - delayed[2], sum * 0.5f - delayed[3]};
-		for (std::size_t i = 0; i < 4; ++i)
+		for (size_t i = 0; i < 4; ++i)
 			m_damped[i] += settings.damping * (mixed[i] - m_damped[i]);
 		const float injection = input * settings.injection;
 		m_comb0.write(injection + m_damped[0] * settings.feedback);
@@ -324,7 +316,7 @@ public:
 
 	bool has_tail() const noexcept { return m_tail_samples != 0; }
 
-	void process(const std::int32_t* send, std::int32_t* wet, std::size_t frames,
+	void process(const int32_t* send, int32_t* wet, size_t frames,
 		const Parameters& settings) noexcept
 	{
 		if (!wet || frames == 0)
@@ -344,17 +336,17 @@ public:
 		const float target_wet = std::min(settings.wet, kMaxWetGain);
 		const bool can_inject = send && target_wet > 0.f;
 		const bool has_input = can_inject &&
-			std::any_of(send, send + frames * 2, [](std::int32_t sample) { return sample != 0; });
-		const std::size_t target_delay = target_wet > 0.f ? std::size_t(std::clamp(settings.predelay_samples,
+			std::any_of(send, send + frames * 2, [](int32_t sample) { return sample != 0; });
+		const size_t target_delay = target_wet > 0.f ? size_t(std::clamp(settings.predelay_samples,
 			0.f, float(kMaxDiffuseOnsetSamples - kShortestCombDelaySamples)) + 0.5f) : m_predelay;
 		if (has_input)
 		{
 			if (!has_tail())
 				m_predelay = target_delay;
-			const std::size_t decay_samples =
+			const size_t decay_samples =
 				std::min(kMaxTailSamples,
-					std::size_t(std::clamp(settings.decay_seconds, 0.12f, kMaxDecaySeconds) * float(kSampleRate)));
-			const std::size_t tail = kLargestCombDelaySamples + std::max(m_predelay, target_delay) + decay_samples;
+					size_t(std::clamp(settings.decay_seconds, 0.12f, kMaxDecaySeconds) * float(kSampleRate)));
+			const size_t tail = kLargestCombDelaySamples + std::max(m_predelay, target_delay) + decay_samples;
 			m_tail_samples = std::max(m_tail_samples, tail);
 		}
 		else if (!has_tail())
@@ -372,8 +364,8 @@ public:
 		float delay_mix = 0.f;
 		Parameters current = settings;
 		current.feedback = m_feedback;
-		constexpr std::size_t delay_mask = kPredelayBufferFrames - 1;
-		for (std::size_t i = 0; i < frames; ++i)
+		constexpr size_t delay_mask = kPredelayBufferFrames - 1;
+		for (size_t i = 0; i < frames; ++i)
 		{
 			const float input_left = can_inject ? float(send[i * 2]) : 0.f;
 			const float input_right = can_inject ? float(send[i * 2 + 1]) : 0.f;
@@ -394,8 +386,8 @@ public:
 			const float wet_right = late_right * separation + late_left * crossfeed;
 
 			m_wet += wet_step;
-			wet[i * 2] = std::int32_t(std::lround(wet_left * m_wet));
-			wet[i * 2 + 1] = std::int32_t(std::lround(wet_right * m_wet));
+			wet[i * 2] = int32_t(std::lround(wet_left * m_wet));
+			wet[i * 2 + 1] = int32_t(std::lround(wet_right * m_wet));
 		}
 		m_wet = target_wet;
 		m_feedback = feedback_target;
@@ -411,11 +403,11 @@ private:
 	Channel<kShortestCombDelaySamples, 211, 263, 293, 53, 97> m_left;
 	Channel<163, 223, 277, kLargestCombDelaySamples, 61, 103> m_right;
 	std::array<std::array<float, 2>, kPredelayBufferFrames> m_predelay_input{};
-	std::size_t m_predelay_cursor = 0;
-	std::size_t m_predelay = 0;
-	std::size_t m_tail_samples = 0;
+	size_t m_predelay_cursor = 0;
+	size_t m_predelay = 0;
+	size_t m_tail_samples = 0;
 	float m_wet = 0.f;
 	float m_feedback = 0.f;
 };
-} // namespace voice_reverb
+} // namespace voice_acoustic
 } // namespace coop

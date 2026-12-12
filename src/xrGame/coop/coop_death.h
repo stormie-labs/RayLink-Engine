@@ -51,6 +51,8 @@
 
 #include "xrCoop/coop_death_rules.h"
 
+class CGameObject;
+
 namespace coop
 {
 class Session;
@@ -76,6 +78,10 @@ void register_console(); // from coop::register_console_commands
 // `seq` is the death of the client's Dead report: it picks the list of worn items (see above). `share_pct` is
 // coop_death_share (build 10): the [coop_death_drop] shares of Drop and Lose x share_pct / 100 (scale_shares).
 u32 host_apply_losses(u16 character, u16 seq, Drop mode, u8 share_pct);
+// A revive the decider let through takes one use of the reviver's item (revive::uses_after_revive), its last use the item
+// itself. A use goes as a script's set_remaining_uses does (items::decider_wrote: the owner gets it in this frame, the others'
+// copies follow, a map server tells the world); the last one by DestroyObject (clients follow).
+void host_spend_revive_item(CGameObject* item);
 // Spawns a coop_death_stash at the body of `character` and moves into it his backpack (`everything` false: Corpse) or
 // all he has, worn and quest items included (`everything` true: a hardcore character retires, Task 10). Returns the
 // stash id, 0xffff if none was made (nothing to move, or the items dropped at the body instead). The items go in when

@@ -4,7 +4,7 @@
 // request path knows items of our inventory only, so the create would answer nil and no pin could be set. The zone is
 // made here and nowhere else: an object of our ALife copy under a leased id, offline, not saved, no request to the host.
 // alife():object(id) finds it, the spot finds its object (CMapLocation::Update), and alife():release takes it out again
-// and gives its id back to our pool.
+// and keeps its id for the next zone (the host keeps it for us outside our lease: Msg::IdLeaseKeep).
 #include "stdafx.h"
 #include "coop_requests_impl.h"
 #include "coop_entities.h"
@@ -21,6 +21,19 @@ namespace coop
 {
 namespace requests
 {
+namespace
+{
+// A zone's id the generator has free again (its zone was released, or not made) is reserved here once more: no object of ours
+// takes it. False: something here holds it.
+bool reserve_zone_id(xrServer* server, u16 id)
+{
+	if (!server || !server->IsFreeID(id))
+		return false;
+	server->PerformIDgen(id);
+	return true;
+}
+} // namespace
+
 // The zones of this client, under ids of the same lease. Under g_out_lock, cleared with the pool.
 zones::Book g_zones;
 // The sections the map scripts registered as personal (coop.personal_section), under g_out_lock. They live as long as the
@@ -43,30 +56,34 @@ CSE_Abstract* local_zone_create(const char* section, const Fvector& pos, u32 lev
 		return nullptr;
 	}
 	u16 id = kNoId;
-	size_t ready = 0;
+	size_t ready = 0, kept = 0;
 	{
 		xrCriticalSectionGuard guard(g_out_lock);
 		lease_sync_world_locked();
 		id = g_zones.issue(g_pool);
 		ready = g_pool.size();
+		kept = g_zones.kept();
 	}
 	if (id == kNoId)
 	{
 		F_entity_Destroy(e);
 		if (g_log.allow())
-			::Msg("! [coop] a personal map zone [%s] was not made: %u leased ids ready, %u are kept for items", section,
-			    (u32)ready, (u32)zones::kKeepForItems);
+			::Msg("! [coop] a personal map zone [%s] was not made: %u leased ids ready, %u are kept for items, %u of %u ids kept "
+			      "for zones", section, (u32)ready, (u32)zones::kKeepForItems, (u32)kept, u32(lease::kMaxKeptIds));
 		return nullptr;
 	}
 	xrServer* server = Level().Server;
 	// the id is ours: reserved in our generator (never free) and nothing here holds it, as create_leased asks
 	if (!server || server->IsFreeID(id) || server->ID_to_entity(id) || ai().alife().objects().object(id, true))
 	{
+		zones::Fate fate = zones::Fate::NotOurs;
 		{
 			xrCriticalSectionGuard guard(g_out_lock);
-			g_zones.cancel(id);
+			// one the host keeps for us already stays ours for the next zone, as a released zone's id does
+			fate = g_zones.cancel(id, [server](u16 i) { return reserve_zone_id(server, i); });
 		}
-		return_unused_lease(id);
+		if (fate == zones::Fate::Lease)
+			return_unused_lease(id);
 		F_entity_Destroy(e);
 		++g_lc.not_created;
 		if (g_log.allow())
@@ -103,7 +120,7 @@ bool local_zone_release(CSE_Abstract* object)
 		// zones. Their objects go with this world's ALife and their ids with its pool (lease_sync_world_locked):
 		// out of the book, handled here. The stock release would be a client's world call with no request path.
 		xrCriticalSectionGuard guard(g_out_lock);
-		if (g_zones.cancel(id))
+		if (g_zones.forget(id))
 			++g_lc.zones_left;
 		return true;
 	}
@@ -122,17 +139,10 @@ bool local_zone_release(CSE_Abstract* object)
 		entities::ClientApply apply;
 		alife_rw().release(e, true);
 	}
-	xrServer& server = *Level().Server;
+	xrServer* server = Level().Server;
 	xrCriticalSectionGuard guard(g_out_lock);
-	// the release freed the id in the generator: reserved again, it is the pool's (and the host's lease of us is as it was)
-	const zones::Fate fate = g_zones.retire(g_pool, id,
-	    [&server](u16 i)
-	    {
-		    if (!server.IsFreeID(i))
-			    return false;
-		    server.PerformIDgen(i);
-		    return true;
-	    });
+	// the release freed the id in the generator: reserved again, it waits for the next zone (the host keeps it for us)
+	const zones::Fate fate = g_zones.retire(id, [server](u16 i) { return reserve_zone_id(server, i); });
 	if (fate == zones::Fate::Lost && g_log.allow())
 		::Msg("! [coop] the id %u of a released personal map zone is held here by something else: not lent out again", id);
 	return true;
