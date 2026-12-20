@@ -1,6 +1,9 @@
 // Anomaly Coop — Session implementation: handshake, routing, blobs, stats, NetSim.
 // Single-threaded. User callbacks are never invoked from inside internal state changes: they are queued
 // (m_pending) and run at safe points of update(), so a callback may freely call shutdown()/send()/kick().
+// SEC-01: the Windows crypto (BCrypt) stays below under _WIN32; other platforms take the platform
+// pair platform/coop_platform_crypto.{h,cpp} with the same bool contract.
+#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -9,6 +12,9 @@
 #endif
 #include <windows.h>
 #include <bcrypt.h>
+#else
+#include "platform/coop_platform_crypto.h"
+#endif
 
 #include "coop_session.h"
 #include "coop_bucket.h"
@@ -29,7 +35,9 @@
 #include <set>
 #include <utility>
 
+#ifdef _WIN32
 #pragma comment(lib, "bcrypt.lib")
+#endif
 
 namespace coop
 {
@@ -63,10 +71,17 @@ uint64_t steady_ms()
 	return uint64_t(duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
 }
 
+#ifdef _WIN32
 bool random_bytes(void* out, size_t size)
 {
 	return BCryptGenRandom(nullptr, static_cast<PUCHAR>(out), ULONG(size), BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0;
 }
+#else
+// SEC-01: the BCrypt call of the Windows build, moved to platform/coop_platform_crypto.cpp
+// (SecRandomCopyBytes on macOS). The contract is the same: false on any refusal, and the caller's
+// deterministic fallback (random_u64, generate_player_key) stays as it was.
+bool random_bytes(void* out, size_t size) { return platform::random_bytes(out, size); }
+#endif
 
 uint64_t random_u64()
 {
@@ -3218,6 +3233,7 @@ PlayerKey generate_player_key()
 
 uint32_t player_key_hash(const PlayerKey& key) { return fnv1a32(key.data(), key.size()); }
 
+#ifdef _WIN32
 bool sha256(const void* data, size_t size, Sha256& out)
 {
 	out.fill(0);
@@ -3247,6 +3263,12 @@ bool sha256(const void* data, size_t size, Sha256& out)
 		out.fill(0);
 	return ok;
 }
+#else
+// SEC-01: the BCrypt version moved to platform/coop_platform_crypto.cpp (CommonCrypto CC_SHA256 on
+// macOS). The contract is kept: any failure -> false with `out` zeroed (the caller reads an
+// all-zero digest as "no digest"), and the stack block that carries the key copy is wiped.
+bool sha256(const void* data, size_t size, Sha256& out) { return platform::sha256(data, size, out); }
+#endif
 
 namespace
 {

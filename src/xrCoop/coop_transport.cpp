@@ -15,8 +15,10 @@
 #include <cstring>
 #include <mutex>
 
+#ifdef _WIN32
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "winmm.lib")
+#endif
 
 namespace coop
 {
