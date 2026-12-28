@@ -3,7 +3,17 @@
 // group and the texture reads as loading for ever. SEH, because the render projects build without C++ exceptions.
 // Anything that is not a C++ exception (an access violation, say) goes on to the crash handler.
 // No engine dependencies: used by the engine and by the unit-test exe.
+//
+// Two implementations behind one contract (`call` below: true if fn came back, false with `why` if a C++ exception left it):
+//   _MSC_VER — SEH, as in b73, verbatim.
+//   others (macOS clang) — an ordinary try/catch with catch(...) as the last line of defence. This is a semantic
+//   replacement, not a mechanical one: SEH does not exist here and @try/@catch covers no more of it, but the contract is
+//   what matters — a C++ exception must not kill the network thread. A fault that is not a C++ exception (an access
+//   violation) still goes on to the system's crash handler, as in the original: catch(...) does not catch signals.
+//   The `why` text comes from the active exception itself: the demangled type name, then what() of a std::exception.
 #pragma once
+
+#ifdef _MSC_VER
 
 #include <windows.h>
 
@@ -77,4 +87,63 @@ inline bool call(void (*fn)(void*), void* arg, char* why, size_t cap)
 		return false;
 	}
 }
+} // namespace coop::guard
+
+#else // !_MSC_VER
+
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <typeinfo>
+
+#if defined(__APPLE__) || defined(__GLIBC__)
+#include <cxxabi.h>
+#endif
+
+namespace coop::guard
+{
+// The demangled type name of the exception, then what() if it is a std::exception.
+inline void describe(const std::exception_ptr& e, char* out, size_t cap)
+{
+	try
+	{
+		std::rethrow_exception(e);
+	}
+	catch (const std::exception& ex)
+	{
+		const char* name = typeid(ex).name();
+		char* dem = nullptr;
+		int status = 0;
+#if defined(__APPLE__) || defined(__GLIBC__)
+		dem = abi::__cxa_demangle(name, nullptr, nullptr, &status);
+#endif
+		snprintf(out, cap, "%s%s%s", status == 0 && dem ? dem : name, *ex.what() ? ": " : "", ex.what());
+		std::free(dem);
+	}
+	catch (...)
+	{
+		snprintf(out, cap, "C++ exception of unknown type");
+	}
 }
+
+// True if fn came back on its own; false with `why` filled if a C++ exception left it.
+inline bool call(void (*fn)(void*), void* arg, char* why, size_t cap)
+{
+	try
+	{
+		fn(arg);
+		return true;
+	}
+	catch (...)
+	{
+		// The last line of defence: whatever left fn, the caller learns of it and the network thread lives on.
+		// A signal (SIGSEGV and the like) is not caught here: it goes to the crash handler, as in b73.
+		describe(std::current_exception(), why, cap);
+		return false;
+	}
+}
+} // namespace coop::guard
+
+#endif // _MSC_VER

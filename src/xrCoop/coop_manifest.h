@@ -57,12 +57,19 @@ namespace coop
 {
 namespace content
 {
-// A manifest entry's hash: FNV-1a 64 of the size's bytes. The size keeps the type the entry was always hashed with: a
-// loose file's `long`, an archive's `u32`.
-template <typename T>
-uint64_t size_hash(const T& size)
+// A manifest entry's hash: FNV-1a 64 of the size's bytes. NET-01: the b73 Windows build hashed the
+// raw bytes of a 32-bit `long` (LLP64: 4 bytes, little-endian). On macOS ARM64 (LP64) `long` is
+// 8 bytes, so hashing the raw bytes of `long` would give another e.hash for the same file — another
+// content_fp, and a false ContentMismatch against Windows peers (and against any manifest or save
+// already written). The hash is taken from the fixed wire form instead: the value as a u32 in
+// little-endian, exactly the 4 bytes the Windows build hashed. Callers pass the value cut to u32:
+// `long` sizes always fit (they were 32-bit where the format was born); an archive's u32 passes
+// unchanged.
+inline uint64_t size_hash(uint32_t size)
 {
-	return fnv1a64(reinterpret_cast<const uint8_t*>(&size), sizeof(size));
+	const uint8_t le[4] = {static_cast<uint8_t>(size), static_cast<uint8_t>(size >> 8),
+		static_cast<uint8_t>(size >> 16), static_cast<uint8_t>(size >> 24)};
+	return fnv1a64(le, sizeof(le));
 }
 
 // manifest_lf_size of bytes that come in pieces: a CR that ends one piece pairs with an LF that starts the next.
@@ -95,11 +102,14 @@ private:
 
 // The name the engine's file list gives a loose file: its path relative to gamedata with '\\' separators, lowercase. False
 // for a name with a character outside ASCII: the engine lowers those by its locale, so such a file is left to the old read.
-inline bool list_name(const std::wstring& relative, std::string& name)
+// CharT is wchar_t on Windows (path::native) and char (UTF-8) where std::filesystem::path::value_type is char; the rule
+// reads the same for both: anything outside 1..0x7F refuses, '\\' and case folding are ASCII.
+template <class CharT>
+inline bool list_name(const std::basic_string<CharT>& relative, std::string& name)
 {
 	name.clear();
 	name.reserve(relative.size());
-	for (const wchar_t c : relative)
+	for (const CharT c : relative)
 	{
 		if (c <= 0 || c >= 0x80)
 			return false;
@@ -215,7 +225,8 @@ bool loose_entry(const std::string& name, long listed_size, const TextRecords& r
 			++counts.read_now;
 		}
 	}
-	e.hash = size_hash(size);
+	// NET-01: cut to the 32-bit value the b73 hash always saw (long was 4 bytes on Windows).
+	e.hash = size_hash(uint32_t(size));
 	return true;
 }
 
@@ -363,11 +374,17 @@ private:
 	}
 
 	// gamedata's own textures\ and sounds\ (manifest_visual_only): nothing under them is read.
-	static bool visual_folder(const std::wstring& folder)
+	// CharT follows std::filesystem::path::value_type: wchar_t on Windows, char elsewhere.
+	template <class CharT>
+	static bool visual_folder(const std::basic_string<CharT>& folder)
 	{
-		for (const wchar_t* visual : {L"textures", L"sounds"})
+#if defined(_WIN32)
+		for (const CharT* visual : {L"textures", L"sounds"})
+#else
+		for (const CharT* visual : {"textures", "sounds"})
+#endif
 		{
-			const size_t n = std::wcslen(visual);
+			const size_t n = std::char_traits<CharT>::length(visual);
 			if (folder.size() != n)
 				continue;
 			size_t same = 0;
@@ -460,7 +477,7 @@ private:
 		std::error_code ec;
 		fs::recursive_directory_iterator it(m_root, fs::directory_options::skip_permission_denied, ec);
 		const fs::recursive_directory_iterator end;
-		const std::wstring& root = m_root.native();
+		const fs::path::string_type& root = m_root.native();
 		std::string name;
 		for (; !ec && it != end; it.increment(ec))
 		{
@@ -481,7 +498,7 @@ private:
 			const bool file = entry.is_regular_file(kind);
 			if (kind || !file)
 				continue;
-			const std::wstring& full = entry.path().native();
+			const fs::path::string_type& full = entry.path().native();
 			size_t from = root.size();
 			while (from < full.size() && (full[from] == L'\\' || full[from] == L'/'))
 				++from;
